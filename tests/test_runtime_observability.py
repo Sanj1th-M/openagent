@@ -109,11 +109,23 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
         f"api_key='{sk_sample}' password=my-pass-99 "
         f"custom={registered_sample}"
     )
-    # Generic unregistered credentials including spaces inside quotes
+    # Generic unregistered credentials including spaces, escaped quotes, and nested JSON
     log.error(
         '{"token":"unregistered token value"} '
         'password="correct horse battery" '
         "secret='another phrase with spaces'"
+    )
+    log.error(
+        '{"nested": {"authorization": "raw-auth-secret-77", '
+        '"refresh_token": "rt-nested-88", "x-api-key": "xak-99", '
+        '"token": "esc\\"val\\"end"}}'
+    )
+    # Non-sensitive diagnostics must remain intact
+    log.info("wake_mode=enabled model=models/gemini-3.1-flash-live-preview threshold=0.500")
+    # Direct logger path must also redact via _RedactingFilter
+    logging.getLogger("openagent.runtime").info(
+        '{"client_secret": "direct-handler-secret"}',
+        extra={"component": "direct"},
     )
     log.exception_safe(
         "Auth failure",
@@ -130,6 +142,13 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
     assert "unregistered token value" not in contents
     assert "correct horse battery" not in contents
     assert "another phrase with spaces" not in contents
+    assert "raw-auth-secret-77" not in contents
+    assert "rt-nested-88" not in contents
+    assert "xak-99" not in contents
+    assert 'esc\\"val\\"end' not in contents
+    assert "direct-handler-secret" not in contents
+    assert "wake_mode=enabled" in contents
+    assert "threshold=0.500" in contents
     assert "[REDACTED" in contents
 
 
@@ -166,6 +185,47 @@ def test_logging_failures_never_crash_application(tmp_path: Path, monkeypatch) -
         return
     assert runtime_log.get_log_dir(override=trap_dir) != trap_dir
     assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def test_unsafe_temp_directory_and_permission_failures(tmp_path: Path, monkeypatch) -> None:
+    import stat as _stat
+
+    # 1) Symlinked candidate directory is rejected
+    sym_dir = tmp_path / "sym_dir"
+    with patch.object(Path, "is_symlink", return_value=True):
+        assert runtime_log._probe_writable_dir(sym_dir, private_mode=True) is False
+
+    # 2) Pre-existing directory owned by another user (POSIX uid mismatch) is rejected
+    other_owned = tmp_path / "other_owned"
+    other_owned.mkdir()
+    fake_stat = SimpleNamespace(st_mode=_stat.S_IFDIR | 0o777, st_uid=0)
+    with (
+        patch.object(runtime_log.os, "lstat", return_value=fake_stat),
+        patch.object(runtime_log.os, "getuid", return_value=1000, create=True),
+    ):
+        assert runtime_log._is_safe_owned_dir(other_owned) is False
+
+    # 3) Directory creation failure + mkdtemp permission error -> init_logging fails safely (NullHandler)
+    monkeypatch.delenv("OPENAGENT_LOG_DIR", raising=False)
+    with (
+        patch.object(runtime_log, "_probe_writable_dir", side_effect=OSError("mkdir failed")),
+        patch.object(runtime_log.tempfile, "mkdtemp", side_effect=PermissionError("no tmp")),
+    ):
+        res = runtime_log.init_logging(log_dir=tmp_path / "unreachable", force=True)
+        assert res is None
+        runtime_log.get_logger("safe_null").error("should not crash without log dir")
+
+    # 4) Symlinked openagent.log file is rejected
+    log_file_dir = tmp_path / "sym_file_dir"
+    log_file_dir.mkdir()
+    target = tmp_path / "target.txt"
+    target.write_text("intact", encoding="utf-8")
+    try:
+        (log_file_dir / "openagent.log").symlink_to(target)
+    except (OSError, NotImplementedError):
+        return
+    assert runtime_log.init_logging(log_dir=log_file_dir, force=True) is None
+    assert target.read_text(encoding="utf-8") == "intact"
 
 
 def test_wake_word_score_and_threshold_rejection_logging(tmp_path: Path) -> None:
