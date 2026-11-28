@@ -427,7 +427,7 @@ def resolve(name: str, kind: str):
         print(f"[Audio] Saved {kind} device '{wanted}' cannot be opened at "
               f"{_RATES.get(kind)} Hz on any host API — using system default")
         _alog.warning(
-            f"Saved {kind} device '{wanted}' cannot be opened at {_RATES.get(kind)} Hz — using system default"
+            f"Saved custom {kind} device cannot be opened at {_RATES.get(kind)} Hz — using system default"
         )
         return None
     except Exception as e:
