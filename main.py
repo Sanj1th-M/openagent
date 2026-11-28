@@ -816,10 +816,12 @@ class JarvisLive:
             wake_ready_fn=wake_is_ready,
             project_root=BASE_DIR,
         )
+        wake_mode = "enabled" if self._wake_enabled else "disabled"
+        wake_ready_flag = "yes" if self._env_diag["wake_ready"] else "no"
         self._rlog.info(
             f"JarvisLive init (python={self._env_diag['python_version']}, "
-            f"in_venv={self._env_diag['in_venv']}, wake_enabled={self._wake_enabled}, "
-            f"wake_ready={self._env_diag['wake_ready']})"
+            f"in_venv={self._env_diag['in_venv']}, wake_mode={wake_mode}, "
+            f"wake_ready={wake_ready_flag})"
         )
         if self._env_diag.get("warning"):
             self._rlog.warning(str(self._env_diag["warning"]))
@@ -2273,8 +2275,9 @@ class JarvisLive:
             # instead of raising on startup and taking the session with it.
             _mic_name = get_input_device()
             _mic_dev  = audio_devices.resolve(_mic_name, "input")
+            _mic_source = "custom" if _mic_name else "system-default"
             self._audio_log.info(
-                f"Initializing mic stream (device={_mic_name or 'system-default'}, "
+                f"Initializing mic stream (source={_mic_source}, "
                 f"resolved={_mic_dev}, rate={SEND_SAMPLE_RATE}, channels={CHANNELS}, "
                 f"blocksize={CHUNK_SIZE})"
             )
@@ -2291,7 +2294,7 @@ class JarvisLive:
                     raise
                 print(f"[JARVIS] ⚠️  Mic '{_mic_name}' failed: {_e} — using default")
                 self._audio_log.exception_safe(
-                    f"Configured mic '{_mic_name}' failed; falling back to system default", _e,
+                    "Configured custom mic failed; falling back to system default", _e,
                     level=logging.WARNING,
                 )
                 self.ui.write_log(
@@ -2532,8 +2535,9 @@ class JarvisLive:
 
         _spk_name = get_output_device()
         _spk_dev  = audio_devices.resolve(_spk_name, "output")
+        _spk_source = "custom" if _spk_name else "system-default"
         self._audio_log.info(
-            f"Initializing speaker stream (device={_spk_name or 'system-default'}, "
+            f"Initializing speaker stream (source={_spk_source}, "
             f"resolved={_spk_dev}, rate={RECEIVE_SAMPLE_RATE}, channels={CHANNELS})"
         )
         if _spk_dev is not None:
@@ -2561,7 +2565,7 @@ class JarvisLive:
                 raise
             print(f"[JARVIS] ⚠️  Output device '{_spk_name}' failed: {_e} — using default")
             self._audio_log.exception_safe(
-                f"Configured speaker '{_spk_name}' failed; falling back to system default", _e,
+                "Configured custom speaker failed; falling back to system default", _e,
                 level=logging.WARNING,
             )
             self.ui.write_log(f"SYS: Speaker '{_spk_name}' unavailable — using system default.")
@@ -3208,7 +3212,7 @@ class JarvisLive:
                 print(f"[JARVIS] Live model: {live_model}")
                 self._gemini_log.info(
                     f"Connecting session (model={live_model}, resumed={self._resume_handle is not None}, "
-                    f"awake={self._awake}, wake_enabled={self._wake_enabled})"
+                    f"awake={self._awake}, wake_mode={'enabled' if self._wake_enabled else 'disabled'})"
                 )
 
                 _resumed_with = self._resume_handle is not None
