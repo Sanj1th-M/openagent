@@ -238,7 +238,22 @@ def test_unsafe_temp_directory_and_permission_failures(tmp_path: Path, monkeypat
         assert res is None
         runtime_log.get_logger("safe_null").error("should not crash without log dir")
 
-    # 4) Symlinked openagent.log file is rejected
+    # 4) Verify _SafeRotatingFileHandler._open sets O_NOFOLLOW when present and rejects symlinks
+    handler = runtime_log._SafeRotatingFileHandler(
+        tmp_path / "rot_open.log", maxBytes=1024, backupCount=1, delay=True
+    )
+    with patch.object(Path, "is_symlink", return_value=True):
+        with pytest.raises(PermissionError):
+            handler._open()
+    with (
+        patch.object(runtime_log.os, "O_NOFOLLOW", 0x20000, create=True),
+        patch.object(runtime_log.os, "open", side_effect=OSError("ELOOP")) as mock_open,
+    ):
+        with pytest.raises(OSError):
+            handler._open()
+        assert mock_open.call_args[0][1] & 0x20000
+
+    # 5) Real symlinked openagent.log file is rejected when OS permits symlinks
     log_file_dir = tmp_path / "sym_file_dir"
     log_file_dir.mkdir()
     target = tmp_path / "target.txt"

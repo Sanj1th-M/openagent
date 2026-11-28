@@ -158,7 +158,23 @@ class _RedactingFilter(logging.Filter):
 
 
 class _SafeRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler that swallows filesystem/encoding errors gracefully."""
+    """RotatingFileHandler that refuses symlinks and swallows filesystem/encoding errors."""
+
+    def _open(self):
+        if Path(self.baseFilename).is_symlink():
+            raise PermissionError("Refusing symlinked log file")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | (os.O_TRUNC if "w" in self.mode else os.O_APPEND)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except Exception:
+            os.close(fd)
+            raise
 
     def handleError(self, record: logging.LogRecord) -> None:  # pragma: no cover
         return
