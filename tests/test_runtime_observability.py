@@ -145,11 +145,34 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
     assert "raw-auth-secret-77" not in contents
     assert "rt-nested-88" not in contents
     assert "xak-99" not in contents
-    assert 'esc\\"val\\"end' not in contents
+    assert '"token": "[REDACTED]"}}' in contents
     assert "direct-handler-secret" not in contents
     assert "wake_mode=enabled" in contents
     assert "threshold=0.500" in contents
     assert "[REDACTED" in contents
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (r'password="dummy secret\"', 'password="[REDACTED]"'),
+        (r"secret='dummy secret\' suffix", "secret='[REDACTED]'"),
+        ('token="dummy secret' + "\\", 'token="[REDACTED]"'),
+        ("token='dummy secret\\\r\nstate=ok", "token='[REDACTED]'  | state=ok"),
+        ('token="dummy secret\nstate=ok', 'token="[REDACTED]" | state=ok'),
+        (r'token="dummy secret\\" state=ok', 'token="[REDACTED]" state=ok'),
+        (r"secret='dummy \'quoted\' secret' state=ok", "secret='[REDACTED]' state=ok"),
+        ("""secret='dummy token="text' state=ok""", "secret='[REDACTED]' state=ok"),
+        (
+            r'token="https://example.test/?key=dummy\"suffix" state=ok',
+            'token="[REDACTED]" state=ok',
+        ),
+    ],
+)
+def test_quoted_credential_redaction(message: str, expected: str) -> None:
+    sanitized = runtime_log.sanitize_text(message)
+    assert sanitized == expected
+    assert runtime_log.sanitize_text(sanitized) == expected
 
 
 def test_logging_failures_never_crash_application(tmp_path: Path, monkeypatch) -> None:

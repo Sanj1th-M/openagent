@@ -61,6 +61,17 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-(?:proj-|ant-)?[0-9A-Za-z_\-]{16,}"), "[REDACTED_TOKEN]"),
     # Bearer / Authorization tokens
     (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 [REDACTED_TOKEN]"),
+    # Match quoted values before query parameters can strip their escapes.
+    # Without a closing quote, consume through the line boundary, including
+    # any dangling backslash, and close the replacement for repeated sanitization.
+    (
+        re.compile(
+            rf"""(?i)(["']?\b(?:{_CREDENTIAL_FIELDS})\b["']?\s*[:=]\s*)(?=(["']))"""
+            r"""(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|"""
+            r"""'(?:[^'\\\r\n]|\\[^\r\n])*'|[^\r\n]*)"""
+        ),
+        r"\1\2[REDACTED]\2",
+    ),
     # URL query parameters holding keys/tokens
     (
         re.compile(
@@ -68,19 +79,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Key-value pairs in text/JSON/reprs (double-quoted, single-quoted, and unquoted)
-    (
-        re.compile(
-            rf'(?i)(["\']?\b(?:{_CREDENTIAL_FIELDS})\b["\']?\s*[:=]\s*")((?:[^"\\\r\n]|\\.)*)(")'
-        ),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(
-            rf"(?i)(['\"]?\b(?:{_CREDENTIAL_FIELDS})\b['\"]?\s*[:=]\s*')((?:[^'\\\r\n]|\\.)*)(')"
-        ),
-        r"\1[REDACTED]\3",
-    ),
+    # Unquoted key-value pairs in text.
     (
         re.compile(
             rf"(?i)(['\"]?\b(?:{_CREDENTIAL_FIELDS})\b['\"]?\s*[:=]\s*)([^\s,'\"&;}}\]]+)"
