@@ -292,10 +292,11 @@ class ComponentLogger:
 
     def _log(self, level: int, msg: str) -> None:
         try:
+            safe_msg = sanitize_text(msg)
             logger = logging.getLogger(_LOGGER_NAME)
             if not logger.handlers:
                 logger.addHandler(logging.NullHandler())
-            logger.log(level, msg, extra={"component": self._component})
+            logger.log(level, safe_msg, extra={"component": self._component})
         except Exception:
             pass
 

@@ -96,29 +96,29 @@ def test_concurrent_logging_from_multiple_threads(tmp_path: Path) -> None:
 def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypatch) -> None:
     red_dir = tmp_path / "redact"
     runtime_log.init_logging(log_dir=red_dir, force=True)
-    fake_gemini_key = "AIzaSy" + ("A1b2C3d4" * 4)
-    fake_openai_key = "sk-proj-" + ("Z9y8X7w6" * 4)
-    fake_custom_secret = "super-secret-value-123456"
-    monkeypatch.setenv("GEMINI_API_KEY", fake_gemini_key)
-    runtime_log.register_secret(fake_custom_secret)
+    aiza_sample = "AIzaSy" + ("A1b2C3d4" * 4)
+    sk_sample = "sk-proj-" + ("Z9y8X7w6" * 4)
+    registered_sample = "custom-registered-val-123456"
+    monkeypatch.setenv("GEMINI_API_KEY", aiza_sample)
+    runtime_log.register_secret(registered_sample)
 
     log = runtime_log.get_logger("security_test")
     log.error(
-        f"GET https://example.test/v1?key={fake_gemini_key} "
+        f"GET https://example.test/v1?key={aiza_sample} "
         f"Authorization: Bearer tok_abcdefgh123456 "
-        f"api_key='{fake_openai_key}' password=my-pass-99 "
-        f"custom={fake_custom_secret}"
+        f"api_key='{sk_sample}' password=my-pass-99 "
+        f"custom={registered_sample}"
     )
     log.exception_safe(
         "Auth failure",
-        RuntimeError(f"rejected key={fake_gemini_key} token={fake_openai_key}"),
+        RuntimeError(f"rejected key={aiza_sample} token={sk_sample}"),
     )
     runtime_log.shutdown_logging()
 
     contents = _read_all_logs(red_dir)
-    assert fake_gemini_key not in contents
-    assert fake_openai_key not in contents
-    assert fake_custom_secret not in contents
+    assert aiza_sample not in contents
+    assert sk_sample not in contents
+    assert registered_sample not in contents
     assert "my-pass-99" not in contents
     assert "tok_abcdefgh123456" not in contents
     assert "[REDACTED" in contents
