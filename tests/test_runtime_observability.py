@@ -109,6 +109,12 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
         f"api_key='{sk_sample}' password=my-pass-99 "
         f"custom={registered_sample}"
     )
+    # Generic unregistered credentials including spaces inside quotes
+    log.error(
+        '{"token":"unregistered token value"} '
+        'password="correct horse battery" '
+        "secret='another phrase with spaces'"
+    )
     log.exception_safe(
         "Auth failure",
         RuntimeError(f"rejected key={aiza_sample} token={sk_sample}"),
@@ -121,6 +127,9 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
     assert registered_sample not in contents
     assert "my-pass-99" not in contents
     assert "tok_abcdefgh123456" not in contents
+    assert "unregistered token value" not in contents
+    assert "correct horse battery" not in contents
+    assert "another phrase with spaces" not in contents
     assert "[REDACTED" in contents
 
 
@@ -137,11 +146,26 @@ def test_logging_failures_never_crash_application(tmp_path: Path, monkeypatch) -
         rl = runtime_log.RateLimitedLogger(log, interval_s=0.0)
         rl.record("k", logging.WARNING, lambda sup, meta: f"sup={sup}")
 
-    # Broken mkdir during init_logging must still return cleanly without raising.
-    with patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")):
+    # Handler initialization failure must still return cleanly without raising.
+    with patch.object(
+        runtime_log, "_SafeRotatingFileHandler", side_effect=PermissionError("denied")
+    ):
         res = runtime_log.init_logging(log_dir=tmp_path / "blocked", force=True)
         assert res is None
         runtime_log.get_logger("null_fallback").warning("safe on NullHandler")
+
+    # Pre-existing symlinked probe must cause _probe_writable_dir to reject candidate.
+    trap_dir = tmp_path / "trap_logs"
+    trap_dir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    probe = trap_dir / ".write_probe"
+    try:
+        probe.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        return
+    assert runtime_log.get_log_dir(override=trap_dir) != trap_dir
+    assert outside.read_text(encoding="utf-8") == "keep"
 
 
 def test_wake_word_score_and_threshold_rejection_logging(tmp_path: Path) -> None:
@@ -195,13 +219,14 @@ def test_wake_queue_overflow_and_audio_out_queue_diagnostics(tmp_path: Path) -> 
     log_dir = tmp_path / "queues"
     runtime_log.init_logging(log_dir=log_dir, force=True)
 
-    # 1) WakeWordDetector queue overflow
+    # 1) WakeWordDetector queue overflow (feed stays non-blocking; worker flushes logs)
     det = WakeWordDetector(on_detect=lambda: None, logger=lambda _m: None)
     det._running = True
     frame = np.zeros(160, dtype=np.int16)
     for _ in range(55):
         det.feed(frame)
     assert det._dropped_frames == 5
+    det._flush_feed_diagnostics()
 
     # 2) main.JarvisLive._enqueue_realtime_audio saturation
     import main as app_main
@@ -219,7 +244,7 @@ def test_wake_queue_overflow_and_audio_out_queue_diagnostics(tmp_path: Path) -> 
 
     runtime_log.shutdown_logging()
     contents = _read_all_logs(log_dir)
-    assert "Wake queue overflow: dropped_total=1" in contents
+    assert "Wake queue overflow: dropped_total=5" in contents
     assert "Audio out_queue full: dropped_total=1" in contents
 
 

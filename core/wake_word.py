@@ -136,6 +136,8 @@ class WakeWordDetector:
         self._rate_log = runtime_log.RateLimitedLogger(self._log, interval_s=5.0)
         self._dropped_frames = 0
         self._feed_errors = 0
+        self._logged_drops = 0
+        self._logged_feed_errors = 0
         self._log.info(f"Detector initialized (model={WAKE_MODEL}, threshold={self._threshold:.3f})")
 
     def start(self) -> bool:
@@ -166,6 +168,7 @@ class WakeWordDetector:
         return True
 
     def stop(self) -> None:
+        self._flush_feed_diagnostics()
         alive = bool(self._thread and self._thread.is_alive())
         self._log.info(
             f"Stopping wake-word detector (thread_alive={alive}, "
@@ -200,6 +203,32 @@ class WakeWordDetector:
         except Exception:
             pass
 
+    def _flush_feed_diagnostics(self) -> None:
+        """Emit aggregated feed() drop/error counters off the real-time audio callback."""
+        dropped = self._dropped_frames
+        if dropped > self._logged_drops:
+            self._logged_drops = dropped
+            self._rate_log.record(
+                "queue_full",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"Wake queue overflow: dropped_total={int(meta.get('total', 0))} "
+                    f"(suppressed={sup})"
+                ),
+                total=dropped,
+            )
+        errs = self._feed_errors
+        if errs > self._logged_feed_errors:
+            self._logged_feed_errors = errs
+            self._rate_log.record(
+                "feed_error",
+                logging.ERROR,
+                lambda sup, meta: (
+                    f"Wake feed errors: total={int(meta.get('total', 0))} (suppressed={sup})"
+                ),
+                total=errs,
+            )
+
     def feed(self, frame_int16) -> None:
         """Called from the mic callback (real-time thread). Must stay cheap and
         never block — the frame is copied and dropped if the queue is backed up."""
@@ -211,29 +240,8 @@ class WakeWordDetector:
             self._queue.put_nowait(data)
         except queue.Full:
             self._dropped_frames += 1
-            dropped = self._dropped_frames
-            self._rate_log.record(
-                "queue_full",
-                logging.WARNING,
-                lambda sup, meta: (
-                    f"Wake queue overflow: dropped_total={int(meta.get('total', 0))} "
-                    f"(suppressed={sup})"
-                ),
-                total=dropped,
-            )
-        except Exception as e:
+        except Exception:
             self._feed_errors += 1
-            errs = self._feed_errors
-            self._rate_log.record(
-                "feed_error",
-                logging.ERROR,
-                lambda sup, meta: (
-                    f"Wake feed error ({meta.get('err', 'unknown')}): "
-                    f"total={int(meta.get('total', 0))} (suppressed={sup})"
-                ),
-                total=errs,
-                err=runtime_log.format_exception(e),
-            )
 
     def _loop(self) -> None:
         import numpy as np
@@ -241,6 +249,7 @@ class WakeWordDetector:
             while self._running:
                 try:
                     frame = self._queue.get()
+                    self._flush_feed_diagnostics()
                     if frame is None or not self._running:
                         break
                     if self._reset_pending:

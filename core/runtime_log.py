@@ -17,6 +17,7 @@ import logging
 import os
 import platform
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -61,12 +62,28 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Key-value pairs in text/JSON/reprs (e.g. api_key='...', token: ..., xi-api-key=...)
+    # Key-value pairs in text/JSON/reprs (e.g. api_key='...', "token": "...", password="with spaces")
     (
         re.compile(
-            r"(?i)(\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
-            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd)"
-            r"['\"]?\s*[:=]\s*['\"]?)([^\s,'\"&;}\]]+)"
+            r'(?i)(["\']?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|'
+            r'access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b'
+            r'["\']?\s*[:=]\s*")([^"\r\n]*)(")'
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
+            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
+            r"['\"]?\s*[:=]\s*')([^'\r\n]*)(')"
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
+            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
+            r"['\"]?\s*[:=]\s*)([^\s,'\"&;}\]]+)"
         ),
         r"\1[REDACTED]",
     ),
@@ -154,42 +171,74 @@ class _SafeRotatingFileHandler(RotatingFileHandler):
             pass
 
 
+def _is_safe_owned_dir(path: Path) -> bool:
+    """Reject symlinks and directories owned by another user (POSIX)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None and st.st_uid != getuid():
+        return False
+    return True
+
+
+def _probe_writable_dir(cand: Path, private_mode: bool = False) -> bool:
+    """Create/validate `cand` and atomically probe writability without following symlinks."""
+    if cand.exists():
+        if not _is_safe_owned_dir(cand):
+            return False
+    else:
+        cand.mkdir(mode=0o700 if private_mode else 0o755, parents=True, exist_ok=True)
+        if not _is_safe_owned_dir(cand):
+            return False
+
+    probe = cand / ".write_probe"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(probe), flags, 0o600)
+    try:
+        pass
+    finally:
+        os.close(fd)
+        probe.unlink(missing_ok=True)
+    return True
+
+
 def get_log_dir(override: str | Path | None = None) -> Path:
     """Return a user-writable log directory, creating it if possible."""
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, bool]] = []
     if override is not None:
-        candidates.append(Path(override))
+        candidates.append((Path(override), False))
     env_dir = (os.environ.get("OPENAGENT_LOG_DIR") or "").strip()
     if env_dir:
-        candidates.append(Path(env_dir))
+        candidates.append((Path(env_dir), False))
 
     system = platform.system()
     if system == "Windows":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        candidates.append(base / "OpenAgent" / "logs")
+        candidates.append((base / "OpenAgent" / "logs", False))
     elif system == "Darwin":
-        candidates.append(Path.home() / "Library" / "Application Support" / "OpenAgent" / "logs")
+        candidates.append((Path.home() / "Library" / "Application Support" / "OpenAgent" / "logs", False))
     else:
         base = Path(
             os.environ.get("XDG_STATE_HOME")
             or os.environ.get("XDG_DATA_HOME")
             or (Path.home() / ".local" / "state")
         )
-        candidates.append(base / "openagent" / "logs")
+        candidates.append((base / "openagent" / "logs", False))
 
-    candidates.append(Path(tempfile.gettempdir()) / "openagent-logs")
+    candidates.append((Path(tempfile.gettempdir()) / "openagent-logs", True))
 
-    for cand in candidates:
+    for cand, is_shared_tmp in candidates:
         try:
-            cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".write_probe"
-            probe.write_text("", encoding="utf-8")
-            probe.unlink(missing_ok=True)
-            return cand
+            if _probe_writable_dir(cand, private_mode=is_shared_tmp):
+                return cand
         except Exception:
             continue
 
-    return Path(tempfile.gettempdir()) / "openagent-logs"
+    return Path(tempfile.mkdtemp(prefix="openagent-logs-"))
 
 
 def get_log_file() -> Path | None:
