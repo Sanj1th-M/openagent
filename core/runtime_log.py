@@ -1,0 +1,492 @@
+"""
+Persistent, thread-safe, secret-redacting runtime logging and environment
+diagnostics for OpenAgent / Jarvis.
+
+Design goals:
+  • Never crash the caller — every logging and initialization path fails safely.
+  • Never expose secrets — API keys, bearer tokens, passwords, and raw audio
+    or conversation payloads are redacted or excluded.
+  • User-writable storage — logs live under the OS user data directory
+    (e.g. %LOCALAPPDATA%/OpenAgent/logs on Windows), with temp-dir fallback.
+  • Low overhead on audio paths — RateLimitedLogger aggregates high-frequency
+    events (dropped frames, threshold misses, PortAudio status flags).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import platform
+import re
+import stat
+import sys
+import tempfile
+import threading
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB per file
+DEFAULT_BACKUP_COUNT = 5
+MAX_LOG_LINE_LEN = 2000
+
+_LOGGER_NAME = "openagent.runtime"
+_INIT_LOCK = threading.Lock()
+_ENV_LOCK = threading.Lock()
+_CONFIGURED_LOG_FILE: Path | None = None
+_ACTIVE_HANDLER: logging.Handler | None = None
+_EXTRA_SECRETS: set[str] = set()
+
+_SECRET_ENV_VARS = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+)
+
+# Patterns matched case-insensitively or structurally to scrub accidental leaks
+# in exception messages, URLs, or third-party library errors.
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Google / Gemini API keys
+    (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_KEY]"),
+    # OpenAI / Anthropic / generic sk- tokens
+    (re.compile(r"\bsk-(?:proj-|ant-)?[0-9A-Za-z_\-]{16,}"), "[REDACTED_TOKEN]"),
+    # Bearer / Authorization tokens
+    (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 [REDACTED_TOKEN]"),
+    # URL query parameters holding keys/tokens
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|key|token|access_token|auth|secret|password)=)[^&\s'\"]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Key-value pairs in text/JSON/reprs (e.g. api_key='...', "token": "...", password="with spaces")
+    (
+        re.compile(
+            r'(?i)(["\']?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|'
+            r'access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b'
+            r'["\']?\s*[:=]\s*")([^"\r\n]*)(")'
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
+            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
+            r"['\"]?\s*[:=]\s*')([^'\r\n]*)(')"
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
+            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
+            r"['\"]?\s*[:=]\s*)([^\s,'\"&;}\]]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def register_secret(secret: str | None) -> None:
+    """Register an exact secret value to be scrubbed from all log output."""
+    if not secret or not isinstance(secret, str):
+        return
+    cleaned = secret.strip()
+    if len(cleaned) < 8:
+        return
+    with _ENV_LOCK:
+        _EXTRA_SECRETS.add(cleaned)
+
+
+def _known_secrets() -> tuple[str, ...]:
+    secrets: set[str] = set()
+    for var in _SECRET_ENV_VARS:
+        val = (os.environ.get(var) or "").strip()
+        if len(val) >= 8:
+            secrets.add(val)
+    with _ENV_LOCK:
+        secrets.update(_EXTRA_SECRETS)
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def sanitize_text(text: Any, max_len: int = MAX_LOG_LINE_LEN) -> str:
+    """Scrub secrets/credentials and bound line length. Never raises."""
+    try:
+        out = str(text)
+    except Exception:
+        return "<unprintable>"
+
+    for secret in _known_secrets():
+        if secret in out:
+            out = out.replace(secret, "[REDACTED]")
+
+    for pattern, repl in _REDACT_PATTERNS:
+        out = pattern.sub(repl, out)
+
+    out = out.replace("\r", " ").replace("\n", " | ")
+    if max_len > 0 and len(out) > max_len:
+        out = out[: max_len - 15] + "…[truncated]"
+    return out
+
+
+def format_exception(exc: BaseException) -> str:
+    """Return a sanitized, single-line exception summary."""
+    try:
+        detail = sanitize_text(str(exc))
+        name = type(exc).__name__
+        return f"{name}: {detail}" if detail else name
+    except Exception:
+        return type(exc).__name__
+
+
+class _RedactingFilter(logging.Filter):
+    """Sanitize formatted log records and inject default component metadata."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not hasattr(record, "component"):
+            record.component = "runtime"  # type: ignore[attr-defined]
+        try:
+            msg = record.getMessage()
+            record.msg = sanitize_text(msg)
+            record.args = ()
+        except Exception:
+            record.msg = "<log-format-error>"
+            record.args = ()
+        return True
+
+
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that swallows filesystem/encoding errors gracefully."""
+
+    def handleError(self, record: logging.LogRecord) -> None:  # pragma: no cover
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except Exception:
+            pass
+
+
+def _is_safe_owned_dir(path: Path) -> bool:
+    """Reject symlinks and directories owned by another user (POSIX)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None and st.st_uid != getuid():
+        return False
+    return True
+
+
+def _probe_writable_dir(cand: Path, private_mode: bool = False) -> bool:
+    """Create/validate `cand` and atomically probe writability without following symlinks."""
+    if cand.exists():
+        if not _is_safe_owned_dir(cand):
+            return False
+    else:
+        cand.mkdir(mode=0o700 if private_mode else 0o755, parents=True, exist_ok=True)
+        if not _is_safe_owned_dir(cand):
+            return False
+
+    probe = cand / ".write_probe"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(probe), flags, 0o600)
+    try:
+        pass
+    finally:
+        os.close(fd)
+        probe.unlink(missing_ok=True)
+    return True
+
+
+def get_log_dir(override: str | Path | None = None) -> Path:
+    """Return a user-writable log directory, creating it if possible."""
+    candidates: list[tuple[Path, bool]] = []
+    if override is not None:
+        candidates.append((Path(override), False))
+    env_dir = (os.environ.get("OPENAGENT_LOG_DIR") or "").strip()
+    if env_dir:
+        candidates.append((Path(env_dir), False))
+
+    system = platform.system()
+    if system == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidates.append((base / "OpenAgent" / "logs", False))
+    elif system == "Darwin":
+        candidates.append((Path.home() / "Library" / "Application Support" / "OpenAgent" / "logs", False))
+    else:
+        base = Path(
+            os.environ.get("XDG_STATE_HOME")
+            or os.environ.get("XDG_DATA_HOME")
+            or (Path.home() / ".local" / "state")
+        )
+        candidates.append((base / "openagent" / "logs", False))
+
+    candidates.append((Path(tempfile.gettempdir()) / "openagent-logs", True))
+
+    for cand, is_shared_tmp in candidates:
+        try:
+            if _probe_writable_dir(cand, private_mode=is_shared_tmp):
+                return cand
+        except Exception:
+            continue
+
+    return Path(tempfile.mkdtemp(prefix="openagent-logs-"))
+
+
+def get_log_file() -> Path | None:
+    """Return the active rotating log file path, or None if file logging is inactive."""
+    with _INIT_LOCK:
+        return _CONFIGURED_LOG_FILE
+
+
+def init_logging(
+    log_dir: str | Path | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    backup_count: int = DEFAULT_BACKUP_COUNT,
+    level: int = logging.INFO,
+    force: bool = False,
+) -> Path | None:
+    """Initialize rotating file logging for OpenAgent. Idempotent and never raises."""
+    global _CONFIGURED_LOG_FILE, _ACTIVE_HANDLER
+    with _INIT_LOCK:
+        if _ACTIVE_HANDLER is not None and not force:
+            return _CONFIGURED_LOG_FILE
+
+        logger = logging.getLogger(_LOGGER_NAME)
+        logger.setLevel(level)
+        logger.propagate = False
+
+        if _ACTIVE_HANDLER is not None:
+            try:
+                logger.removeHandler(_ACTIVE_HANDLER)
+                _ACTIVE_HANDLER.close()
+            except Exception:
+                pass
+            _ACTIVE_HANDLER = None
+            _CONFIGURED_LOG_FILE = None
+
+        # Remove any stray NullHandlers before attaching fresh handler
+        for existing in list(logger.handlers):
+            try:
+                logger.removeHandler(existing)
+                existing.close()
+            except Exception:
+                pass
+
+        try:
+            target_dir = get_log_dir(override=log_dir)
+            log_path = target_dir / "openagent.log"
+            handler = _SafeRotatingFileHandler(
+                log_path,
+                maxBytes=max(1024, int(max_bytes)),
+                backupCount=max(1, int(backup_count)),
+                encoding="utf-8",
+                errors="replace",
+                delay=False,
+            )
+            handler.setLevel(level)
+            handler.setFormatter(
+                logging.Formatter(
+                    fmt="%(asctime)s.%(msecs)03d %(levelname)s [%(component)s] [%(threadName)s] %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+            )
+            handler.addFilter(_RedactingFilter())
+            logger.addHandler(handler)
+            _ACTIVE_HANDLER = handler
+            _CONFIGURED_LOG_FILE = log_path
+            return log_path
+        except Exception:
+            try:
+                logger.addHandler(logging.NullHandler())
+            except Exception:
+                pass
+            _ACTIVE_HANDLER = None
+            _CONFIGURED_LOG_FILE = None
+            return None
+
+
+def shutdown_logging() -> None:
+    """Flush and close the active log handler. Safe to call multiple times."""
+    global _ACTIVE_HANDLER, _CONFIGURED_LOG_FILE
+    with _INIT_LOCK:
+        logger = logging.getLogger(_LOGGER_NAME)
+        if _ACTIVE_HANDLER is not None:
+            try:
+                _ACTIVE_HANDLER.flush()
+            except Exception:
+                pass
+            try:
+                logger.removeHandler(_ACTIVE_HANDLER)
+                _ACTIVE_HANDLER.close()
+            except Exception:
+                pass
+            _ACTIVE_HANDLER = None
+        _CONFIGURED_LOG_FILE = None
+
+
+class ComponentLogger:
+    """Thin component-tagged logger whose methods never raise."""
+
+    def __init__(self, component: str):
+        self._component = component
+
+    def _log(self, level: int, msg: str) -> None:
+        try:
+            safe_msg = sanitize_text(msg)
+            logger = logging.getLogger(_LOGGER_NAME)
+            if not logger.handlers:
+                logger.addHandler(logging.NullHandler())
+            logger.log(level, safe_msg, extra={"component": self._component})
+        except Exception:
+            pass
+
+    def debug(self, msg: str) -> None:
+        self._log(logging.DEBUG, msg)
+
+    def info(self, msg: str) -> None:
+        self._log(logging.INFO, msg)
+
+    def warning(self, msg: str) -> None:
+        self._log(logging.WARNING, msg)
+
+    def error(self, msg: str) -> None:
+        self._log(logging.ERROR, msg)
+
+    def exception_safe(self, prefix: str, exc: BaseException, level: int = logging.ERROR) -> None:
+        self._log(level, f"{prefix}: {format_exception(exc)}")
+
+
+def get_logger(component: str) -> ComponentLogger:
+    """Return a safe, component-tagged logger."""
+    return ComponentLogger(component)
+
+
+class RateLimitedLogger:
+    """Aggregate high-frequency events so logs stay bounded without losing counts."""
+
+    def __init__(self, logger: ComponentLogger, interval_s: float = 5.0):
+        self._logger = logger
+        self._interval_s = max(0.0, float(interval_s))
+        self._lock = threading.Lock()
+        self._state: dict[str, dict[str, Any]] = {}
+
+    def record(
+        self,
+        key: str,
+        level: int,
+        builder: Callable[[int, dict[str, Any]], str],
+        **meta: Any,
+    ) -> bool:
+        """Record an event occurrence; emit at most once per `interval_s` per `key`.
+
+        Returns True if a log line was emitted on this call.
+        """
+        now = time.monotonic()
+        emit_msg: str | None = None
+        with self._lock:
+            entry = self._state.get(key)
+            if entry is None:
+                entry = {"last_emit": 0.0, "suppressed": 0, "meta": {}}
+                self._state[key] = entry
+            for mk, mv in meta.items():
+                if isinstance(mv, (int, float)) and isinstance(entry["meta"].get(mk), (int, float)):
+                    entry["meta"][mk] = max(entry["meta"][mk], mv)
+                else:
+                    entry["meta"][mk] = mv
+
+            if entry["last_emit"] == 0.0 or (now - entry["last_emit"]) >= self._interval_s:
+                suppressed = int(entry["suppressed"])
+                merged_meta = dict(entry["meta"])
+                entry["suppressed"] = 0
+                entry["meta"] = {}
+                entry["last_emit"] = now
+                try:
+                    emit_msg = builder(suppressed, merged_meta)
+                except Exception:
+                    emit_msg = key
+            else:
+                entry["suppressed"] = int(entry["suppressed"]) + 1
+
+        if emit_msg is not None:
+            self._logger._log(level, emit_msg)
+            return True
+        return False
+
+
+def check_python_environment(
+    wake_enabled: bool,
+    wake_installed_fn: Callable[[], bool] | None = None,
+    wake_ready_fn: Callable[[], bool] | None = None,
+    project_root: Path | None = None,
+    executable: str | None = None,
+) -> dict[str, Any]:
+    """Inspect the active Python interpreter and wake-word readiness.
+
+    Detects mismatches such as running from system Python instead of the
+    project's `.venv`, which can silently disable wake-word mode when models
+    are installed only in `.venv`. Never modifies anything.
+    """
+    exe = executable or sys.executable
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    in_venv = (
+        executable is None and sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+    ) or (".venv" in str(exe).lower() or "venv" in str(exe).lower())
+
+    root = project_root or Path(__file__).resolve().parent.parent
+    venv_candidates = (
+        root / ".venv" / "Scripts" / "python.exe",
+        root / ".venv" / "bin" / "python",
+    )
+    expected_venv: str | None = next((str(p) for p in venv_candidates if p.exists()), None)
+
+    wake_installed = False
+    wake_ready = False
+    if wake_installed_fn is not None:
+        try:
+            wake_installed = bool(wake_installed_fn())
+        except Exception:
+            wake_installed = False
+    if wake_ready_fn is not None:
+        try:
+            wake_ready = bool(wake_ready_fn())
+        except Exception:
+            wake_ready = False
+
+    warning: str | None = None
+    if wake_enabled and not wake_ready:
+        if expected_venv and not in_venv:
+            warning = (
+                f"Wake word is enabled, but models are not ready in active interpreter "
+                f"'{exe}' (Python {py_ver}, installed={wake_installed}, ready={wake_ready}). "
+                f"Launch using project virtualenv '{expected_venv}' or download models for this interpreter."
+            )
+        else:
+            warning = (
+                f"Wake word is enabled, but models are not ready in active interpreter "
+                f"'{exe}' (Python {py_ver}, installed={wake_installed}, ready={wake_ready})."
+            )
+    elif expected_venv and not in_venv:
+        warning = (
+            f"Running outside project virtualenv via '{exe}' (Python {py_ver}); "
+            f"expected '{expected_venv}'."
+        )
+
+    return {
+        "interpreter": exe,
+        "python_version": py_ver,
+        "in_venv": in_venv,
+        "expected_venv": expected_venv,
+        "wake_enabled": bool(wake_enabled),
+        "wake_installed": wake_installed,
+        "wake_ready": wake_ready,
+        "warning": warning,
+    }

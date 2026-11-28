@@ -17,12 +17,15 @@ CPU. The pretrained wake phrase used here is "Hey Jarvis".
 """
 from __future__ import annotations
 
+import logging
 import queue
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Callable
+
+from core import runtime_log
 
 # Pretrained openwakeword model that listens for "Hey Jarvis".
 WAKE_MODEL = "hey_jarvis"
@@ -129,18 +132,28 @@ class WakeWordDetector:
         self._model = None
         self._ready = False
         self._reset_pending = False
+        self._log = runtime_log.get_logger("wake_word")
+        self._rate_log = runtime_log.RateLimitedLogger(self._log, interval_s=5.0)
+        self._dropped_frames = 0
+        self._feed_errors = 0
+        self._logged_drops = 0
+        self._logged_feed_errors = 0
+        self._log.info(f"Detector initialized (model={WAKE_MODEL}, threshold={self._threshold:.3f})")
 
     def start(self) -> bool:
         """Load the model and spawn the inference thread. Returns True on success.
         Safe to call again — a no-op if already running. Never raises."""
         if self._running:
+            self._log.debug("start() called while detector already running")
             return True
+        self._log.info(f"Starting wake-word detector (model={WAKE_MODEL})")
         try:
             from openwakeword.model import Model
             self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
+            self._log.exception_safe("Wake-word model load failed", e)
             self._model = None
             return False
         self._running = True
@@ -148,9 +161,19 @@ class WakeWordDetector:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
         self._thread.start()
         self._logger("Wake word: listening for 'Hey Jarvis'.")
+        self._log.info(
+            f"Detector started (model={WAKE_MODEL}, threshold={self._threshold:.3f}, "
+            f"thread={self._thread.name})"
+        )
         return True
 
     def stop(self) -> None:
+        self._flush_feed_diagnostics()
+        alive = bool(self._thread and self._thread.is_alive())
+        self._log.info(
+            f"Stopping wake-word detector (thread_alive={alive}, "
+            f"dropped_frames={self._dropped_frames}, feed_errors={self._feed_errors})"
+        )
         self._running = False
         # unblock the thread if it's waiting on the queue
         try:
@@ -180,6 +203,32 @@ class WakeWordDetector:
         except Exception:
             pass
 
+    def _flush_feed_diagnostics(self) -> None:
+        """Emit aggregated feed() drop/error counters off the real-time audio callback."""
+        dropped = self._dropped_frames
+        if dropped > self._logged_drops:
+            self._logged_drops = dropped
+            self._rate_log.record(
+                "queue_full",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"Wake queue overflow: dropped_total={int(meta.get('total', 0))} "
+                    f"(suppressed={sup})"
+                ),
+                total=dropped,
+            )
+        errs = self._feed_errors
+        if errs > self._logged_feed_errors:
+            self._logged_feed_errors = errs
+            self._rate_log.record(
+                "feed_error",
+                logging.ERROR,
+                lambda sup, meta: (
+                    f"Wake feed errors: total={int(meta.get('total', 0))} (suppressed={sup})"
+                ),
+                total=errs,
+            )
+
     def feed(self, frame_int16) -> None:
         """Called from the mic callback (real-time thread). Must stay cheap and
         never block — the frame is copied and dropped if the queue is backed up."""
@@ -190,39 +239,69 @@ class WakeWordDetector:
             data = frame_int16[:, 0].copy() if getattr(frame_int16, "ndim", 1) > 1 else frame_int16.copy()
             self._queue.put_nowait(data)
         except queue.Full:
-            pass
+            self._dropped_frames += 1
         except Exception:
-            pass
+            self._feed_errors += 1
 
     def _loop(self) -> None:
         import numpy as np
-        while self._running:
-            try:
-                frame = self._queue.get()
-                if frame is None or not self._running:
-                    break
-                if self._reset_pending:
-                    self._reset_pending = False
-                    self._reset_model()
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
-                score = 0.0
-                if isinstance(scores, dict):
-                    # match the jarvis model regardless of exact key suffix
-                    for k, v in scores.items():
-                        if "jarvis" in k.lower():
-                            score = max(score, float(v))
-                    if score == 0.0 and scores:
-                        score = max(float(v) for v in scores.values())
-                if score >= self._threshold:
-                    # drain any backlog and clear the model, so one utterance is one wake
-                    self._drain()
-                    self._reset_model()
-                    try:
-                        self._on_detect()
-                    except Exception as e:
-                        self._logger(f"Wake word: on_detect error — {e}")
-            except Exception as e:
-                self._logger(f"Wake word: inference error — {e}")
+        try:
+            while self._running:
+                try:
+                    frame = self._queue.get()
+                    self._flush_feed_diagnostics()
+                    if frame is None or not self._running:
+                        break
+                    if self._reset_pending:
+                        self._reset_pending = False
+                        self._reset_model()
+                    scores = self._model.predict(np.asarray(frame, dtype=np.int16))
+                    score = 0.0
+                    if isinstance(scores, dict):
+                        # match the jarvis model regardless of exact key suffix
+                        for k, v in scores.items():
+                            if "jarvis" in k.lower():
+                                score = max(score, float(v))
+                        if score == 0.0 and scores:
+                            score = max(float(v) for v in scores.values())
+                    if score >= self._threshold:
+                        self._log.info(
+                            f"Wake word detected (model={WAKE_MODEL}, score={score:.4f}, "
+                            f"threshold={self._threshold:.3f})"
+                        )
+                        # drain any backlog and clear the model, so one utterance is one wake
+                        self._drain()
+                        self._reset_model()
+                        try:
+                            self._on_detect()
+                        except Exception as e:
+                            self._logger(f"Wake word: on_detect error — {e}")
+                            self._log.exception_safe("Wake on_detect callback error", e)
+                    elif score >= 0.15:
+                        self._rate_log.record(
+                            "threshold_reject",
+                            logging.INFO,
+                            lambda sup, meta: (
+                                f"Wake score below threshold: max_score={float(meta.get('max_score', 0.0)):.4f} "
+                                f"threshold={self._threshold:.3f} (suppressed={sup})"
+                            ),
+                            max_score=score,
+                        )
+                except Exception as e:
+                    self._logger(f"Wake word: inference error — {e}")
+                    self._rate_log.record(
+                        "inference_error",
+                        logging.ERROR,
+                        lambda sup, meta: (
+                            f"Wake inference error: {meta.get('err', 'unknown')} (suppressed={sup})"
+                        ),
+                        err=runtime_log.format_exception(e),
+                    )
+        finally:
+            if self._running:
+                self._log.error("Detector thread exited unexpectedly while _running=True")
+            else:
+                self._log.info("Detector thread exited cleanly")
 
     def _drain(self) -> None:
         try:
