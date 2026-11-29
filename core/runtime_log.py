@@ -67,8 +67,8 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             rf"""(?i)(["']?\b(?:{_CREDENTIAL_FIELDS})\b["']?\s*[:=]\s*)(?=(["']))"""
-            rf"""(?:"(?:[^"\\\r\n]|\\(?!"\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=])[^\r\n])*"|"""
-            rf"""'(?:[^'\\\r\n]|\\(?!'\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=])[^\r\n])*'|"""
+            rf"""(?:"(?:[^"\\\r\n]|\\(?!"\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*"|"""
+            rf"""'(?:[^'\\\r\n]|\\(?!'\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*'|"""
             r""""[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)"""
         ),
         r"\1\2[REDACTED]\2",
