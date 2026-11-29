@@ -133,7 +133,7 @@ Apply these controls whenever a change touches the corresponding surface:
    - Never replace meaningful sanitized log calls with placeholder constants just to silence a scanner.
 3. **Input Validation & Reflected XSS Prevention**:
    - Validate and bound all external, route, WebSocket, and LLM-supplied inputs explicitly (types, lengths, character sets, allowed enum values).
-   - Never interpolate server values or user-controlled data into HTML or `<script>` blocks with raw f-strings; use `json.dumps(...)` inside `<script>` (or proper HTML escaping in HTML text/attributes).
+   - Never interpolate server values or user-controlled data into HTML or `<script>` blocks with raw f-strings; inside `<script>`, use HTML-safe JSON serialization (escape `<` as `\u003c` after `json.dumps(...)` or use an HTML-safe JSON serializer so `</script>` cannot break out of the tag), and use proper HTML escaping in HTML text/attributes.
 4. **URL Validation & Network Security**:
    - Never trust substring checks like `"example.com" in url` for security or key-routing decisions. Parse with `urllib.parse.urlsplit`, verify `scheme == "https"` (for sensitive credentials/tokens) and exact `hostname` equality (or explicit allowlist).
    - Disable automatic redirects (`follow_redirects=False`) when sending credentials/API keys, and explicitly reject `3xx` responses (`status_code >= 300`) so redirects do not silently succeed with empty bodies or leak headers.
@@ -143,7 +143,7 @@ Apply these controls whenever a change touches the corresponding surface:
    - Enforce canonical containment: resolve the trusted base directory, validate input against a strict name allowlist, match against existing directory entries where applicable (`base.iterdir()`), reject symlinks (`is_symlink()` and `os.O_NOFOLLOW` where supported), resolve and verify `path.relative_to(base)`, and verify `is_file()`.
    - For temp or log directories in shared locations, verify ownership (`os.lstat` + `st_uid == os.getuid()` on POSIX), probe with `O_CREAT | O_EXCL | O_NOFOLLOW`, or use `tempfile.mkdtemp(...)`.
 6. **Authentication & Authorization**:
-   - Enforce session/bearer token validation (`_auth` / `_valid`) on every dashboard HTTP route and WebSocket endpoint, and revoke active live tokens alongside persistent device tokens on revocation.
+   - Enforce session/bearer token validation (`_auth` / `_valid`) on every dashboard HTTP route and WebSocket endpoint, except the login bootstrap routes (`/login`, `/auto-login`), which must validate their own credentials before issuing a token. Revoke active live tokens alongside persistent device tokens on revocation.
    - Use `hmac.compare_digest` for secret comparisons (`core/cloud.py::secret_matches`).
    - Route destructive/irreversible assistant actions through `core/confirm.py::request(...)`, never model-controlled confirmation flags.
 7. **Safe Subprocess Execution**:

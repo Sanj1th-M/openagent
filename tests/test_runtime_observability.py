@@ -179,12 +179,20 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
             r'token="https://example.test/?key=dummy\"suffix" state=ok',
             'token="[REDACTED]" state=ok',
         ),
+        (r'password="head\"private-tail', 'password="[REDACTED]"'),
+        (r"password='head\'private-tail", "password='[REDACTED]'"),
+        ("client_secret=sample-value", "client_secret=[REDACTED]"),
+        ("client_secret=[REDACTED]secret-tail", "client_secret=[REDACTED]"),
     ],
 )
 def test_quoted_credential_redaction(message: str, expected: str) -> None:
     sanitized = runtime_log.sanitize_text(message)
     assert sanitized == expected
     assert runtime_log.sanitize_text(sanitized) == expected
+    if "private-tail" in message:
+        assert "private-tail" not in sanitized
+    if "secret-tail" in message:
+        assert "secret-tail" not in sanitized
 
 
 def test_logging_failures_never_crash_application(tmp_path: Path, monkeypatch) -> None:
