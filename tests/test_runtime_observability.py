@@ -156,7 +156,15 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
     ("message", "expected"),
     [
         (r'password="dummy secret\"', 'password="[REDACTED]"'),
-        (r"secret='dummy secret\' suffix", "secret='[REDACTED]'"),
+        (r"secret='dummy secret\' suffix", "secret='[REDACTED]' suffix"),
+        (
+            r'password="dummy\" token="secret2" state=ok',
+            'password="[REDACTED]" token="[REDACTED]" state=ok',
+        ),
+        (
+            r"password='dummy\' token='secret2' state=ok",
+            "password='[REDACTED]' token='[REDACTED]' state=ok",
+        ),
         ('token="dummy secret' + "\\", 'token="[REDACTED]"'),
         ("token='dummy secret\\\r\nstate=ok", "token='[REDACTED]'  | state=ok"),
         ('token="dummy secret\nstate=ok', 'token="[REDACTED]" | state=ok'),
