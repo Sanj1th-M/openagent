@@ -46,6 +46,12 @@ _SECRET_ENV_VARS = (
     "ANTHROPIC_API_KEY",
 )
 
+_CREDENTIAL_FIELDS = (
+    r"gemini_api_key|google_api_key|api[_-]?key|x[-_]api[-_]key|xi-api-key|"
+    r"access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|authorization|bearer|token|secret|password|passwd"
+)
+
 # Patterns matched case-insensitively or structurally to scrub accidental leaks
 # in exception messages, URLs, or third-party library errors.
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -55,35 +61,29 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-(?:proj-|ant-)?[0-9A-Za-z_\-]{16,}"), "[REDACTED_TOKEN]"),
     # Bearer / Authorization tokens
     (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 [REDACTED_TOKEN]"),
+    # Match quoted values before query parameters can strip their escapes.
+    # Without a closing quote, consume through the line boundary, including
+    # any dangling backslash, and close the replacement for repeated sanitization.
+    (
+        re.compile(
+            rf"""(?i)(["']?\b(?:{_CREDENTIAL_FIELDS})\b["']?\s*[:=]\s*)(?=(["']))"""
+            rf"""(?:"(?:[^"\\\r\n]|\\(?!"\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*"|"""
+            rf"""'(?:[^'\\\r\n]|\\(?!'\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*'|"""
+            r""""[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)"""
+        ),
+        r"\1\2[REDACTED]\2",
+    ),
     # URL query parameters holding keys/tokens
     (
         re.compile(
-            r"(?i)([?&](?:api[_-]?key|key|token|access_token|auth|secret|password)=)[^&\s'\"]+"
+            rf"(?i)([?&](?:{_CREDENTIAL_FIELDS}|key|auth)=)[^&\s'\"]+"
         ),
         r"\1[REDACTED]",
     ),
-    # Key-value pairs in text/JSON/reprs (e.g. api_key='...', "token": "...", password="with spaces")
+    # Unquoted key-value pairs in text.
     (
         re.compile(
-            r'(?i)(["\']?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|'
-            r'access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b'
-            r'["\']?\s*[:=]\s*")([^"\r\n]*)(")'
-        ),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(
-            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
-            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
-            r"['\"]?\s*[:=]\s*')([^'\r\n]*)(')"
-        ),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(
-            r"(?i)(['\"]?\b(?:gemini_api_key|google_api_key|api[_-]?key|xi-api-key|"
-            r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b"
-            r"['\"]?\s*[:=]\s*)([^\s,'\"&;}\]]+)"
+            rf"(?i)(['\"]?\b(?:{_CREDENTIAL_FIELDS})\b['\"]?\s*[:=]\s*)([^\s,'\"&;}}\]]+)"
         ),
         r"\1[REDACTED]",
     ),
@@ -159,7 +159,23 @@ class _RedactingFilter(logging.Filter):
 
 
 class _SafeRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler that swallows filesystem/encoding errors gracefully."""
+    """RotatingFileHandler that refuses symlinks and swallows filesystem/encoding errors."""
+
+    def _open(self):
+        if Path(self.baseFilename).is_symlink():
+            raise PermissionError("Refusing symlinked log file")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | (os.O_TRUNC if "w" in self.mode else os.O_APPEND)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except Exception:
+            os.close(fd)
+            raise
 
     def handleError(self, record: logging.LogRecord) -> None:  # pragma: no cover
         return
@@ -187,6 +203,8 @@ def _is_safe_owned_dir(path: Path) -> bool:
 
 def _probe_writable_dir(cand: Path, private_mode: bool = False) -> bool:
     """Create/validate `cand` and atomically probe writability without following symlinks."""
+    if cand.is_symlink():
+        return False
     if cand.exists():
         if not _is_safe_owned_dir(cand):
             return False
@@ -238,7 +256,10 @@ def get_log_dir(override: str | Path | None = None) -> Path:
         except Exception:
             continue
 
-    return Path(tempfile.mkdtemp(prefix="openagent-logs-"))
+    private_tmp = Path(tempfile.mkdtemp(prefix="openagent-logs-"))
+    if not _is_safe_owned_dir(private_tmp):
+        raise PermissionError("No safe writable log directory available")
+    return private_tmp
 
 
 def get_log_file() -> Path | None:
@@ -284,6 +305,8 @@ def init_logging(
         try:
             target_dir = get_log_dir(override=log_dir)
             log_path = target_dir / "openagent.log"
+            if log_path.is_symlink():
+                raise PermissionError("Refusing symlinked log file")
             handler = _SafeRotatingFileHandler(
                 log_path,
                 maxBytes=max(1024, int(max_bytes)),
