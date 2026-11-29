@@ -990,6 +990,8 @@ def test_panel_settings_survive():
     restore = json.loads(cfg_file.read_text(encoding="utf-8")).get("providers") \
         if had_config else None
 
+    ov = None
+    ov2 = None
     try:
         save_provider_mode("gemini")
         save_pipeline(stt="", llm="", tts="")
@@ -1068,6 +1070,17 @@ def test_panel_settings_survive():
         check(f"all {len(combos)} boxes ignore the wheel unless focused",
               combos and all(isinstance(c, UI._ScrollSafeCombo) for c in combos))
     finally:
+        for w in (ov2, ov):
+            if w is not None:
+                try:
+                    w.close()
+                    w.deleteLater()
+                except Exception:
+                    pass
+        try:
+            app.processEvents()
+        except Exception:
+            pass
         from memory.config_manager import _patch_config
         _patch_config(providers=restore or {})
         if not had_config:
