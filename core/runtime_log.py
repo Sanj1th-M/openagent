@@ -67,9 +67,9 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             rf"""(?i)(["']?\b(?:{_CREDENTIAL_FIELDS})\b["']?\s*[:=]\s*)(?=(["']))"""
-            rf"""(?:"(?:[^"\\\r\n]|\\(?!"\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*"|"""
-            rf"""'(?:[^'\\\r\n]|\\(?!'\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*["'])[^\r\n])*'|"""
-            r""""[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)"""
+            rf"""(?:"(?:[^"\\\r\n]|\\(?:(?="\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*")|[^\r\n]))*"|"""
+            rf"""'(?:[^'\\\r\n]|\\(?:(?='\s+\b(?:{_CREDENTIAL_FIELDS})\b\s*[:=]\s*')|[^\r\n]))*'|"""
+            r"""[^\r\n]*)"""
         ),
         r"\1\2[REDACTED]\2",
     ),
@@ -80,10 +80,11 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Unquoted key-value pairs in text.
+    # Unquoted key-value pairs in text (keep existing [REDACTED*] markers intact).
     (
         re.compile(
-            rf"(?i)(['\"]?\b(?:{_CREDENTIAL_FIELDS})\b['\"]?\s*[:=]\s*)([^\s,'\"&;}}\]]+)"
+            rf"(?i)(['\"]?\b(?:{_CREDENTIAL_FIELDS})\b['\"]?\s*[:=]\s*)"
+            r"(?:[^\s,'\"&;}\]\[]|\[(?:REDACTED(?:_KEY|_TOKEN)?\]|(?!REDACTED(?:_KEY|_TOKEN)?\])))+"
         ),
         r"\1[REDACTED]",
     ),
