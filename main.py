@@ -830,6 +830,8 @@ class JarvisLive:
         self._shutdown_requested = False
         self._shutdown_event: asyncio.Event | None = None
         self._session_teardown_event: asyncio.Event | None = None
+        self._wrap_up_done_event: asyncio.Event | None = None
+        self._shutdown_pending_wrap = False
         self._run_task: asyncio.Task | None = None
         self._mic_task: asyncio.Task | None = None
         self._sleep_watch_task: asyncio.Task | None = None
@@ -1267,8 +1269,12 @@ class JarvisLive:
     async def _shutdown_async(self, timeout: float = 15.0) -> None:
         """Orderly async shutdown triggered from finish()."""
         self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
+        wrap_done = getattr(self, "_wrap_up_done_event", None)
         owner = getattr(self, "_shutdown_owner_task", None)
         if owner is not None and owner is not asyncio.current_task() and not owner.done():
+            self._shutdown_pending_wrap = False
+            if wrap_done is not None:
+                wrap_done.set()
             sup = getattr(self, "_mic_supervisor", None)
             if sup is not None:
                 sup.request_stop()
@@ -1280,7 +1286,12 @@ class JarvisLive:
             except Exception as e:
                 print(f"[JARVIS] voice shutdown wait cut short: {e!r}")
             return
-        await self._wrap_up()
+        try:
+            await self._wrap_up()
+        finally:
+            self._shutdown_pending_wrap = False
+            if wrap_done is not None:
+                wrap_done.set()
         ev = getattr(self, "_shutdown_event", None)
         if ev is not None:
             ev.set()
@@ -1323,11 +1334,7 @@ class JarvisLive:
         loop = getattr(self, "_loop", None)
         if loop is not None and loop.is_running():
             ev = getattr(self, "_shutdown_event", None)
-            if ev is not None:
-                try:
-                    loop.call_soon_threadsafe(ev.set)
-                except RuntimeError:
-                    pass
+            self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
             try:
                 running = asyncio.get_running_loop()
             except RuntimeError:
@@ -1335,17 +1342,33 @@ class JarvisLive:
             if running is loop:
                 run_task = getattr(self, "_run_task", None)
                 if run_task is not None and not run_task.done():
+                    self._shutdown_pending_wrap = True
                     self._shutdown_task = loop.create_task(self._shutdown_async(timeout=timeout))
-                elif len(getattr(self, "_session_log", ())) >= 3:
-                    self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
-                    self._keep_task(loop.create_task(self._wrap_up()))
+                else:
+                    if ev is not None:
+                        ev.set()
+                    if len(getattr(self, "_session_log", ())) >= 3:
+                        self._keep_task(loop.create_task(self._wrap_up()))
             else:
+                self._shutdown_pending_wrap = True
                 try:
                     asyncio.run_coroutine_threadsafe(
                         self._shutdown_async(timeout=timeout),
                         loop,
                     ).result(timeout)
                 except Exception as e:
+                    self._shutdown_pending_wrap = False
+                    if ev is not None:
+                        try:
+                            loop.call_soon_threadsafe(ev.set)
+                        except RuntimeError:
+                            pass
+                    wrap_done = getattr(self, "_wrap_up_done_event", None)
+                    if wrap_done is not None:
+                        try:
+                            loop.call_soon_threadsafe(wrap_done.set)
+                        except RuntimeError:
+                            pass
                     print(f"[JARVIS] wrap-up cut short: {type(e).__name__}")
                     self._rlog.exception_safe("Session wrap-up cut short", e, level=logging.WARNING)
         if sup is not None:
@@ -2792,7 +2815,7 @@ class JarvisLive:
 
                             # If this turn_complete ends an interrupted response, clear the
                             # flag and skip all further processing for that turn.
-                            if self._interrupted or getattr(self, "_shutdown_requested", False):
+                            if self._interrupted:
                                 self._interrupted = False
                                 in_buf  = []
                                 out_buf = []
@@ -2830,6 +2853,9 @@ class JarvisLive:
                                         "ts": datetime.now().isoformat(),
                                     }))
                             out_buf = []
+
+                            if getattr(self, "_shutdown_requested", False):
+                                continue
 
                             if self._vision_close_pending:
                                 # This turn_complete IS the vision answer — close camera + release busy flag
@@ -3509,8 +3535,11 @@ class JarvisLive:
         self._run_task = asyncio.current_task()
         self._reconnect_event = asyncio.Event()
         self._shutdown_event = asyncio.Event()
+        self._wrap_up_done_event = asyncio.Event()
         if getattr(self, "_shutdown_requested", False):
             self._shutdown_event.set()
+        else:
+            self._shutdown_pending_wrap = False
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -3915,6 +3944,17 @@ class JarvisLive:
                     break
         finally:
             self._run_task = None
+            wrap_done = getattr(self, "_wrap_up_done_event", None)
+            if (
+                getattr(self, "_shutdown_pending_wrap", False)
+                and wrap_done is not None
+                and not wrap_done.is_set()
+            ):
+                budget = max(1.0, float(getattr(self, "_wrap_up_budget", 12.0)))
+                try:
+                    await asyncio.wait_for(wrap_done.wait(), timeout=budget)
+                except Exception:
+                    pass
             owner = getattr(self, "_shutdown_owner_task", None)
             if owner is not None and owner is not asyncio.current_task() and not owner.done():
                 await asyncio.gather(owner, return_exceptions=True)

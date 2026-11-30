@@ -42,6 +42,7 @@ DEFAULT_VALUE = ""
 _cache: dict[str, list[str]] | None = None
 _input_cache_provisional: bool = False
 _query_unverified_input: bool = False
+_last_query_input_provisional: bool = False
 _cache_lock = threading.Lock()
 _query_lock = threading.RLock()
 _input_active_probe_check: Callable[[], bool] | None = None
@@ -302,7 +303,9 @@ def _query() -> dict[str, list[str]]:
     """Return {'input': [names...], 'output': [names...]}. Never raises.
 
     Only real, selectable devices — see the note above."""
+    global _last_query_input_provisional, _query_unverified_input
     out: dict[str, list[str]] = {"input": [], "output": []}
+    input_provisional = False
     try:
         import platform
         import sounddevice as sd
@@ -340,7 +343,6 @@ def _query() -> dict[str, list[str]]:
         # problems — on Windows the microphone works on DirectSound while the
         # speakers only work on MME — and a single global choice cannot be right
         # for both.
-        global _input_cache_provisional, _query_unverified_input
         with _query_lock:
             for kind in ("input", "output"):
                 if kind == "input":
@@ -356,8 +358,8 @@ def _query() -> dict[str, list[str]]:
                     out[kind] = [_display_name(n, devices) for _i, n in found]
                     break
                 if kind == "input":
-                    with _cache_lock:
-                        _input_cache_provisional = _query_unverified_input
+                    input_provisional = bool(_query_unverified_input)
+                    _last_query_input_provisional = input_provisional
                 if out[kind]:
                     msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
                            f"({len(out[kind])} devices)")
@@ -368,6 +370,7 @@ def _query() -> dict[str, list[str]]:
     except Exception as e:
         print(f"[Audio] Device enumeration failed: {e}")
         _alog.exception_safe("Device enumeration failed", e)
+    _last_query_input_provisional = input_provisional
     return out
 
 
@@ -375,11 +378,14 @@ def prefetch() -> None:
     """Warm the cache on a background thread. Called once at startup so the
     settings drawer never pays for enumeration on the Qt thread."""
     def _work():
-        global _cache
+        global _cache, _input_cache_provisional, _last_query_input_provisional
         with _query_lock:
+            _last_query_input_provisional = False
             result = _query()
+            input_provisional = _last_query_input_provisional
             with _cache_lock:
                 _cache = result
+                _input_cache_provisional = input_provisional
         print(f"[Audio] {len(result['input'])} input / "
               f"{len(result['output'])} output devices found")
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
@@ -388,7 +394,7 @@ def prefetch() -> None:
 def list_devices(kind: str, refresh: bool = False) -> list[str]:
     """Device names for 'input' or 'output'. Falls back to a synchronous query
     if the prefetch has not landed yet — correctness over the cache."""
-    global _cache
+    global _cache, _input_cache_provisional, _last_query_input_provisional
     capture_busy = kind == "input" and _input_capture_active()
     with _cache_lock:
         cached = None if refresh else _cache
@@ -402,9 +408,12 @@ def list_devices(kind: str, refresh: bool = False) -> list[str]:
                 if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
                     cached = None
             if cached is None:
+                _last_query_input_provisional = False
                 cached = _query()
+                input_provisional = _last_query_input_provisional
                 with _cache_lock:
                     _cache = cached
+                    _input_cache_provisional = input_provisional
     return list(cached.get(kind, []))
 
 

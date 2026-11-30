@@ -1474,13 +1474,27 @@ def test_audio_devices_skips_input_probe_when_capture_busy_and_serializes_resolv
     # Hold query guard on this thread; resolve() on another thread waits until release.
     query_devices_called.clear()
     resolved_holder: list[Any] = []
-    guard = audio_devices.input_probe_guard()
-    with guard:
+    real_guard = audio_devices.input_probe_guard()
+    worker_waiting_on_guard = threading.Event()
+    main_tid = threading.get_ident()
+
+    class _TrackingGuard:
+        def __enter__(self) -> None:
+            if threading.get_ident() != main_tid:
+                worker_waiting_on_guard.set()
+            real_guard.acquire()
+
+        def __exit__(self, *_a: Any) -> None:
+            real_guard.release()
+
+    monkeypatch.setattr(audio_devices, "_query_lock", _TrackingGuard())
+    with real_guard:
         t_res = threading.Thread(
             target=lambda: resolved_holder.append(audio_devices.resolve("USB Headset", "input"))
         )
         t_res.start()
-        assert query_devices_called.wait(timeout=0.05) is False
+        assert worker_waiting_on_guard.wait(timeout=2.0) is True
+        assert not query_devices_called.is_set()
     assert query_devices_called.wait(timeout=2.0) is True
     t_res.join(timeout=2.0)
     assert resolved_holder == [0]
@@ -1791,6 +1805,11 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
         jarvis2 = _make_live_jarvis(ui2, wake_enabled=False)
         saved_batches: list[list[str]] = []
         exit_codes: list[int] = []
+        exit_snapshots: list[tuple[int, list[list[str]]]] = []
+
+        def fake_exit(code: int) -> None:
+            exit_codes.append(code)
+            exit_snapshots.append((code, [list(b) for b in saved_batches]))
 
         class _ShutdownSession(_FakeGeminiSession):
             async def send_client_content(self, **kwargs) -> None:
@@ -1835,7 +1854,7 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
             patch.object(jarvis2, "_run_background_monitor", side_effect=_idle_loop),
             patch.object(jarvis2, "_run_proactive_mode", side_effect=_idle_loop),
             patch.object(jarvis2, "_save_session_summary", side_effect=fake_save_session_summary),
-            patch.object(app_main, "_exit_process", side_effect=exit_codes.append),
+            patch.object(app_main, "_exit_process", side_effect=fake_exit),
         ):
             run_task = asyncio.create_task(jarvis2.run())
             for _ in range(50):
@@ -1851,6 +1870,7 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
 
         assert saved_batches == [["User: bye", "Jarvis: goodbye", "User: see you"]]
         assert exit_codes == [0]
+        assert exit_snapshots == [(0, [["User: bye", "Jarvis: goodbye", "User: see you"]])]
 
     asyncio.run(voice_shutdown_scenario())
     assert all(s.close_count == 1 for s in streams)
