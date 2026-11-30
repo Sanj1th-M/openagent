@@ -1261,14 +1261,18 @@ class JarvisLive:
             self._sleep_watch_task = None
             if sup is not None and not getattr(sup, "_run_active", False):
                 sup.emergency_close()
-            if getattr(self, "_probe_check_registered", False):
+            if getattr(self, "_probe_check_registered", False) and (
+                sup is None or not sup.is_capture_busy()
+            ):
                 audio_devices.set_input_active_probe_check(None)
                 self._probe_check_registered = False
             self._stop_wake_and_ptt()
 
     async def _shutdown_async(self, timeout: float = 15.0) -> None:
         """Orderly async shutdown triggered from finish()."""
-        self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
+        budget = max(1.0, float(timeout) - 3.0)
+        shutdown_deadline = time.monotonic() + budget
+        self._wrap_up_budget = budget
         wrap_done = getattr(self, "_wrap_up_done_event", None)
         owner = getattr(self, "_shutdown_owner_task", None)
         if owner is not None and owner is not asyncio.current_task() and not owner.done():
@@ -1282,7 +1286,7 @@ class JarvisLive:
             if ev is not None:
                 ev.set()
             try:
-                await asyncio.wait_for(asyncio.shield(owner), timeout=self._wrap_up_budget)
+                await asyncio.wait_for(asyncio.shield(owner), timeout=budget)
             except Exception as e:
                 print(f"[JARVIS] voice shutdown wait cut short: {e!r}")
             return
@@ -1304,6 +1308,15 @@ class JarvisLive:
             await asyncio.gather(run_task, return_exceptions=True)
         else:
             await self._cleanup_runtime_tasks(skip_task=asyncio.current_task())
+        late_task = getattr(self, "_summary_task", None)
+        if (
+            (late_task is not None and not late_task.done())
+            or len(getattr(self, "_session_log", ())) >= 3
+        ):
+            rem_s = shutdown_deadline - time.monotonic()
+            if rem_s > 0.05:
+                self._wrap_up_budget = rem_s
+                await self._wrap_up()
 
     def _stop_engines(self) -> None:
         """Routines stop firing; a running background task stops after the round
@@ -1373,7 +1386,9 @@ class JarvisLive:
                     self._rlog.exception_safe("Session wrap-up cut short", e, level=logging.WARNING)
         if sup is not None:
             sup.emergency_close()
-        if getattr(self, "_probe_check_registered", False):
+        if getattr(self, "_probe_check_registered", False) and (
+            sup is None or not sup.is_capture_busy()
+        ):
             audio_devices.set_input_active_probe_check(None)
             self._probe_check_registered = False
         self._stop_wake_and_ptt()

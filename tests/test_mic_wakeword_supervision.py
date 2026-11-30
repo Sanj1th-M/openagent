@@ -1875,6 +1875,31 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
     asyncio.run(voice_shutdown_scenario())
     assert all(s.close_count == 1 for s in streams)
 
+    # 3) _shutdown_async() awaits any late _summary_task created when run_task tears down.
+    async def window_shutdown_late_summary() -> None:
+        jarvis3 = _make_live_jarvis(_HeadlessUI(), wake_enabled=False)
+        jarvis3._shutdown_event = asyncio.Event()
+        late_done = {"ok": False}
+
+        async def fake_late_save() -> None:
+            await asyncio.sleep(0.06)
+            late_done["ok"] = True
+
+        async def fake_run() -> None:
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                jarvis3._track_summary_task(asyncio.create_task(fake_late_save()))
+                raise
+
+        with patch.object(jarvis3, "_save_session_summary", side_effect=fake_late_save):
+            jarvis3._run_task = asyncio.create_task(fake_run())
+            await asyncio.sleep(0.01)
+            await asyncio.wait_for(jarvis3._shutdown_async(timeout=5.0), timeout=2.0)
+            assert late_done["ok"] is True
+
+    asyncio.run(window_shutdown_late_summary())
+
 
 def test_mic_supervisor_closing_busy_and_raising_active_recovers_and_sleep_token() -> None:
     # 1) Raising stream.active after __enter__ recovers via health check; closing holds busy.
