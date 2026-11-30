@@ -2563,12 +2563,12 @@ class JarvisLive:
             if _spk_dev is None:
                 self._audio_log.exception_safe("Default speaker open failed", _e)
                 raise
-            print(f"[JARVIS] ⚠️  Output device '{_spk_name}' failed: {_e} — using default")
+            print("[JARVIS] ⚠️  Configured output device failed — using system default")
             self._audio_log.exception_safe(
                 "Configured custom speaker failed; falling back to system default", _e,
                 level=logging.WARNING,
             )
-            self.ui.write_log(f"SYS: Speaker '{_spk_name}' unavailable — using system default.")
+            self.ui.write_log("SYS: Configured speaker unavailable — using system default.")
             stream = _open_spk(None)
 
         # Ask the device how far behind the speakers actually are, rather than
