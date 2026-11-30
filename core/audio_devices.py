@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from core import runtime_log
 
@@ -41,7 +41,29 @@ DEFAULT_VALUE = ""
 
 _cache: dict[str, list[str]] | None = None
 _cache_lock = threading.Lock()
-_query_lock = threading.Lock()
+_query_lock = threading.RLock()
+_input_active_probe_check: Callable[[], bool] | None = None
+
+
+def set_input_active_probe_check(check: Callable[[], bool] | None) -> None:
+    """Register a callback reporting whether live input capture is open/opening."""
+    global _input_active_probe_check
+    _input_active_probe_check = check
+
+
+def input_probe_guard() -> threading.RLock:
+    """Return the re-entrant lock serializing input stream probes and opens."""
+    return _query_lock
+
+
+def _input_capture_active() -> bool:
+    cb = _input_active_probe_check
+    if cb is None:
+        return False
+    try:
+        return bool(cb())
+    except Exception:
+        return False
 
 # Which host API each direction settled on, so resolve() opens the same endpoint
 # the picker listed. Filled in by _query().
@@ -129,6 +151,8 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
     probe is inaudible; input reads and discards."""
     if api_key in _probe_results:
         return _probe_results[api_key]
+    if kind == "input" and _input_capture_active():
+        return True
 
     ok = False
     try:
@@ -225,6 +249,8 @@ def _usable(idx: int, kind: str) -> bool:
     endpoint that then failed to open with "The specified format is not
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
+    if kind == "input" and _input_capture_active():
+        return True
     st = None
     try:
         import sounddevice as sd
@@ -375,6 +401,13 @@ def resolve(name: str, kind: str):
     same device — which happens to work, but means the setting quietly refers to
     a different endpoint than the one on screen."""
     wanted = (name or "").strip()
+    if kind == "input":
+        with _query_lock:
+            return _resolve_unlocked(wanted, kind)
+    return _resolve_unlocked(wanted, kind)
+
+
+def _resolve_unlocked(wanted: str, kind: str):
     if not wanted or wanted == DEFAULT_LABEL:
         return None
 

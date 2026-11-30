@@ -128,6 +128,8 @@ class WakeWordDetector:
         self._notify    = notify or (lambda _msg: None)
         self._queue: queue.Queue = queue.Queue(maxsize=50)
         self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+        self._worker_gen = 0
         self._running = False
         self._model = None
         self._ready = False
@@ -143,42 +145,65 @@ class WakeWordDetector:
     def start(self) -> bool:
         """Load the model and spawn the inference thread. Returns True on success.
         Safe to call again — a no-op if already running. Never raises."""
-        if self._running:
-            self._log.debug("start() called while detector already running")
-            return True
+        with self._state_lock:
+            if self._running:
+                self._log.debug("start() called while detector already running")
+                return True
+            prev = self._thread
+            if prev is not None and prev.is_alive():
+                self._log.warning(
+                    "Cannot start wake-word detector while previous worker is still exiting"
+                )
+                return False
         self._log.info(f"Starting wake-word detector (model={WAKE_MODEL})")
         try:
             from openwakeword.model import Model
-            self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
+            model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
             self._log.exception_safe("Wake-word model load failed", e)
-            self._model = None
+            with self._state_lock:
+                self._model = None
             return False
-        self._drain()
-        self._reset_pending = False
-        self._running = True
-        self._ready = True
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
-        self._thread.start()
+        with self._state_lock:
+            prev = self._thread
+            if prev is not None and prev.is_alive():
+                self._log.warning(
+                    "Cannot start wake-word detector while previous worker is still exiting"
+                )
+                return False
+            self._drain()
+            self._reset_pending = False
+            self._worker_gen += 1
+            worker_gen = self._worker_gen
+            self._model = model
+            self._running = True
+            self._ready = True
+            thread = threading.Thread(
+                target=self._loop, args=(worker_gen,), daemon=True, name="WakeWordThread"
+            )
+            self._thread = thread
+            thread.start()
         self._logger("Wake word: listening for 'Hey Jarvis'.")
         self._log.info(
             f"Detector started (model={WAKE_MODEL}, threshold={self._threshold:.3f}, "
-            f"thread={self._thread.name})"
+            f"thread={thread.name})"
         )
         return True
 
     def stop(self) -> None:
         self._flush_feed_diagnostics()
-        thread = self._thread
-        alive = bool(thread and thread.is_alive())
+        with self._state_lock:
+            thread = self._thread
+            alive = bool(thread and thread.is_alive())
+            self._worker_gen += 1
+            self._running = False
+            self._ready = False
         self._log.info(
             f"Stopping wake-word detector (thread_alive={alive}, "
             f"dropped_frames={self._dropped_frames}, feed_errors={self._feed_errors})"
         )
-        self._running = False
-        self._ready = False
         # Drain queued audio before pushing the sentinel so a full queue never
         # prevents the worker from waking and exiting promptly.
         self._drain()
@@ -188,9 +213,10 @@ class WakeWordDetector:
             pass
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=2.0)
-        if thread is None or not thread.is_alive():
-            self._thread = None
-            self._model = None
+        with self._state_lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+                self._model = None
 
     @property
     def ready(self) -> bool:
@@ -254,15 +280,20 @@ class WakeWordDetector:
         except Exception:
             self._feed_errors += 1
 
-    def _loop(self) -> None:
+    def _loop(self, worker_gen: int = 0) -> None:
         import numpy as np
         try:
-            while self._running:
+            while self._running and self._worker_gen == worker_gen:
                 try:
                     frame = self._queue.get()
                     self._flush_feed_diagnostics()
                     model = self._model
-                    if frame is None or not self._running or model is None:
+                    if (
+                        frame is None
+                        or not self._running
+                        or self._worker_gen != worker_gen
+                        or model is None
+                    ):
                         break
                     if self._reset_pending:
                         self._reset_pending = False
@@ -277,6 +308,8 @@ class WakeWordDetector:
                         if score == 0.0 and scores:
                             score = max(float(v) for v in scores.values())
                     if score >= self._threshold:
+                        if not self._running or self._worker_gen != worker_gen:
+                            break
                         self._log.info(
                             f"Wake word detected (model={WAKE_MODEL}, score={score:.4f}, "
                             f"threshold={self._threshold:.3f})"
@@ -311,12 +344,17 @@ class WakeWordDetector:
                     )
         finally:
             self._flush_feed_diagnostics()
-            self._ready = False
-            if self._running:
-                self._log.error("Detector thread exited unexpectedly while _running=True")
-            else:
-                self._log.info("Detector thread exited cleanly")
-            self._model = None
+            with self._state_lock:
+                is_owner = self._worker_gen == worker_gen
+                if is_owner:
+                    self._ready = False
+                    self._model = None
+                    if self._thread is threading.current_thread():
+                        self._thread = None
+                if self._running and is_owner:
+                    self._log.error("Detector thread exited unexpectedly while _running=True")
+                else:
+                    self._log.info("Detector thread exited cleanly")
 
     def _drain(self) -> None:
         try:

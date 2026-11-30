@@ -122,7 +122,8 @@ class EchoGuard:
     """
 
     def __init__(self) -> None:
-        self._hist: tuple[tuple[float, np.ndarray, float], ...] = ()   # (t, bands, level)
+        self._reset_seq: int = 0
+        self._hist_state: tuple[int, tuple[tuple[float, np.ndarray, float], ...]] = (0, ())
         self._gain = 0.6          # mic level per unit of output level; learned
         self._seen = 0            # how many echo blocks the estimate has seen
         self._last_sim = 0.0
@@ -174,13 +175,18 @@ class EchoGuard:
         return self._last_sim
 
     @property
+    def _hist(self) -> tuple[tuple[float, np.ndarray, float], ...]:
+        seq, entries = self._hist_state
+        return entries if seq == self._reset_seq else ()
+
+    @property
     def has_history(self) -> bool:
         """True while recent playback slices remain in the comparison window."""
         return bool(self._hist)
 
     def reset(self) -> None:
-        """Playback stopped — drop the history, keep what was learned."""
-        self._hist = ()
+        """Playback stopped — advance reset boundary without mutating writer state."""
+        self._reset_seq += 1
         self._last_sim = 0.0
 
     # ── the two entry points ────────────────────────────────────────────────
@@ -189,13 +195,17 @@ class EchoGuard:
         """Record a slice of what is being played, for later comparison."""
         try:
             t = time.monotonic() if when is None else when
+            seq = self._reset_seq
+            h_seq, prev = self._hist_state
+            if h_seq != seq:
+                prev = ()
             entry = (t, band_energies(pcm, sr), float(level))
             cutoff = t - _HISTORY_S
-            prev = self._hist
             if len(prev) >= 8:
                 prev = tuple(h for h in prev if h[0] >= cutoff)
-            # Atomic rebinding lets the audio callback read a consistent snapshot lock-free.
-            self._hist = prev + (entry,)
+            # Single-writer atomic rebind tagged with reset epoch; readers ignore stale epochs.
+            if self._reset_seq == seq:
+                self._hist_state = (seq, prev + (entry,))
         except Exception:
             pass          # never let bookkeeping disturb playback
 
