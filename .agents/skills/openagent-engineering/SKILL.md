@@ -212,6 +212,7 @@ Before considering any change ready for PR, run the exact checks defined in `.gi
    python -m pytest tests/ -v
    python -m providers._tests
    ```
+   *(Caution: `python -m providers._tests` writes test values to the real `config/api_keys.json`—restored in a `finally` block—so run it only in a disposable checkout until `test_panel_settings_survive()` uses an isolated config path.)*
 4. **Packaging Validation** (`ci.yml` `build-validation` job):
    ```bash
    python -m py_compile setup.py
@@ -231,7 +232,7 @@ Before considering any change ready for PR, run the exact checks defined in `.gi
 - **Address root causes that CodeQL flags in this repo**:
   - `py/clear-text-logging-sensitive-data`: Never pass raw secret-bearing variables, device/config names, or unsanitized exceptions to loggers or `print()`.
   - `py/path-injection`: Use canonical allowlist + `iterdir()` entry selection + `is_symlink()` check + `resolve().relative_to(base)`, not string stripping.
-  - `py/reflective-xss`: Use `json.dumps(...)` for JS context or HTML escaping for HTML context.
+  - `py/reflective-xss`: Use HTML-safe JSON serialization (escape `<` as `\u003c` after `json.dumps(...)`) for inline `<script>` / JS contexts, or proper HTML escaping for HTML text/attribute contexts.
   - `py/insecure-protocol`: Set `minimum_version = ssl.TLSVersion.TLSv1_2` on `SSLContext`.
   - `py/incomplete-url-substring-sanitization`: Parse URLs with `urlsplit` and check exact `scheme` + `hostname`.
 - **Pre-empt frequent CodeRabbit review findings**:
