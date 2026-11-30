@@ -40,6 +40,8 @@ DEFAULT_LABEL = "System default"
 DEFAULT_VALUE = ""
 
 _cache: dict[str, list[str]] | None = None
+_input_cache_provisional: bool = False
+_query_unverified_input: bool = False
 _cache_lock = threading.Lock()
 _query_lock = threading.RLock()
 _input_active_probe_check: Callable[[], bool] | None = None
@@ -152,6 +154,8 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
     if api_key in _probe_results:
         return _probe_results[api_key]
     if kind == "input" and _input_capture_active():
+        global _query_unverified_input
+        _query_unverified_input = True
         return True
 
     ok = False
@@ -234,11 +238,12 @@ def configure(input_rate: int, output_rate: int) -> None:
 
     Drops any cached list: which devices are usable depends on the rate, so a
     list built under the old rates would be stale."""
-    global _cache
+    global _cache, _input_cache_provisional
     _RATES["input"]  = int(input_rate)
     _RATES["output"] = int(output_rate)
     with _cache_lock:
         _cache = None
+        _input_cache_provisional = False
 
 
 def _usable(idx: int, kind: str) -> bool:
@@ -250,6 +255,8 @@ def _usable(idx: int, kind: str) -> bool:
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
     if kind == "input" and _input_capture_active():
+        global _query_unverified_input
+        _query_unverified_input = True
         return True
     st = None
     try:
@@ -333,22 +340,29 @@ def _query() -> dict[str, list[str]]:
         # problems — on Windows the microphone works on DirectSound while the
         # speakers only work on MME — and a single global choice cannot be right
         # for both.
-        for kind in ("input", "output"):
-            for api_filter in list(preferred) + [None]:
-                found = _collect(api_filter, kind)
-                if not found:
-                    continue
-                # One probe per API per direction, cached, on this thread.
-                if not _transport_works(found[0][0], kind, (api_filter, kind)):
-                    continue
-                _chosen_api[kind] = api_filter
-                out[kind] = [_display_name(n, devices) for _i, n in found]
-                break
-            if out[kind]:
-                msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
-                       f"({len(out[kind])} devices)")
-                print(f"[Audio] {msg}")
-                _alog.info(msg)
+        global _input_cache_provisional, _query_unverified_input
+        with _query_lock:
+            for kind in ("input", "output"):
+                if kind == "input":
+                    _query_unverified_input = False
+                for api_filter in list(preferred) + [None]:
+                    found = _collect(api_filter, kind)
+                    if not found:
+                        continue
+                    # One probe per API per direction, cached, on this thread.
+                    if not _transport_works(found[0][0], kind, (api_filter, kind)):
+                        continue
+                    _chosen_api[kind] = api_filter
+                    out[kind] = [_display_name(n, devices) for _i, n in found]
+                    break
+                if kind == "input":
+                    with _cache_lock:
+                        _input_cache_provisional = _query_unverified_input
+                if out[kind]:
+                    msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
+                           f"({len(out[kind])} devices)")
+                    print(f"[Audio] {msg}")
+                    _alog.info(msg)
         return out
 
     except Exception as e:
@@ -375,12 +389,18 @@ def list_devices(kind: str, refresh: bool = False) -> list[str]:
     """Device names for 'input' or 'output'. Falls back to a synchronous query
     if the prefetch has not landed yet — correctness over the cache."""
     global _cache
+    capture_busy = kind == "input" and _input_capture_active()
     with _cache_lock:
         cached = None if refresh else _cache
+        if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
+            cached = None
     if cached is None:
         with _query_lock:
+            capture_busy = kind == "input" and _input_capture_active()
             with _cache_lock:
                 cached = None if refresh else _cache
+                if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
+                    cached = None
             if cached is None:
                 cached = _query()
                 with _cache_lock:

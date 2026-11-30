@@ -186,6 +186,7 @@ class MicrophoneSupervisor:
         self._stop_requested = False
         self._reload_requested = False
         self._opening_in_progress = False
+        self._closing_in_progress = False
         self._worker_idle = threading.Event()
         self._worker_idle.set()
         self._inflight_worker: asyncio.Future[Any] | None = None
@@ -197,9 +198,11 @@ class MicrophoneSupervisor:
         self.recovery_count = 0
 
     def is_capture_busy(self) -> bool:
-        """True while a live capture stream is open or opening."""
+        """True while a live capture stream is open, opening, or closing."""
         with self._stream_lock:
-            return self._stream is not None or self._opening_in_progress
+            return (
+                self._stream is not None or self._opening_in_progress or self._closing_in_progress
+            )
 
     @property
     def state(self) -> MicState:
@@ -267,7 +270,7 @@ class MicrophoneSupervisor:
     def emergency_close(self) -> None:
         """Synchronized, idempotent fallback close used only when run() is inactive."""
         with self._stream_lock:
-            if self._run_active or not self._worker_idle.is_set():
+            if self._run_active or not self._worker_idle.is_set() or self._closing_in_progress:
                 return
             self._stop_requested = True
             self._opening_gen += 1
@@ -280,9 +283,15 @@ class MicrophoneSupervisor:
             self._telemetry = None
             if telemetry is not None:
                 telemetry.closing = True
+            if stream is not None:
+                self._closing_in_progress = True
         if stream is not None:
-            _close_stream_object(stream, used_ctx)
-            self._audio_log.info("Mic stream closed via emergency fallback")
+            try:
+                _close_stream_object(stream, used_ctx)
+                self._audio_log.info("Mic stream closed via emergency fallback")
+            finally:
+                with self._stream_lock:
+                    self._closing_in_progress = False
         self._state = MicState.STOPPED
 
     def _make_callback(self, telemetry: _StreamTelemetry):
@@ -331,7 +340,6 @@ class MicrophoneSupervisor:
             if self._stream is not None:
                 # Defensive guard: never open a second stream while one exists.
                 return False, self._telemetry, None
-            self._opening_in_progress = True
             self._active_gen = gen
             telemetry = _StreamTelemetry(gen=gen)
             self._telemetry = telemetry
@@ -431,6 +439,10 @@ class MicrophoneSupervisor:
                 stream_obj: Any = None
                 used_ctx_flag = False
                 chosen_dev = target_dev
+                with self._stream_lock:
+                    if self._stop_requested or gen != self._opening_gen:
+                        return False, None, False, chosen_dev, None
+                    self._opening_in_progress = True
                 try:
                     try:
                         stream_obj, used_ctx_flag = _create_and_enter(target_dev)
@@ -487,19 +499,27 @@ class MicrophoneSupervisor:
                     stale_stream = None
 
             if stale_stream is not None:
-                _close_stream_object(stale_stream, used_ctx)
+                if guard_ctx is not None:
+                    with guard_ctx:
+                        _close_stream_object(stale_stream, used_ctx)
+                else:
+                    _close_stream_object(stale_stream, used_ctx)
                 return False, None, None
 
             print("[JARVIS] 🎤 Mic stream open")
-            self._audio_log.info(
-                f"Mic stream open (active={bool(getattr(stream, 'active', True))})"
-            )
+            self._audio_log.info("Mic stream open")
             return True, telemetry, None
         finally:
             with self._stream_lock:
                 self._opening_in_progress = False
 
     def _close_current_stream_sync(self) -> None:
+        guard_ctx: Any = None
+        if self._probe_guard_getter is not None:
+            try:
+                guard_ctx = self._probe_guard_getter()
+            except Exception:
+                guard_ctx = None
         with self._stream_lock:
             stream = self._stream
             used_ctx = self._stream_uses_ctx
@@ -510,16 +530,26 @@ class MicrophoneSupervisor:
             self._active_gen = 0
             if telemetry is not None:
                 telemetry.closing = True
+            if stream is not None:
+                self._closing_in_progress = True
         if stream is not None:
-            _close_stream_object(stream, used_ctx)
-            if telemetry is not None:
-                self._audio_log.info(
-                    f"Mic stream closing (overflow={telemetry.overflow}, "
-                    f"underflow={telemetry.underflow}, other={telemetry.other}, "
-                    f"callback_errors={telemetry.callback_errors})"
-                )
-            else:
-                self._audio_log.info("Mic stream closing")
+            try:
+                if guard_ctx is not None:
+                    with guard_ctx:
+                        _close_stream_object(stream, used_ctx)
+                else:
+                    _close_stream_object(stream, used_ctx)
+                if telemetry is not None:
+                    self._audio_log.info(
+                        f"Mic stream closing (overflow={telemetry.overflow}, "
+                        f"underflow={telemetry.underflow}, other={telemetry.other}, "
+                        f"callback_errors={telemetry.callback_errors})"
+                    )
+                else:
+                    self._audio_log.info("Mic stream closing")
+            finally:
+                with self._stream_lock:
+                    self._closing_in_progress = False
 
     def _inspect_stream_health(
         self, telemetry: _StreamTelemetry, prev: dict[str, int]
@@ -627,6 +657,12 @@ class MicrophoneSupervisor:
             try:
                 return fn()
             finally:
+                should_cleanup = False
+                with self._stream_lock:
+                    if self._stop_requested and not self._run_active and self._stream is not None:
+                        should_cleanup = True
+                if should_cleanup:
+                    self._close_current_stream_sync()
                 self._worker_idle.set()
 
         try:
@@ -814,11 +850,13 @@ class MicrophoneSupervisor:
             with self._stream_lock:
                 self._stop_requested = True
                 self._opening_gen += 1
-            await self._drain_inflight_and_close_off_loop()
-            self._state = MicState.STOPPED
-            with self._stream_lock:
-                self._run_active = False
-            if self._done_event is not None:
-                self._done_event.set()
-            self._wake_event = None
-            self._loop = None
+            try:
+                await self._drain_inflight_and_close_off_loop()
+            finally:
+                self._state = MicState.STOPPED
+                with self._stream_lock:
+                    self._run_active = False
+                    if self._done_event is not None:
+                        self._done_event.set()
+                    self._wake_event = None
+                    self._loop = None

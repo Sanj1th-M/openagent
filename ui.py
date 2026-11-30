@@ -283,7 +283,7 @@ class JarvisUI:
         self._win.notify_phone_connected()
 
     def set_state(self, state: str):
-        self._win._state_sig.emit(state)
+        self._win.emit_state(state)
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

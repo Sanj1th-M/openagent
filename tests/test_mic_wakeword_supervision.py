@@ -1074,6 +1074,11 @@ def test_jarvis_live_closed_loop_callback_and_early_wake_preserved() -> None:
             patch.object(jarvis2, "_resolve_engine_caps", return_value=None),
             patch.object(jarvis2, "_build_config", return_value=MagicMock()),
             patch.object(jarvis2, "_open_session", side_effect=open_session_side_effect),
+            patch.object(
+                jarvis2,
+                "_wait_backoff_or_shutdown",
+                side_effect=_fast_backoff_fn(jarvis2),
+            ),
             patch.object(jarvis2, "_play_audio", side_effect=_idle_loop),
             patch.object(jarvis2, "_receive_audio", side_effect=_idle_loop),
             patch.object(jarvis2, "_run_system_monitor", side_effect=_idle_loop),
@@ -1421,26 +1426,74 @@ def test_audio_devices_skips_input_probe_when_capture_busy_and_serializes_resolv
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(audio_devices, "_probe_results", {})
+    monkeypatch.setattr(audio_devices, "_cache", None)
+    monkeypatch.setattr(audio_devices, "_input_cache_provisional", False)
+    capture_busy = {"active": True}
     input_probe_calls = {"n": 0}
+    query_devices_called = threading.Event()
 
-    def fake_input_stream(**_kwargs):
-        input_probe_calls["n"] += 1
-        raise AssertionError("InputStream transport probe must not run while capture is busy")
+    class _ProbeStream:
+        def __init__(self, **_kwargs) -> None:
+            input_probe_calls["n"] += 1
+            if capture_busy["active"]:
+                raise AssertionError("InputStream probe must not run while capture is busy")
+            self._cb = _kwargs.get("callback")
+
+        def start(self) -> None:
+            if self._cb is not None:
+                self._cb(None, 8000, None, None)
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def fake_query_devices():
+        query_devices_called.set()
+        return [{"name": "USB Headset", "hostapi": 0, "max_input_channels": 1}]
 
     fake_sd = SimpleNamespace(
-        InputStream=fake_input_stream,
-        query_devices=lambda: [],
-        query_hostapis=lambda: [],
+        InputStream=lambda **kw: _ProbeStream(**kw),
+        query_devices=fake_query_devices,
+        query_hostapis=lambda: [{"name": "Windows WASAPI"}],
     )
     monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
 
-    audio_devices.set_input_active_probe_check(lambda: True)
+    audio_devices.set_input_active_probe_check(lambda: capture_busy["active"])
     assert audio_devices._transport_works(0, "input", ("wasapi", "input")) is True
     assert input_probe_calls["n"] == 0
     assert ("wasapi", "input") not in audio_devices._probe_results
 
+    # Listing while capture is active skips InputStream and marks input cache provisional.
+    provisional_list = audio_devices.list_devices("input")
+    assert provisional_list == ["USB Headset"]
+    assert input_probe_calls["n"] == 0
+    assert audio_devices._input_cache_provisional is True
+
+    # Hold query guard on this thread; resolve() on another thread waits until release.
+    query_devices_called.clear()
+    resolved_holder: list[Any] = []
+    guard = audio_devices.input_probe_guard()
+    with guard:
+        t_res = threading.Thread(
+            target=lambda: resolved_holder.append(audio_devices.resolve("USB Headset", "input"))
+        )
+        t_res.start()
+        assert query_devices_called.wait(timeout=0.05) is False
+    assert query_devices_called.wait(timeout=2.0) is True
+    t_res.join(timeout=2.0)
+    assert resolved_holder == [0]
+    assert input_probe_calls["n"] == 0
+
+    # Once capture goes idle, list_devices("input") refreshes provisional cache with real probes.
+    capture_busy["active"] = False
+    monkeypatch.setattr(audio_devices, "_PROBE_SECONDS", {"output": 0.01, "input": 0.01})
+    verified_list = audio_devices.list_devices("input")
+    assert verified_list == ["USB Headset"]
+    assert input_probe_calls["n"] >= 1
+    assert audio_devices._input_cache_provisional is False
     assert audio_devices.resolve("", "input") is None
-    assert audio_devices.resolve("USB Headset", "input") is None
 
 
 def test_wake_detector_rejects_restart_while_worker_alive_and_discards_stale_worker() -> None:
@@ -1693,29 +1746,39 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
 
     async def summary_scenario() -> None:
         jarvis._shutdown_event = asyncio.Event()
+        orig_started = asyncio.Event()
         summary_gate = asyncio.Event()
-        summary_done = {"ok": False}
+        orig_done = {"ok": False}
 
-        async def fake_summary() -> None:
+        async def orig_summary() -> None:
+            orig_started.set()
             await summary_gate.wait()
-            summary_done["ok"] = True
+            orig_done["ok"] = True
 
-        with patch.object(jarvis, "_save_session_summary", side_effect=fake_summary):
-            t = jarvis._track_summary_task(asyncio.create_task(jarvis._save_session_summary()))
+        async def fallback_summary() -> None:
+            if not orig_done["ok"]:
+                raise AssertionError(
+                    "Fallback _save_session_summary called before original summary task finished"
+                )
+
+        with patch.object(jarvis, "_save_session_summary", side_effect=fallback_summary):
+            t = jarvis._track_summary_task(asyncio.create_task(orig_summary()))
             assert t not in jarvis._bg_tasks
+            await orig_started.wait()
             await jarvis._cleanup_runtime_tasks()
             assert not t.cancelled()
 
             wrap_task = asyncio.create_task(jarvis._wrap_up())
             await asyncio.sleep(0.02)
             assert not wrap_task.done()
+            assert orig_done["ok"] is False
             summary_gate.set()
             await asyncio.wait_for(wrap_task, timeout=2.0)
-            assert summary_done["ok"] is True
+            assert orig_done["ok"] is True
 
     asyncio.run(summary_scenario())
 
-    # 2) run()'s finally waits for active voice _shutdown_owner_task instead of cancelling it.
+    # 2) run()'s finally waits for _shutdown_owner_task and drains late goodbye summaries.
     streams: list[_TrackedFakeStream] = []
     fake_sd = SimpleNamespace(
         InputStream=lambda **kw: _TrackedFakeStream(
@@ -1726,12 +1789,14 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
     async def voice_shutdown_scenario() -> None:
         ui2 = _HeadlessUI()
         jarvis2 = _make_live_jarvis(ui2, wake_enabled=False)
-        summary_finished = {"ok": False}
+        saved_batches: list[list[str]] = []
         exit_codes: list[int] = []
 
         class _ShutdownSession(_FakeGeminiSession):
             async def send_client_content(self, **kwargs) -> None:
                 await super().send_client_content(**kwargs)
+                await asyncio.sleep(0.05)
+                jarvis2._session_log.extend(["User: bye", "Jarvis: goodbye", "User: see you"])
                 if jarvis2._turn_done_event is not None:
                     jarvis2._turn_done_event.set()
 
@@ -1742,9 +1807,13 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
             async def __aexit__(self, *_a):
                 return False
 
-        async def delayed_wrap_up() -> None:
-            await asyncio.sleep(0.55)
-            summary_finished["ok"] = True
+        async def fake_save_session_summary() -> None:
+            if len(jarvis2._session_log) < 3:
+                return
+            batch = list(jarvis2._session_log)
+            jarvis2._session_log = []
+            await asyncio.sleep(0.08)
+            saved_batches.append(batch)
 
         with (
             patch.object(app_main, "sd", fake_sd),
@@ -1765,7 +1834,7 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
             patch.object(jarvis2, "_run_system_monitor", side_effect=_idle_loop),
             patch.object(jarvis2, "_run_background_monitor", side_effect=_idle_loop),
             patch.object(jarvis2, "_run_proactive_mode", side_effect=_idle_loop),
-            patch.object(jarvis2, "_wrap_up", side_effect=delayed_wrap_up),
+            patch.object(jarvis2, "_save_session_summary", side_effect=fake_save_session_summary),
             patch.object(app_main, "_exit_process", side_effect=exit_codes.append),
         ):
             run_task = asyncio.create_task(jarvis2.run())
@@ -1780,8 +1849,112 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
             assert resp.name == "shutdown_jarvis"
             await asyncio.wait_for(run_task, timeout=4.0)
 
-        assert summary_finished["ok"] is True
+        assert saved_batches == [["User: bye", "Jarvis: goodbye", "User: see you"]]
         assert exit_codes == [0]
 
     asyncio.run(voice_shutdown_scenario())
     assert all(s.close_count == 1 for s in streams)
+
+
+def test_mic_supervisor_closing_busy_and_raising_active_recovers_and_sleep_token() -> None:
+    # 1) Raising stream.active after __enter__ recovers via health check; closing holds busy.
+    streams: list[Any] = []
+    closing_entered = threading.Event()
+    closing_release = threading.Event()
+
+    class _RaisingActiveStream(_TrackedFakeStream):
+        @property
+        def active(self) -> bool:
+            if len(streams) == 1:
+                raise RuntimeError("transient driver active property fault")
+            return True
+
+        @active.setter
+        def active(self, _value: bool) -> None:
+            pass
+
+        def __exit__(self, *_a):
+            if len(streams) == 1:
+                closing_entered.set()
+                closing_release.wait(timeout=2.0)
+            return super().__exit__(*_a)
+
+    sup = MicrophoneSupervisor(
+        sample_rate=16000,
+        channels=1,
+        blocksize=1024,
+        sd_getter=lambda: SimpleNamespace(
+            InputStream=lambda **kw: _RaisingActiveStream(
+                streams, callback=kw["callback"], device=kw.get("device")
+            )
+        ),
+        input_device_getter=lambda: "",
+        device_resolver=lambda _n, _k: None,
+        on_frame=lambda _indata, _loop: None,
+        poll_interval_s=0.02,
+        retry_initial_s=0.02,
+        retry_max_s=0.05,
+        callback_stall_timeout_s=0.0,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(sup.run())
+        assert await asyncio.to_thread(closing_entered.wait, 2.0) is True
+        assert sup.is_capture_busy() is True
+        closing_release.set()
+
+        for _ in range(60):
+            if len(streams) >= 2 and streams[1].entered and sup.state == MicState.ACTIVE:
+                break
+            await asyncio.sleep(0.01)
+        assert len(streams) >= 2
+        await sup.stop(timeout=1.0)
+        await task
+
+    asyncio.run(scenario())
+    assert all(s.close_count == 1 for s in streams)
+
+    # 2) sleep() ignores stale toggle tokens under _wake_lock.
+    ui = _HeadlessUI()
+    jarvis = _make_live_jarvis(ui, wake_enabled=True)
+    jarvis._awake = True
+    jarvis._wake_toggle_token = 5
+    jarvis.sleep(reason="stale", token=4)
+    assert jarvis._awake is True
+
+    jarvis._wake_enabled = False
+    jarvis.sleep(reason="disabled", token=5)
+    assert jarvis._awake is True
+
+
+def test_mainwindow_versioned_state_ignores_out_of_order_signals() -> None:
+    from gui.window import MainWindow
+
+    chip_states: list[str] = []
+    emitted: list[tuple[str, int]] = []
+    fake_win = SimpleNamespace(
+        _state_seq_lock=threading.Lock(),
+        _state_pub_seq=0,
+        _state_applied_seq=0,
+        _state_seq_sig=SimpleNamespace(emit=lambda s, seq: emitted.append((s, seq))),
+        hud=SimpleNamespace(state="INIT", speaking=False),
+        _state_chip=SimpleNamespace(states=chip_states, set_state=chip_states.append),
+    )
+    fake_win._apply_state_versioned = (  # type: ignore[attr-defined]
+        lambda state, seq: MainWindow._apply_state_versioned(fake_win, state, seq)  # type: ignore[arg-type]
+    )
+    MainWindow.emit_state(fake_win, "SLEEPING")  # type: ignore[arg-type]
+    MainWindow.emit_state(fake_win, "LISTENING")  # type: ignore[arg-type]
+    assert emitted == [("SLEEPING", 1), ("LISTENING", 2)]
+
+    # Simulate newer Qt-thread signal arriving before older queued worker signal.
+    MainWindow._apply_state_versioned(fake_win, *emitted[1])  # type: ignore[arg-type]
+    MainWindow._apply_state_versioned(fake_win, *emitted[0])  # type: ignore[arg-type]
+    assert fake_win.hud.state == "LISTENING"
+    assert chip_states == ["LISTENING"]
+
+    # Direct _apply_state("MUTED") advances the monotonic sequence as well.
+    MainWindow._apply_state(fake_win, "MUTED")  # type: ignore[arg-type]
+    MainWindow._apply_state_versioned(fake_win, "LISTENING", 2)  # type: ignore[arg-type]
+    assert fake_win.hud.state == "MUTED"
+    assert chip_states == ["LISTENING", "MUTED"]

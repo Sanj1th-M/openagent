@@ -829,11 +829,13 @@ class JarvisLive:
         self._out_queue_drops = 0
         self._shutdown_requested = False
         self._shutdown_event: asyncio.Event | None = None
+        self._session_teardown_event: asyncio.Event | None = None
         self._run_task: asyncio.Task | None = None
         self._mic_task: asyncio.Task | None = None
         self._sleep_watch_task: asyncio.Task | None = None
         self._summary_task: asyncio.Task | None = None
         self._shutdown_owner_task: asyncio.Task | None = None
+        self._wrap_up_budget: float = 12.0
         self._bg_tasks: set[asyncio.Task] = set()
         self._mic_supervisor: MicrophoneSupervisor = self._build_mic_supervisor()
         audio_devices.set_input_active_probe_check(self._mic_supervisor.is_capture_busy)
@@ -960,8 +962,13 @@ class JarvisLive:
             f"SYS: Awake — {reason}.",
         )
 
-    def sleep(self, reason: str = "timeout") -> None:
+    def sleep(self, reason: str = "timeout", token: int | None = None) -> None:
         with self._wake_lock:
+            if token is not None and not (
+                self._wake_enabled
+                and getattr(self, "_wake_toggle_token", 0) == token
+            ):
+                return
             if not self._awake:
                 self._rlog.debug(f"sleep() ignored — already asleep (reason={reason})")
                 return
@@ -1016,7 +1023,7 @@ class JarvisLive:
                 "SYS: Wake word is on, but the detector could not start — listening normally."
             )
             return
-        self.sleep(reason="wake word enabled")
+        self.sleep(reason="wake word enabled", token=token)
 
     def _ui_wake_toggle(self, enable: bool) -> str:
         """Enable/disable wake word from the settings UI. Returns a status token:
@@ -1171,14 +1178,20 @@ class JarvisLive:
         return task
 
     async def _wrap_up(self) -> None:
+        budget = getattr(self, "_wrap_up_budget", 12.0)
+        deadline = time.monotonic() + max(0.5, float(budget))
         summary_task = getattr(self, "_summary_task", None)
         if summary_task is not None and not summary_task.done():
+            rem = max(0.1, deadline - time.monotonic())
             try:
-                await asyncio.wait_for(summary_task, timeout=12)
+                await asyncio.wait_for(summary_task, timeout=rem)
             except Exception as e:
                 print(f"[JARVIS] session summary not saved on exit: {e!r}")
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return
         try:
-            await asyncio.wait_for(self._save_session_summary(), timeout=12)
+            await asyncio.wait_for(self._save_session_summary(), timeout=rem)
         except Exception as e:
             print(f"[JARVIS] session summary not saved on exit: {e!r}")
 
@@ -1251,8 +1264,9 @@ class JarvisLive:
                 self._probe_check_registered = False
             self._stop_wake_and_ptt()
 
-    async def _shutdown_async(self) -> None:
+    async def _shutdown_async(self, timeout: float = 15.0) -> None:
         """Orderly async shutdown triggered from finish()."""
+        self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
         owner = getattr(self, "_shutdown_owner_task", None)
         if owner is not None and owner is not asyncio.current_task() and not owner.done():
             sup = getattr(self, "_mic_supervisor", None)
@@ -1262,7 +1276,7 @@ class JarvisLive:
             if ev is not None:
                 ev.set()
             try:
-                await asyncio.wait_for(asyncio.shield(owner), timeout=12)
+                await asyncio.wait_for(asyncio.shield(owner), timeout=self._wrap_up_budget)
             except Exception as e:
                 print(f"[JARVIS] voice shutdown wait cut short: {e!r}")
             return
@@ -1321,12 +1335,16 @@ class JarvisLive:
             if running is loop:
                 run_task = getattr(self, "_run_task", None)
                 if run_task is not None and not run_task.done():
-                    self._shutdown_task = loop.create_task(self._shutdown_async())
+                    self._shutdown_task = loop.create_task(self._shutdown_async(timeout=timeout))
                 elif len(getattr(self, "_session_log", ())) >= 3:
+                    self._wrap_up_budget = max(1.0, float(timeout) - 3.0)
                     self._keep_task(loop.create_task(self._wrap_up()))
             else:
                 try:
-                    asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop).result(timeout)
+                    asyncio.run_coroutine_threadsafe(
+                        self._shutdown_async(timeout=timeout),
+                        loop,
+                    ).result(timeout)
                 except Exception as e:
                     print(f"[JARVIS] wrap-up cut short: {type(e).__name__}")
                     self._rlog.exception_safe("Session wrap-up cut short", e, level=logging.WARNING)
@@ -2129,10 +2147,13 @@ class JarvisLive:
                                 except Exception:
                                     await asyncio.sleep(1.5)
 
+                            shutdown_deadline = time.monotonic() + 18.0
+                            self._wrap_up_budget = 12.0
                             await asyncio.gather(_goodbye(), self._wrap_up())
                             self._shutdown_requested = True
                             if self._shutdown_event is not None:
                                 self._shutdown_event.set()
+                            teardown_ev = getattr(self, "_session_teardown_event", None)
                             run_task = getattr(self, "_run_task", None)
                             if (
                                 run_task is not None
@@ -2140,6 +2161,24 @@ class JarvisLive:
                                 and not run_task.done()
                             ):
                                 run_task.cancel()
+                            if (
+                                teardown_ev is not None
+                                and not teardown_ev.is_set()
+                                and run_task is not None
+                                and not run_task.done()
+                            ):
+                                rem_td = max(0.2, min(2.0, shutdown_deadline - time.monotonic()))
+                                try:
+                                    await asyncio.wait_for(teardown_ev.wait(), timeout=rem_td)
+                                except Exception:
+                                    pass
+                            rem_sum = shutdown_deadline - time.monotonic()
+                            if (
+                                getattr(self, "_summary_task", None) is not None
+                                or len(getattr(self, "_session_log", ())) >= 3
+                            ) and rem_sum > 0.2:
+                                self._wrap_up_budget = min(12.0, rem_sum)
+                                await self._wrap_up()
                             await self._cleanup_runtime_tasks(
                                 skip_task=asyncio.current_task(),
                             )
@@ -2753,7 +2792,7 @@ class JarvisLive:
 
                             # If this turn_complete ends an interrupted response, clear the
                             # flag and skip all further processing for that turn.
-                            if self._interrupted:
+                            if self._interrupted or getattr(self, "_shutdown_requested", False):
                                 self._interrupted = False
                                 in_buf  = []
                                 out_buf = []
@@ -2820,7 +2859,7 @@ class JarvisLive:
         print("[JARVIS] 🔊 Play started")
 
         _spk_name = get_output_device()
-        _spk_dev  = audio_devices.resolve(_spk_name, "output")
+        _spk_dev  = await asyncio.to_thread(audio_devices.resolve, _spk_name, "output")
         _spk_source = "custom" if _spk_name else "system-default"
         self._audio_log.info(
             f"Initializing speaker stream (source={_spk_source}, "
@@ -3596,6 +3635,7 @@ class JarvisLive:
                         self.audio_in_queue   = asyncio.Queue()
                         self.out_queue        = asyncio.Queue(maxsize=200)
                         self._turn_done_event = asyncio.Event()
+                        self._session_teardown_event = asyncio.Event()
                         self._realtime_send_lock = asyncio.Lock()
                         self._rx_deadline     = None
 
@@ -3855,6 +3895,9 @@ class JarvisLive:
                                     name="session-summary",
                                 )
                             )
+                    teardown_ev = getattr(self, "_session_teardown_event", None)
+                    if teardown_ev is not None:
+                        teardown_ev.set()
 
                 if self._shutdown_event.is_set():
                     break
