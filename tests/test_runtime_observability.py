@@ -182,6 +182,14 @@ def test_secret_redaction_and_safe_exception_formatting(tmp_path: Path, monkeypa
         (r'password="head\"private-tail', 'password="[REDACTED]"'),
         (r'password="head\" secret_tail', 'password="[REDACTED]"'),
         (r"password='head\'private-tail", "password='[REDACTED]'"),
+        (
+            r"""password='head\' token="middle" private-tail' state=ok""",
+            "password='[REDACTED]' state=ok",
+        ),
+        (
+            r"""password="head\" token='middle' private-tail" state=ok""",
+            'password="[REDACTED]" state=ok',
+        ),
         ("client_secret=sample-value", "client_secret=[REDACTED]"),
         ("client_secret=[REDACTED]secret-tail", "client_secret=[REDACTED]"),
     ],
