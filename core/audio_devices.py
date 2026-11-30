@@ -29,6 +29,10 @@ import threading
 import time
 from typing import Optional
 
+from core import runtime_log
+
+_alog = runtime_log.get_logger("audio_devices")
+
 # The label shown for "let the OS decide", and the value stored in config for
 # it. Empty string, so an untouched install and a deliberately-default install
 # are the same thing — nothing changes for anyone who never opens the picker.
@@ -147,9 +151,10 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
             st.stop(); st.close()
             ok = elapsed > secs * 0.5
             if not ok:
-                print(f"[Audio] output: host API reports success but moves no "
-                      f"audio ({elapsed*1000:.0f} ms for {secs*1000:.0f} ms) "
-                      f"— skipping it")
+                msg = (f"output: host API reports success but moves no "
+                       f"audio ({elapsed*1000:.0f} ms for {secs*1000:.0f} ms) — skipping it")
+                print(f"[Audio] {msg}")
+                _alog.warning(msg)
         else:
             # main.py reads through a callback — count what arrives.
             frames = [0]
@@ -164,10 +169,13 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
             st.stop(); st.close()
             ok = frames[0] > rate * secs * 0.3
             if not ok:
-                print(f"[Audio] input: host API delivered {frames[0]} frames in "
-                      f"{secs*1000:.0f} ms — skipping it")
+                msg = (f"input: host API delivered {frames[0]} frames in "
+                       f"{secs*1000:.0f} ms — skipping it")
+                print(f"[Audio] {msg}")
+                _alog.warning(msg)
     except Exception as e:
         print(f"[Audio] {kind} transport probe failed: {e}")
+        _alog.exception_safe(f"{kind} transport probe failed", e)
         ok = False
 
     _probe_results[api_key] = ok
@@ -310,13 +318,15 @@ def _query() -> dict[str, list[str]]:
                 out[kind] = [_display_name(n, devices) for _i, n in found]
                 break
             if out[kind]:
-                print(f"[Audio] {kind}: using "
-                      f"{_chosen_api[kind] or 'any host API'} "
-                      f"({len(out[kind])} devices)")
+                msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
+                       f"({len(out[kind])} devices)")
+                print(f"[Audio] {msg}")
+                _alog.info(msg)
         return out
 
     except Exception as e:
         print(f"[Audio] Device enumeration failed: {e}")
+        _alog.exception_safe("Device enumeration failed", e)
     return out
 
 
@@ -416,9 +426,13 @@ def resolve(name: str, kind: str):
 
         print(f"[Audio] Saved {kind} device '{wanted}' cannot be opened at "
               f"{_RATES.get(kind)} Hz on any host API — using system default")
+        _alog.warning(
+            f"Saved custom {kind} device cannot be opened at {_RATES.get(kind)} Hz — using system default"
+        )
         return None
     except Exception as e:
         print(f"[Audio] resolve({kind}) failed: {e} — using system default")
+        _alog.exception_safe(f"resolve({kind}) failed", e)
         return None
 
 

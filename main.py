@@ -44,6 +44,8 @@ except Exception as _e:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
+import hashlib
+import logging
 import re
 import threading
 import time
@@ -53,6 +55,7 @@ import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 try:
     import sounddevice as sd
@@ -99,11 +102,13 @@ from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
+from core                      import runtime_log
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.wake_word            import (
-    WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
+    WakeWordDetector, is_installed as wake_is_installed,
+    is_ready as wake_is_ready, install_and_download as wake_install,
 )
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
@@ -185,6 +190,8 @@ _TAIL_MARGIN = 0.25
 # for a slow tool call (those send their own traffic, which clears the deadline)
 # while turning an unbounded hang into a blip.
 _STALL_LIMIT = 30.0
+_SCREEN_SHARE_INTERVAL = 1.0
+_SCREEN_SHARE_MAX_ERRORS = 3
 
 _VIS_WIN = 1024        # ~43 ms analysis window at 24 kHz: enough for formants
 _VIS_HOP = 480         # 20 ms between frames, i.e. 50 shapes a second
@@ -318,9 +325,11 @@ def _describe_limits(has_vision: bool, has_mic: bool) -> str:
 
     if has_vision:
         out.append(
-            "- Your sight is not continuous. You see nothing until you call a "
-            "vision tool, and then only that single frame at that moment — you "
-            "cannot watch, monitor or notice something changing on screen.")
+            "- Your sight is not continuous by default. Unless the user has "
+            "explicitly enabled live screen sharing, you see nothing until you "
+            "call a vision tool, and then only that single frame at that "
+            "moment — you cannot watch, monitor or notice something changing "
+            "on screen.")
     else:
         out.append("- You have no sight at all in this build.")
     if has_mic:
@@ -437,6 +446,26 @@ TOOL_DECLARATIONS = [
             "turn off camera, that's creepy, etc."
         ),
         "parameters": {"type": "OBJECT", "properties": {}, "required": []}
+    },
+    {
+        "name": "screen_share",
+        "description": (
+            "Starts, stops, or checks continuous real-time desktop screen sharing in Gemini Live. "
+            "ONLY call with action='start' when the user EXPLICITLY asks to share their screen "
+            "live or continuously. NEVER enable screen sharing on your own. "
+            "Call with action='stop' when the user asks to stop sharing their screen. "
+            "For a one-time screenshot question when live sharing is off, use screen_process instead."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "start | stop | status",
+                },
+            },
+            "required": ["action"],
+        },
     },
     {
         "name": "manage_monitor",
@@ -605,10 +634,10 @@ class JarvisLive:
         self._platform_notes_shown = False
         self.ui             = ui
         self._asst_name     = "Jarvis"   # updated each session from config
-        self.session              = None
+        self.session: Any         = None
         self.audio_in_queue       = None
-        self.out_queue            = None
-        self._loop                     = None
+        self.out_queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
@@ -618,12 +647,20 @@ class JarvisLive:
         self._vision_last_time     = 0.0     # monotonic time of last screen_process call (cooldown guard)
         self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
         self._interrupted          = False   # True while draining audio after user interrupt
+        self._screen_sharing       = False   # Explicit opt-in live desktop screen sharing
+        self._screen_share_lock    = threading.Lock()
+        self._screen_share_task: asyncio.Task | None = None
+        self._screen_share_stop: asyncio.Event | None = None
+        self._screen_share_gen: int = 0
+        self._realtime_send_lock: asyncio.Lock | None = None
+        self._last_screen_frame_digest: bytes | None = None
+        self._screen_share_interval: float = _SCREEN_SHARE_INTERVAL
         # Which engine is holding the conversation, and what it can do.
         # None means Gemini Live — the default and, unless somebody has gone to
         # the providers settings and chosen otherwise, always the case. Every
         # branch below that reads it treats None as "everything is available",
         # so the Live path is exactly what it was.
-        self._engine_caps          = None
+        self._engine_caps: dict[str, Any] | None = None
         # Set only when a local pipeline is running, so push-to-talk can tell it
         # the turn is over. Live decides that on the server; nothing does here.
         self._engine               = None
@@ -660,6 +697,7 @@ class JarvisLive:
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
+        self.ui.on_screen_share_toggle = self._ui_screen_share_toggle
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
 
@@ -766,6 +804,28 @@ class JarvisLive:
         self._wake_detector: WakeWordDetector | None = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
 
+        # Persistent runtime diagnostics loggers (never raise on log failures).
+        self._rlog = runtime_log.get_logger("jarvis")
+        self._audio_log = runtime_log.get_logger("audio")
+        self._gemini_log = runtime_log.get_logger("gemini")
+        self._audio_rate_log = runtime_log.RateLimitedLogger(self._audio_log, interval_s=5.0)
+        self._out_queue_drops = 0
+        self._env_diag = runtime_log.check_python_environment(
+            wake_enabled=self._wake_enabled,
+            wake_installed_fn=wake_is_installed,
+            wake_ready_fn=wake_is_ready,
+            project_root=BASE_DIR,
+        )
+        wake_mode = "enabled" if self._wake_enabled else "disabled"
+        wake_ready_flag = "yes" if self._env_diag["wake_ready"] else "no"
+        self._rlog.info(
+            f"JarvisLive init (python={self._env_diag['python_version']}, "
+            f"in_venv={self._env_diag['in_venv']}, wake_mode={wake_mode}, "
+            f"wake_ready={wake_ready_flag})"
+        )
+        if self._env_diag.get("warning"):
+            self._rlog.warning(str(self._env_diag["warning"]))
+
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
         # session to talk to.
@@ -798,29 +858,40 @@ class JarvisLive:
                 notify=lambda m: self.ui.write_log(f"SYS: {m}"),
             )
         if not self._wake_detector.ready:
-            return self._wake_detector.start()
+            ok = self._wake_detector.start()
+            self._rlog.info(f"_ensure_wake_detector start -> {ok}")
+            return ok
         return True
 
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Jarvis' is heard."""
+        self._rlog.info(
+            f"Wake-word activation callback (was_awake={self._awake}, "
+            f"thread={threading.current_thread().name})"
+        )
         self.wake(reason="wake word")
 
     def wake(self, reason: str = "wake word") -> None:
         if self._awake:
+            self._rlog.debug(f"wake() ignored — already awake (reason={reason})")
             return
         self._awake = True
         self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
+        self._rlog.info(f"State transition: SLEEPING -> AWAKE (reason={reason})")
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
         self.ui.write_log(f"SYS: Awake — {reason}.")
 
     def sleep(self, reason: str = "timeout") -> None:
         if not self._awake:
+            self._rlog.debug(f"sleep() ignored — already asleep (reason={reason})")
             return
+        self.stop_screen_sharing(reason="assistant asleep")
         self._awake = False
         detector = getattr(self, "_wake_detector", None)
         if detector is not None:
             detector.reset()        # nothing heard before sleeping may wake it again
+        self._rlog.info(f"State transition: AWAKE -> SLEEPING (reason={reason})")
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
         self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
@@ -942,7 +1013,22 @@ class JarvisLive:
         a weak one, and a task collected mid-run simply never finishes."""
         tasks = self.__dict__.setdefault("_bg_tasks", set())
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            try:
+                exc = done_task.exception()
+            except Exception as err:
+                self._rlog.exception_safe("Background task status check failed", err)
+                return
+            if exc is not None:
+                self._rlog.exception_safe(
+                    f"Background task '{done_task.get_name()}' failed", exc
+                )
+
+        task.add_done_callback(_on_done)
         return task
 
     async def _wrap_up(self) -> None:
@@ -970,13 +1056,17 @@ class JarvisLive:
     def finish(self, timeout: float = 15.0) -> None:
         """Called on the Qt thread after the window has closed. The window is
         already gone, so this wait is not something anybody sits through."""
+        self._rlog.info("JarvisLive shutdown requested")
+        self.stop_screen_sharing(reason="shutdown")
         loop = getattr(self, "_loop", None)
         if loop is not None and loop.is_running():
             try:
                 asyncio.run_coroutine_threadsafe(self._wrap_up(), loop).result(timeout)
             except Exception as e:
                 print(f"[JARVIS] wrap-up cut short: {e!r}")
+                self._rlog.exception_safe("Session wrap-up cut short", e, level=logging.WARNING)
         self._stop_engines()
+        self._rlog.info("JarvisLive shutdown complete")
 
     # ── Routines (core/routines) ─────────────────────────────────────────────────
     # The engine runs on its own thread and asks through these: can something be
@@ -1124,6 +1214,9 @@ class JarvisLive:
             self._clear_stall()
             print(f"[JARVIS] ⚠️  No response for {_STALL_LIMIT:.0f}s — "
                   f"the live session is not answering. Rebuilding it.")
+            self._gemini_log.warning(
+                f"Stall watchdog triggered after {_STALL_LIMIT:.0f}s without server response"
+            )
             self.ui.write_log("SYS: The model stopped answering — reconnecting.")
             self.request_reconnect(keep_context=True, reason="no response")
             return          # this session is going away; the new one gets its own watcher
@@ -1197,6 +1290,7 @@ class JarvisLive:
         self._reconnect_event.clear()
         keep   = self._reconnect_keep
         reason = getattr(self, "_reconnect_reason", "") or "settings"
+        self._gemini_log.info(f"Voluntary reconnect triggered (reason={reason}, keep_context={keep})")
         self.ui.write_log(
             f"SYS: Applying {reason} — reconnecting"
             + ("..." if keep else " (starting a fresh conversation)...")
@@ -1306,6 +1400,7 @@ class JarvisLive:
             if self._wake_enabled and not self._awake:
                 self._awake = True
                 self._last_user_speech = time.monotonic()
+                self._rlog.info("State transition: SLEEPING -> AWAKE (reason=push-to-talk)")
         # Releasing the key ends the turn. On Live the server works that out from
         # the audio; a local pipeline has no server, so the release IS the
         # signal — which is also why it is the more reliable of the two ways to
@@ -1446,7 +1541,7 @@ class JarvisLive:
         # declaration list is byte-for-byte what it has always been.
         if self._engine_caps is not None:
             _caps = self._engine_caps
-            _blocked = set()
+            _blocked = {"screen_share"}
             if not _caps.get("vision"):
                 _blocked |= {"screen_process", "close_camera"}
             if not _caps.get("tools"):
@@ -1663,6 +1758,25 @@ class JarvisLive:
                 self.ui.stop_camera_stream()
                 result = "Camera closed."
 
+            elif name == "screen_share":
+                action = str(args.get("action", "status")).lower().strip()
+                if action == "start":
+                    _, result = self.start_screen_sharing(source="voice")
+                elif action == "stop":
+                    stopped = self.stop_screen_sharing(reason="requested by user")
+                    result = (
+                        "Live screen sharing stopped."
+                        if stopped else "Live screen sharing is already off."
+                    )
+                elif action == "status":
+                    result = (
+                        "Live screen sharing is currently active."
+                        if self._screen_sharing
+                        else "Live screen sharing is currently off."
+                    )
+                else:
+                    result = "Specify action: start, stop, or status."
+
             elif name == "system_status":
                 r = await loop.run_in_executor(None, get_system_status)
                 result = str(r)
@@ -1786,26 +1900,291 @@ class JarvisLive:
             **_extra
         )
 
+    def _set_ui_screen_sharing(self, active: bool) -> None:
+        fn = getattr(self.ui, "set_screen_sharing", None)
+        if callable(fn):
+            try:
+                fn(bool(active))
+            except Exception:
+                pass
+
+    def _ui_screen_share_toggle(self, enable: bool) -> tuple[bool, str]:
+        if enable:
+            return self.start_screen_sharing(source="ui")
+        self.stop_screen_sharing(reason="stopped by user")
+        return False, "Live screen sharing stopped."
+
+    def start_screen_sharing(self, source: str = "ui") -> tuple[bool, str]:
+        """Explicitly enable continuous live desktop screen sharing."""
+        if self._engine_caps is not None:
+            msg = "Live screen sharing is only available in Gemini Live mode."
+            self._set_ui_screen_sharing(False)
+            self.ui.write_log(f"SYS: {msg}")
+            return False, msg
+
+        loop = getattr(self, "_loop", None)
+        session = self.session
+        if session is None or loop is None or not loop.is_running():
+            msg = "Cannot start screen sharing while disconnected."
+            self._set_ui_screen_sharing(False)
+            self.ui.write_log(f"SYS: {msg}")
+            return False, msg
+
+        if self._wake_enabled and not self._awake:
+            msg = "Wake Jarvis first before starting live screen sharing."
+            self._set_ui_screen_sharing(False)
+            self.ui.write_log(f"SYS: {msg}")
+            return False, msg
+
+        try:
+            from core import platform_support
+            if not platform_support.detect().can_capture_screen:
+                msg = "Screen capture is not permitted in this display session."
+                self._set_ui_screen_sharing(False)
+                self.ui.write_log(f"SYS: {msg}")
+                return False, msg
+        except Exception:
+            pass
+
+        with self._screen_share_lock:
+            if self._screen_sharing:
+                return True, "Live screen sharing is already active."
+            self._screen_sharing = True
+            self._screen_share_gen += 1
+            gen = self._screen_share_gen
+            self._last_screen_frame_digest = None
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is loop:
+            self._spawn_screen_share_task(session, gen)
+        else:
+            loop.call_soon_threadsafe(self._spawn_screen_share_task, session, gen)
+
+        self._set_ui_screen_sharing(True)
+        self.ui.write_log("SYS: Live screen sharing started.")
+        return True, "Live screen sharing started."
+
+    def stop_screen_sharing(self, reason: str = "") -> bool:
+        """Immediately stop live desktop screen sharing and cancel frame sending."""
+        with self._screen_share_lock:
+            was_active = self._screen_sharing
+            self._screen_sharing = False
+            self._screen_share_gen += 1
+            self._last_screen_frame_digest = None
+            task = self._screen_share_task
+            stop_ev = self._screen_share_stop
+            self._screen_share_task = None
+            self._screen_share_stop = None
+
+        loop = getattr(self, "_loop", None)
+        if loop is not None and loop.is_running():
+            def _cancel():
+                if stop_ev is not None:
+                    stop_ev.set()
+                if task is not None and not task.done():
+                    task.cancel()
+
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _cancel()
+            else:
+                loop.call_soon_threadsafe(_cancel)
+        else:
+            if stop_ev is not None:
+                stop_ev.set()
+            if task is not None and not task.done():
+                task.cancel()
+
+        self._set_ui_screen_sharing(False)
+        if was_active:
+            suffix = f" ({reason})" if reason else ""
+            self.ui.write_log(f"SYS: Live screen sharing stopped{suffix}.")
+        return was_active
+
+    def _spawn_screen_share_task(self, session, gen: int) -> None:
+        with self._screen_share_lock:
+            if (
+                not self._screen_sharing
+                or self._screen_share_gen != gen
+                or self.session is not session
+            ):
+                return
+            if self._screen_share_stop is not None:
+                self._screen_share_stop.set()
+            if self._screen_share_task is not None and not self._screen_share_task.done():
+                self._screen_share_task.cancel()
+            stop_ev = asyncio.Event()
+            self._screen_share_stop = stop_ev
+            self._screen_share_task = asyncio.create_task(
+                self._screen_share_loop(session, gen, stop_ev)
+            )
+
+    async def _send_video_frame(
+        self, session, img_bytes: bytes, mime_type: str, gen: int
+    ) -> bool:
+        """Send one captured screen frame if sharing is still active."""
+        if not img_bytes or not str(mime_type or "").startswith("image/"):
+            return False
+        lock = self._realtime_send_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._realtime_send_lock = lock
+        async with lock:
+            with self._screen_share_lock:
+                if (
+                    not self._screen_sharing
+                    or self._screen_share_gen != gen
+                    or self.session is not session
+                ):
+                    return False
+            await session.send_realtime_input(
+                video=types.Blob(data=img_bytes, mime_type=mime_type)
+            )
+            return True
+
+    async def _screen_share_loop(
+        self, session, gen: int, stop_event: asyncio.Event
+    ) -> None:
+        """Capture and stream desktop screenshots at ~1 FPS while sharing is active."""
+        loop = asyncio.get_running_loop()
+        consecutive_errors = 0
+        try:
+            while not stop_event.is_set():
+                with self._screen_share_lock:
+                    active = (
+                        self._screen_sharing
+                        and self._screen_share_gen == gen
+                        and self.session is session
+                    )
+                if not active:
+                    break
+                if self._wake_enabled and not self._awake:
+                    self.stop_screen_sharing(reason="assistant asleep")
+                    break
+
+                t0 = time.monotonic()
+                try:
+                    img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    if "mss is not installed" in str(e):
+                        print("[ScreenShare] Capture dependency missing: mss")
+                        self.stop_screen_sharing(reason="mss unavailable")
+                        break
+                    consecutive_errors += 1
+                    print(
+                        f"[ScreenShare] Capture error "
+                        f"({consecutive_errors}/{_SCREEN_SHARE_MAX_ERRORS}): "
+                        f"{type(e).__name__}"
+                    )
+                    if consecutive_errors >= _SCREEN_SHARE_MAX_ERRORS:
+                        self.stop_screen_sharing(reason="capture failed")
+                        break
+                else:
+                    consecutive_errors = 0
+                    if stop_event.is_set():
+                        break
+                    digest = hashlib.blake2b(img_b, digest_size=16).digest()
+                    if digest != self._last_screen_frame_digest:
+                        try:
+                            sent = await self._send_video_frame(
+                                session, img_b, mime_t, gen
+                            )
+                            if sent:
+                                self._last_screen_frame_digest = digest
+                            else:
+                                break
+                        except asyncio.CancelledError:
+                            break
+                        except Exception as e:
+                            print(
+                                f"[ScreenShare] Send error: {type(e).__name__}"
+                            )
+                            self.stop_screen_sharing(reason="connection interrupted")
+                            break
+
+                elapsed = time.monotonic() - t0
+                wait_s = max(0.05, float(self._screen_share_interval) - elapsed)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+        except asyncio.CancelledError:
+            pass
+        finally:
+            with self._screen_share_lock:
+                if self._screen_share_gen == gen:
+                    self._screen_share_task = None
+                    self._screen_share_stop = None
+
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            session = self.session
+            if session is None:
+                continue
             # Gemini 3.x Live rejects the old realtime_input.media_chunks field
             # (what `media=...` maps to) and closes the socket with a 1007. Send
             # mic / phone PCM through the new `audio` field instead. Queue items
             # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
             # the phone relay.
-            await self.session.send_realtime_input(
-                audio=types.Blob(
-                    data=msg["data"],
-                    mime_type=msg.get("mime_type", "audio/pcm"),
-                )
+            blob = types.Blob(
+                data=msg["data"],
+                mime_type=msg.get("mime_type", "audio/pcm"),
             )
+            lock = self._realtime_send_lock
+            if lock is not None:
+                async with lock:
+                    if self.session is session:
+                        await session.send_realtime_input(audio=blob)
+            else:
+                await session.send_realtime_input(audio=blob)
+
+    def _enqueue_realtime_audio(self, payload: dict) -> None:
+        """Push captured mic PCM onto out_queue without raising QueueFull."""
+        q = getattr(self, "out_queue", None)
+        if q is None:
+            return
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            self._out_queue_drops = getattr(self, "_out_queue_drops", 0) + 1
+            drops = self._out_queue_drops
+            rate_log = getattr(self, "_audio_rate_log", None)
+            if rate_log is not None:
+                rate_log.record(
+                    "out_queue_full",
+                    logging.WARNING,
+                    lambda sup, meta: (
+                        f"Audio out_queue full: dropped_total={int(meta.get('total', 0))} "
+                        f"(suppressed={sup})"
+                    ),
+                    total=drops,
+                )
 
     async def _listen_audio(self):
         print("[JARVIS] 🎤 Mic started")
         loop = asyncio.get_event_loop()
+        status_counts = {"overflow": 0, "underflow": 0, "other": 0, "last": ""}
 
         def callback(indata, frames, time_info, status):
+            if status:
+                if getattr(status, "input_overflow", False):
+                    status_counts["overflow"] += 1
+                if getattr(status, "input_underflow", False):
+                    status_counts["underflow"] += 1
+                if not getattr(status, "input_overflow", False) and not getattr(status, "input_underflow", False):
+                    status_counts["other"] += 1
+                status_counts["last"] = str(status)
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
             # streamed, so JARVIS can't respond to speech not addressed to it and
@@ -1868,7 +2247,7 @@ class JarvisLive:
             if not self.ui.muted and not self._phone_active:
                 data = indata.tobytes()
                 loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
+                    self._enqueue_realtime_audio,
                     {"data": data, "mime_type": "audio/pcm"}
                 )
                 # Feed the live mic level to the HUD so the waveform reacts to
@@ -1896,6 +2275,12 @@ class JarvisLive:
             # instead of raising on startup and taking the session with it.
             _mic_name = get_input_device()
             _mic_dev  = audio_devices.resolve(_mic_name, "input")
+            _mic_source = "custom" if _mic_name else "system-default"
+            self._audio_log.info(
+                f"Initializing mic stream (source={_mic_source}, "
+                f"resolved={_mic_dev}, rate={SEND_SAMPLE_RATE}, channels={CHANNELS}, "
+                f"blocksize={CHUNK_SIZE})"
+            )
             if _mic_dev is not None:
                 print(f"[JARVIS] 🎤 Input device: {_mic_name}")
             try:
@@ -1908,6 +2293,10 @@ class JarvisLive:
                 if _mic_dev is None:
                     raise
                 print(f"[JARVIS] ⚠️  Mic '{_mic_name}' failed: {_e} — using default")
+                self._audio_log.exception_safe(
+                    "Configured custom mic failed; falling back to system default", _e,
+                    level=logging.WARNING,
+                )
                 self.ui.write_log(
                     f"SYS: Microphone '{_mic_name}' unavailable — using system default."
                 )
@@ -1915,10 +2304,53 @@ class JarvisLive:
 
             with _mic_stream:
                 print("[JARVIS] 🎤 Mic stream open")
-                while True:
-                    await asyncio.sleep(0.1)
+                self._audio_log.info(
+                    f"Mic stream open (active={getattr(_mic_stream, 'active', True)})"
+                )
+                logged_inactive = False
+                prev_ov = prev_uf = prev_ot = 0
+                try:
+                    while True:
+                        await asyncio.sleep(0.1)
+                        ov = status_counts["overflow"]
+                        uf = status_counts["underflow"]
+                        ot = status_counts["other"]
+                        if ov != prev_ov or uf != prev_uf or ot != prev_ot:
+                            d_ov, d_uf, d_ot = ov - prev_ov, uf - prev_uf, ot - prev_ot
+                            prev_ov, prev_uf, prev_ot = ov, uf, ot
+                            last_st = status_counts["last"]
+                            self._audio_rate_log.record(
+                                "portaudio_status",
+                                logging.WARNING,
+                                lambda sup, meta: (
+                                    f"PortAudio input status: overflow_total={int(meta.get('ov', 0))} "
+                                    f"underflow_total={int(meta.get('uf', 0))} "
+                                    f"other_total={int(meta.get('ot', 0))} "
+                                    f"last='{meta.get('last', '')}' (suppressed={sup})"
+                                ),
+                                ov=ov if d_ov else ov,
+                                uf=uf if d_uf else uf,
+                                ot=ot if d_ot else ot,
+                                last=last_st,
+                            )
+                        active = getattr(_mic_stream, "active", True)
+                        if not active and not logged_inactive:
+                            logged_inactive = True
+                            self._audio_log.error("Mic stream became inactive (device disconnected or stopped)")
+                        elif active and logged_inactive:
+                            logged_inactive = False
+                            self._audio_log.info("Mic stream active again")
+                finally:
+                    self._audio_log.info(
+                        f"Mic stream closing (overflow={status_counts['overflow']}, "
+                        f"underflow={status_counts['underflow']}, other={status_counts['other']})"
+                    )
+        except asyncio.CancelledError:
+            self._audio_log.info("Mic stream task cancelled")
+            raise
         except Exception as e:
             print(f"[JARVIS] ❌ Mic: {e}")
+            self._audio_log.exception_safe("Mic stream failed", e)
             raise
 
     async def _flush_pending_vision(self) -> bool:
@@ -2103,6 +2535,11 @@ class JarvisLive:
 
         _spk_name = get_output_device()
         _spk_dev  = audio_devices.resolve(_spk_name, "output")
+        _spk_source = "custom" if _spk_name else "system-default"
+        self._audio_log.info(
+            f"Initializing speaker stream (source={_spk_source}, "
+            f"resolved={_spk_dev}, rate={RECEIVE_SAMPLE_RATE}, channels={CHANNELS})"
+        )
         if _spk_dev is not None:
             print(f"[JARVIS] 🔊 Output device: {_spk_name}")
 
@@ -2124,9 +2561,14 @@ class JarvisLive:
             # open (exclusive mode, wrong sample rate, device asleep) must not
             # cost the user their voice. Fall back to the default and say so.
             if _spk_dev is None:
+                self._audio_log.exception_safe("Default speaker open failed", _e)
                 raise
-            print(f"[JARVIS] ⚠️  Output device '{_spk_name}' failed: {_e} — using default")
-            self.ui.write_log(f"SYS: Speaker '{_spk_name}' unavailable — using system default.")
+            print("[JARVIS] ⚠️  Configured output device failed — using system default")
+            self._audio_log.exception_safe(
+                "Configured custom speaker failed; falling back to system default", _e,
+                level=logging.WARNING,
+            )
+            self.ui.write_log("SYS: Configured speaker unavailable — using system default.")
             stream = _open_spk(None)
 
         # Ask the device how far behind the speakers actually are, rather than
@@ -2225,13 +2667,18 @@ class JarvisLive:
                     await asyncio.to_thread(stream.write, bytes(batch))
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
+        except asyncio.CancelledError:
+            self._audio_log.info("Speaker playback task cancelled")
+            raise
         except Exception as e:
             print(f"[JARVIS] ❌ Play: {e}")
+            self._audio_log.exception_safe("Speaker playback failed", e)
             raise
         finally:
             self.set_speaking(False)
             stream.stop()
             stream.close()
+            self._audio_log.info("Speaker stream closed")
 
     # ── Morning briefing ────────────────────────────────────────────────────────
 
@@ -2662,14 +3109,24 @@ class JarvisLive:
         client being rebuilt on every reconnect.
         """
         if self._engine_caps is None:
+            api_key = _get_api_key()
+            runtime_log.register_secret(api_key)
+            api_ver = "v1alpha" if self._enhanced_live else "v1beta"
+            self._gemini_log.info(
+                f"Opening Gemini Live session (model={live_model}, api_version={api_ver}, "
+                f"resumed={self._resume_handle is not None})"
+            )
             client = genai.Client(
-                api_key=_get_api_key(),
-                http_options={"api_version":
-                              "v1alpha" if self._enhanced_live else "v1beta"},
+                api_key=api_key,
+                http_options={"api_version": api_ver},
             )
             async with client.aio.live.connect(model=live_model,
                                                config=config) as session:
-                yield session
+                self._gemini_log.info(f"Gemini Live session established (model={live_model})")
+                try:
+                    yield session
+                finally:
+                    self._gemini_log.info(f"Gemini Live session closing (model={live_model})")
             return
 
         from memory.config_manager import get_pipeline, get_provider_config
@@ -2726,6 +3183,9 @@ class JarvisLive:
         # for host-API enumeration on the Qt thread.
         audio_devices.prefetch()
 
+        if self._wake_enabled and self._env_diag.get("warning"):
+            self.ui.write_log(f"SYS: {self._env_diag['warning']}")
+
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
             from dashboard.server import DashboardServer
@@ -2750,6 +3210,10 @@ class JarvisLive:
                 LIVE_MODEL = _gemini.live_model()
                 live_model = LIVE_MODEL
                 print(f"[JARVIS] Live model: {live_model}")
+                self._gemini_log.info(
+                    f"Connecting session (model={live_model}, resumed={self._resume_handle is not None}, "
+                    f"awake={self._awake}, wake_mode={'enabled' if self._wake_enabled else 'disabled'})"
+                )
 
                 _resumed_with = self._resume_handle is not None
 
@@ -2802,6 +3266,7 @@ class JarvisLive:
                     self.audio_in_queue   = asyncio.Queue()
                     self.out_queue        = asyncio.Queue(maxsize=200)
                     self._turn_done_event = asyncio.Event()
+                    self._realtime_send_lock = asyncio.Lock()
                     self._rx_deadline     = None
 
                     # Reset transient state that must not carry over from a previous session
@@ -2813,6 +3278,9 @@ class JarvisLive:
                     self._interrupted          = False
 
                     print("[JARVIS] Connected.")
+                    self._gemini_log.info(
+                        f"Session connected (model={live_model}, resumed={_resumed_with})"
+                    )
                     if _resumed_with:
                         # Say it plainly: the difference between "it reconnected"
                         # and "it reconnected and still knows what we were doing"
@@ -2920,6 +3388,9 @@ class JarvisLive:
                 # session immediately with no backoff and no scary logs.
                 if _is_reconnect_signal(e):
                     print("[JARVIS] Voluntary reconnect requested.")
+                    self._gemini_log.info(
+                        f"Voluntary reconnect completed (keep_context={_keep_context_of(e)})"
+                    )
                     if not _keep_context_of(e):
                         # A deliberate clean slate (voice change) — drop the
                         # handle so the next connect really does start empty.
@@ -2940,6 +3411,7 @@ class JarvisLive:
                     or "NOT_FOUND" in str(e)
                 ):
                     print("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
+                    self._gemini_log.warning("Resumption handle rejected by server — clearing handle")
                     self.ui.write_log("SYS: Could not restore the conversation — starting fresh.")
                     self._resume_handle = None
                     self._conn_backoff = 0
@@ -2948,6 +3420,7 @@ class JarvisLive:
                 err_str = str(e)
                 print(f"[JARVIS] Error ({type(e).__name__}): {e}")
                 traceback.print_exc()
+                self._gemini_log.exception_safe(f"Session error (model={live_model})", e)
 
                 # Out of quota, or this model is not available to this key —
                 # step down the ladder and reconnect straight away. This is the
@@ -2956,6 +3429,9 @@ class JarvisLive:
                 # limit always arrives mid-conversation.
                 if _gemini.note_live_failure(live_model, err_str):
                     nxt = _gemini.live_model()
+                    self._gemini_log.warning(
+                        f"Live model quota/unavailable ({live_model} -> {nxt})"
+                    )
                     self.ui.write_log(
                         f"SYS: Switching to {nxt.split('/')[-1]} — the previous "
                         f"model is out of quota."
@@ -2963,6 +3439,7 @@ class JarvisLive:
                         "SYS: Every live model is rate-limited — retrying.")
                     self._conn_backoff = 0 if nxt != live_model else 15
                     if nxt == live_model:
+                        self._gemini_log.info(f"Rate-limit retry delay: {self._conn_backoff}s")
                         await asyncio.sleep(self._conn_backoff)
                     continue
 
@@ -3023,6 +3500,9 @@ class JarvisLive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
+                self._gemini_log.info(f"Session terminated (model={live_model})")
+                self._realtime_send_lock = None
+                self.stop_screen_sharing(reason="session ended")
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:
                     self._keep_task(asyncio.create_task(self._save_session_summary()))
@@ -3035,6 +3515,7 @@ class JarvisLive:
 
             delay = getattr(self, "_conn_backoff", 3)
             print(f"[JARVIS] Reconnecting in {delay}s...")
+            self._gemini_log.info(f"Reconnecting in {delay}s")
             await asyncio.sleep(delay)
 
 def _exit_process(code: int = 0) -> None:
@@ -3046,6 +3527,7 @@ def _exit_process(code: int = 0) -> None:
     there (cloud_agent returns Telegram to the server)."""
     import atexit
     import os as _os
+    runtime_log.get_logger("jarvis").info(f"Application exiting (code={code})")
     try:
         atexit._run_exitfuncs()
     except Exception:
@@ -3055,10 +3537,19 @@ def _exit_process(code: int = 0) -> None:
         sys.stderr.flush()
     except Exception:
         pass
+    runtime_log.shutdown_logging()
     _os._exit(code)
 
 
 def main():
+    import os as _os
+    log_path = runtime_log.init_logging()
+    rlog = runtime_log.get_logger("jarvis")
+    rlog.info(
+        f"Application startup (pid={_os.getpid()}, os={_platform.system()}, "
+        f"python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}, "
+        f"exe={sys.executable}, log_file={log_path})"
+    )
     ui = JarvisUI("face.png")
     holder: dict = {}
 
