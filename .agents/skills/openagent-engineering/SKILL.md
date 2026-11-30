@@ -143,7 +143,7 @@ Apply these controls whenever a change touches the corresponding surface:
    - Enforce canonical containment: resolve the trusted base directory, validate input against a strict name allowlist, match against existing directory entries where applicable (`base.iterdir()`), reject symlinks (`is_symlink()` and `os.O_NOFOLLOW` where supported), resolve and verify `path.relative_to(base)`, and verify `is_file()`.
    - For temp or log directories in shared locations, verify ownership (`os.lstat` + `st_uid == os.getuid()` on POSIX), probe with `O_CREAT | O_EXCL | O_NOFOLLOW`, or use `tempfile.mkdtemp(...)`.
 6. **Authentication & Authorization**:
-   - Enforce session/bearer token validation (`_auth` / `_valid`) on every dashboard HTTP route and WebSocket endpoint, except the login bootstrap routes (`/login`, `/auto-login`), which must validate their own credentials before issuing a token. Revoke active live tokens alongside persistent device tokens on revocation.
+   - Enforce session/bearer token validation (`_auth` / `_valid`) on every dashboard HTTP route and WebSocket endpoint, except the application bootstrap route (`GET /`, which serves the client before browser-side authentication) and the login/bootstrap endpoints (`/login`, `/auto-login`, and `POST /api/device-login`, which must validate their own credentials or device token before issuing a session token). Revoke active live tokens alongside persistent device tokens on revocation.
    - Use `hmac.compare_digest` for secret comparisons (`core/cloud.py::secret_matches`).
    - Route destructive/irreversible assistant actions through `core/confirm.py::request(...)`, never model-controlled confirmation flags.
 7. **Safe Subprocess Execution**:
