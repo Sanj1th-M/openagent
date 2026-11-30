@@ -156,6 +156,8 @@ class WakeWordDetector:
             self._log.exception_safe("Wake-word model load failed", e)
             self._model = None
             return False
+        self._drain()
+        self._reset_pending = False
         self._running = True
         self._ready = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
@@ -169,19 +171,26 @@ class WakeWordDetector:
 
     def stop(self) -> None:
         self._flush_feed_diagnostics()
-        alive = bool(self._thread and self._thread.is_alive())
+        thread = self._thread
+        alive = bool(thread and thread.is_alive())
         self._log.info(
             f"Stopping wake-word detector (thread_alive={alive}, "
             f"dropped_frames={self._dropped_frames}, feed_errors={self._feed_errors})"
         )
         self._running = False
-        # unblock the thread if it's waiting on the queue
+        self._ready = False
+        # Drain queued audio before pushing the sentinel so a full queue never
+        # prevents the worker from waking and exiting promptly.
+        self._drain()
         try:
             self._queue.put_nowait(None)
         except Exception:
             pass
-        self._model = None
-        self._ready = False
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=2.0)
+        if thread is None or not thread.is_alive():
+            self._thread = None
+            self._model = None
 
     @property
     def ready(self) -> bool:
@@ -199,7 +208,9 @@ class WakeWordDetector:
         # from before the assistant woke was still in there when it went back
         # to sleep — so it could wake again on words said minutes earlier.
         try:
-            self._model.reset()
+            model = self._model
+            if model is not None:
+                model.reset()
         except Exception:
             pass
 
@@ -250,12 +261,13 @@ class WakeWordDetector:
                 try:
                     frame = self._queue.get()
                     self._flush_feed_diagnostics()
-                    if frame is None or not self._running:
+                    model = self._model
+                    if frame is None or not self._running or model is None:
                         break
                     if self._reset_pending:
                         self._reset_pending = False
                         self._reset_model()
-                    scores = self._model.predict(np.asarray(frame, dtype=np.int16))
+                    scores = model.predict(np.asarray(frame, dtype=np.int16))
                     score = 0.0
                     if isinstance(scores, dict):
                         # match the jarvis model regardless of exact key suffix
@@ -298,10 +310,13 @@ class WakeWordDetector:
                         err=runtime_log.format_exception(e),
                     )
         finally:
+            self._flush_feed_diagnostics()
+            self._ready = False
             if self._running:
                 self._log.error("Detector thread exited unexpectedly while _running=True")
             else:
                 self._log.info("Detector thread exited cleanly")
+            self._model = None
 
     def _drain(self) -> None:
         try:

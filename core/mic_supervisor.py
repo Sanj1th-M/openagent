@@ -1,0 +1,678 @@
+"""Independent microphone capture supervision and recovery for OpenAgent.
+
+Owns the live sounddevice microphone stream independently of Gemini Live or
+pipeline session lifetimes so local wake-word detection continues across
+disconnects and reconnects, and microphone outages recover safely with bounded
+backoff.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable
+
+from core import runtime_log
+
+_FLAG_INPUT_OVERFLOW = 1 << 0
+_FLAG_INPUT_UNDERFLOW = 1 << 1
+_FLAG_OUTPUT_OVERFLOW = 1 << 2
+_FLAG_OUTPUT_UNDERFLOW = 1 << 3
+_FLAG_PRIMING_OUTPUT = 1 << 4
+_FLAG_OTHER = 1 << 5
+
+
+class MicState(str, Enum):
+    """Lifecycle states of the supervised microphone stream."""
+
+    STOPPED = "stopped"
+    OPENING = "opening"
+    ACTIVE = "active"
+    DEGRADED = "degraded"
+    RECOVERING = "recovering"
+
+
+@dataclass
+class _StreamTelemetry:
+    """Callback-local counters updated only by the active stream callback."""
+
+    gen: int
+    opened_at: float = field(default_factory=time.monotonic)
+    last_callback_at: float = field(default_factory=time.monotonic)
+    frames_received: int = 0
+    overflow: int = 0
+    underflow: int = 0
+    other: int = 0
+    consecutive_other: int = 0
+    callback_errors: int = 0
+    consecutive_callback_errors: int = 0
+    last_status_mask: int = 0
+    closing: bool = False
+
+
+def _status_to_mask(status: Any) -> int:
+    """Convert PortAudio CallbackFlags (or a mock status object) to bitflags."""
+    ov = bool(getattr(status, "input_overflow", False))
+    uf = bool(getattr(status, "input_underflow", False))
+    out_ov = bool(getattr(status, "output_overflow", False))
+    out_uf = bool(getattr(status, "output_underflow", False))
+    prim = bool(getattr(status, "priming_output", False))
+    mask = 0
+    if ov:
+        mask |= _FLAG_INPUT_OVERFLOW
+    if uf:
+        mask |= _FLAG_INPUT_UNDERFLOW
+    if out_ov:
+        mask |= _FLAG_OUTPUT_OVERFLOW
+    if out_uf:
+        mask |= _FLAG_OUTPUT_UNDERFLOW
+    if prim:
+        mask |= _FLAG_PRIMING_OUTPUT
+    if not ov and not uf:
+        mask |= _FLAG_OTHER
+    return mask
+
+
+def _format_status_mask(mask: int) -> str:
+    """Render a status bitmask as fixed constant PortAudio flag labels."""
+    labels: list[str] = []
+    if mask & _FLAG_INPUT_OVERFLOW:
+        labels.append("input overflow")
+    if mask & _FLAG_INPUT_UNDERFLOW:
+        labels.append("input underflow")
+    if mask & _FLAG_OUTPUT_OVERFLOW:
+        labels.append("output overflow")
+    if mask & _FLAG_OUTPUT_UNDERFLOW:
+        labels.append("output underflow")
+    if mask & _FLAG_PRIMING_OUTPUT:
+        labels.append("priming output")
+    if mask & _FLAG_OTHER:
+        labels.append("other")
+    return ", ".join(labels) if labels else "none"
+
+
+def _close_stream_object(stream: Any, used_context_manager: bool) -> None:
+    """Best-effort close for either context-manager or stop/close streams."""
+    if stream is None:
+        return
+    if used_context_manager and hasattr(stream, "__exit__"):
+        try:
+            stream.__exit__(None, None, None)
+            return
+        except Exception:
+            pass
+    for method_name in ("stop", "close"):
+        fn = getattr(stream, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+class MicrophoneSupervisor:
+    """Single-owner supervisor for microphone capture, health monitoring, and recovery.
+
+    The real-time PortAudio callback never acquires blocking locks, performs disk
+    I/O, or touches loggers. Stream creation and closure are serialized under
+    `_stream_lock` strictly off the callback thread.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int,
+        channels: int,
+        blocksize: int,
+        sd_getter: Callable[[], Any],
+        input_device_getter: Callable[[], str],
+        device_resolver: Callable[[str, str], Any],
+        device_refresher: Callable[[str], Any] | None = None,
+        on_frame: Callable[[Any, asyncio.AbstractEventLoop | None], None],
+        notify: Callable[[str], None] | None = None,
+        audio_log: runtime_log.ComponentLogger | None = None,
+        audio_rate_log: runtime_log.RateLimitedLogger | None = None,
+        poll_interval_s: float = 0.1,
+        retry_initial_s: float = 0.5,
+        retry_max_s: float = 15.0,
+        healthy_reset_s: float = 2.0,
+        callback_stall_timeout_s: float = 5.0,
+        status_error_threshold: int = 3,
+        callback_error_threshold: int = 3,
+    ) -> None:
+        self._sample_rate = int(sample_rate)
+        self._channels = int(channels)
+        self._blocksize = int(blocksize)
+        self._sd_getter = sd_getter
+        self._input_device_getter = input_device_getter
+        self._device_resolver = device_resolver
+        self._device_refresher = device_refresher
+        self._on_frame = on_frame
+        self._notify = notify or (lambda _msg: None)
+        self._audio_log = audio_log or runtime_log.get_logger("audio")
+        self._audio_rate_log = audio_rate_log or runtime_log.RateLimitedLogger(
+            self._audio_log, interval_s=5.0
+        )
+
+        self._poll_interval_s = max(0.01, float(poll_interval_s))
+        self._retry_initial_s = max(0.01, float(retry_initial_s))
+        self._retry_max_s = max(self._retry_initial_s, float(retry_max_s))
+        self._healthy_reset_s = max(0.0, float(healthy_reset_s))
+        self._callback_stall_timeout_s = max(0.0, float(callback_stall_timeout_s))
+        self._status_error_threshold = max(1, int(status_error_threshold))
+        self._callback_error_threshold = max(1, int(callback_error_threshold))
+
+        self._stream_lock = threading.Lock()
+        self._stream: Any = None
+        self._stream_uses_ctx = False
+        self._telemetry: _StreamTelemetry | None = None
+        self._opening_gen = 0
+        self._active_gen = 0
+
+        self._state = MicState.STOPPED
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._done_event: asyncio.Event | None = None
+        self._run_active = False
+        self._stop_requested = False
+        self._reload_requested = False
+
+        # Observable counters for diagnostics and deterministic tests.
+        self.open_attempts = 0
+        self.recovery_count = 0
+
+    @property
+    def state(self) -> MicState:
+        return self._state
+
+    @property
+    def active(self) -> bool:
+        with self._stream_lock:
+            stream = self._stream
+        if stream is None:
+            return False
+        try:
+            return bool(getattr(stream, "active", True)) and not bool(
+                getattr(stream, "stopped", False)
+            )
+        except Exception:
+            return False
+
+    def _wake_supervisor(self) -> None:
+        loop = self._loop
+        ev = self._wake_event
+        if loop is None or ev is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+            return
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+    def request_stop(self) -> None:
+        """Signal the supervisor loop to stop and close its stream cleanly."""
+        with self._stream_lock:
+            self._stop_requested = True
+            self._opening_gen += 1
+            if self._telemetry is not None:
+                self._telemetry.closing = True
+        self._wake_supervisor()
+
+    def request_reload(self) -> None:
+        """Request immediate device re-resolution and stream reopen."""
+        with self._stream_lock:
+            if self._stop_requested:
+                return
+            self._reload_requested = True
+        self._wake_supervisor()
+
+    async def stop(self, timeout: float = 3.0) -> None:
+        """Request normal shutdown and await supervisor completion."""
+        self.request_stop()
+        done_ev = self._done_event
+        if self._run_active and done_ev is not None:
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=max(0.1, float(timeout)))
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+        if not self._run_active:
+            self.emergency_close()
+
+    def emergency_close(self) -> None:
+        """Synchronized, idempotent fallback close used only when run() is inactive."""
+        with self._stream_lock:
+            if self._run_active:
+                return
+            self._stop_requested = True
+            self._opening_gen += 1
+            self._active_gen = 0
+            stream = self._stream
+            used_ctx = self._stream_uses_ctx
+            telemetry = self._telemetry
+            self._stream = None
+            self._stream_uses_ctx = False
+            self._telemetry = None
+            if telemetry is not None:
+                telemetry.closing = True
+        if stream is not None:
+            _close_stream_object(stream, used_ctx)
+            self._audio_log.info("Mic stream closed via emergency fallback")
+        self._state = MicState.STOPPED
+
+    def _make_callback(self, telemetry: _StreamTelemetry):
+        def callback(indata, frames, _time_info, status) -> None:
+            # Lock-free ownership guard: retire stale callbacks without blocking.
+            if telemetry.closing or self._active_gen != telemetry.gen:
+                return
+            telemetry.last_callback_at = time.monotonic()
+            telemetry.frames_received += int(frames or 0)
+            if status:
+                mask = _status_to_mask(status)
+                telemetry.last_status_mask = mask
+                if mask & _FLAG_INPUT_OVERFLOW:
+                    telemetry.overflow += 1
+                if mask & _FLAG_INPUT_UNDERFLOW:
+                    telemetry.underflow += 1
+                if mask & _FLAG_OTHER:
+                    telemetry.other += 1
+                    telemetry.consecutive_other += 1
+                else:
+                    telemetry.consecutive_other = 0
+            else:
+                telemetry.consecutive_other = 0
+
+            try:
+                self._on_frame(indata, self._loop)
+            except Exception:
+                telemetry.callback_errors += 1
+                telemetry.consecutive_callback_errors += 1
+            else:
+                telemetry.consecutive_callback_errors = 0
+
+        return callback
+
+    def _open_stream_sync(
+        self, gen: int, *, refresh_devices: bool
+    ) -> tuple[bool, _StreamTelemetry | None, str | None]:
+        """Resolve input device and open a single InputStream on a worker thread."""
+        with self._stream_lock:
+            if self._stop_requested or gen != self._opening_gen:
+                return False, None, None
+            if self._stream is not None:
+                # Defensive guard: never open a second stream while one exists.
+                return False, self._telemetry, None
+            self._active_gen = gen
+            telemetry = _StreamTelemetry(gen=gen)
+            self._telemetry = telemetry
+
+        sd_mod = self._sd_getter()
+        if sd_mod is None or not hasattr(sd_mod, "InputStream"):
+            with self._stream_lock:
+                if self._telemetry is telemetry:
+                    self._telemetry = None
+                    self._active_gen = 0
+            return False, None, "sounddevice unavailable"
+
+        if refresh_devices and self._device_refresher is not None:
+            try:
+                self._device_refresher("input")
+            except Exception as exc:
+                self._audio_log.exception_safe(
+                    "Input device refresh failed", exc, level=logging.WARNING
+                )
+
+        mic_name = ""
+        try:
+            mic_name = str(self._input_device_getter() or "").strip()
+        except Exception as exc:
+            self._audio_log.exception_safe(
+                "Reading configured input device failed", exc, level=logging.WARNING
+            )
+
+        try:
+            mic_dev = self._device_resolver(mic_name, "input")
+        except Exception as exc:
+            self._audio_log.exception_safe(
+                "Input device resolution failed; using system default",
+                exc,
+                level=logging.WARNING,
+            )
+            mic_dev = None
+
+        mic_source = "custom" if mic_name else "system-default"
+        self._audio_log.info(
+            f"Initializing mic stream (source={mic_source}, "
+            f"resolved={mic_dev}, rate={self._sample_rate}, channels={self._channels}, "
+            f"blocksize={self._blocksize})"
+        )
+        if mic_dev is not None:
+            print("[JARVIS] 🎤 Custom input device selected")
+
+        callback = self._make_callback(telemetry)
+
+        def _create_and_enter(dev: Any) -> tuple[Any, bool]:
+            raw_stream = sd_mod.InputStream(
+                samplerate=self._sample_rate,
+                channels=self._channels,
+                dtype="int16",
+                blocksize=self._blocksize,
+                device=dev,
+                callback=callback,
+            )
+            try:
+                if hasattr(raw_stream, "__enter__"):
+                    entered = raw_stream.__enter__()
+                    return (entered if entered is not None else raw_stream), True
+                if hasattr(raw_stream, "start"):
+                    raw_stream.start()
+                return raw_stream, False
+            except Exception:
+                _close_stream_object(raw_stream, used_context_manager=False)
+                raise
+
+        stream: Any = None
+        used_ctx = False
+        try:
+            try:
+                stream, used_ctx = _create_and_enter(mic_dev)
+            except Exception as exc:
+                if mic_dev is None or self._stop_requested or gen != self._opening_gen:
+                    raise
+                print("[JARVIS] ⚠️  Configured input device failed — using system default")
+                self._audio_log.exception_safe(
+                    "Configured custom mic failed; falling back to system default",
+                    exc,
+                    level=logging.WARNING,
+                )
+                self._notify("SYS: Configured microphone unavailable — using system default.")
+                stream, used_ctx = _create_and_enter(None)
+        except Exception as exc:
+            telemetry.closing = True
+            with self._stream_lock:
+                if self._telemetry is telemetry:
+                    self._telemetry = None
+                    self._active_gen = 0
+            print(f"[JARVIS] ❌ Mic stream error ({type(exc).__name__})")
+            self._audio_log.exception_safe("Mic stream failed", exc)
+            return False, None, type(exc).__name__
+
+        # Re-check cancellation/shutdown after blocking device open returns.
+        with self._stream_lock:
+            if self._stop_requested or gen != self._opening_gen:
+                telemetry.closing = True
+                if self._telemetry is telemetry:
+                    self._telemetry = None
+                    self._active_gen = 0
+                stale_stream = stream
+            else:
+                self._stream = stream
+                self._stream_uses_ctx = used_ctx
+                telemetry.last_callback_at = time.monotonic()
+                stale_stream = None
+
+        if stale_stream is not None:
+            _close_stream_object(stale_stream, used_ctx)
+            return False, None, None
+
+        print("[JARVIS] 🎤 Mic stream open")
+        self._audio_log.info(f"Mic stream open (active={bool(getattr(stream, 'active', True))})")
+        return True, telemetry, None
+
+    def _close_current_stream_sync(self) -> None:
+        with self._stream_lock:
+            stream = self._stream
+            used_ctx = self._stream_uses_ctx
+            telemetry = self._telemetry
+            self._stream = None
+            self._stream_uses_ctx = False
+            self._telemetry = None
+            self._active_gen = 0
+            if telemetry is not None:
+                telemetry.closing = True
+        if stream is not None:
+            _close_stream_object(stream, used_ctx)
+            if telemetry is not None:
+                self._audio_log.info(
+                    f"Mic stream closing (overflow={telemetry.overflow}, "
+                    f"underflow={telemetry.underflow}, other={telemetry.other}, "
+                    f"callback_errors={telemetry.callback_errors})"
+                )
+            else:
+                self._audio_log.info("Mic stream closing")
+
+    def _inspect_stream_health(
+        self, telemetry: _StreamTelemetry, prev: dict[str, int]
+    ) -> str | None:
+        """Check status counters, active/stopped flags, and callback stalls.
+
+        Returns a short non-sensitive failure reason string when recovery is
+        required, or None while the stream remains usable.
+        """
+        ov = telemetry.overflow
+        uf = telemetry.underflow
+        ot = telemetry.other
+        if ov != prev["ov"] or uf != prev["uf"] or ot != prev["ot"]:
+            prev["ov"], prev["uf"], prev["ot"] = ov, uf, ot
+            last_label = _format_status_mask(telemetry.last_status_mask)
+            self._audio_rate_log.record(
+                "portaudio_status",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"PortAudio input status: overflow_total={int(meta.get('ov', 0))} "
+                    f"underflow_total={int(meta.get('uf', 0))} "
+                    f"other_total={int(meta.get('ot', 0))} "
+                    f"last='{meta.get('last', '')}' (suppressed={sup})"
+                ),
+                ov=ov,
+                uf=uf,
+                ot=ot,
+                last=last_label,
+            )
+
+        if telemetry.consecutive_other >= self._status_error_threshold:
+            self._audio_log.error(
+                f"Mic stream PortAudio error threshold exceeded "
+                f"(consecutive_other={telemetry.consecutive_other})"
+            )
+            return "portaudio_status_error"
+
+        if telemetry.consecutive_callback_errors >= self._callback_error_threshold:
+            self._audio_log.error(
+                f"Mic stream callback error threshold exceeded "
+                f"(consecutive_errors={telemetry.consecutive_callback_errors})"
+            )
+            return "callback_error"
+
+        with self._stream_lock:
+            stream = self._stream
+        if stream is None:
+            return "stream_missing"
+
+        try:
+            active = bool(getattr(stream, "active", True))
+            stopped = bool(getattr(stream, "stopped", False))
+        except Exception as exc:
+            self._audio_log.exception_safe("Mic stream state probe failed", exc)
+            return "stream_probe_failed"
+
+        if not active or stopped:
+            self._audio_log.error("Mic stream became inactive (device disconnected or stopped)")
+            return "stream_inactive"
+
+        if self._callback_stall_timeout_s > 0.0:
+            silent_for = time.monotonic() - telemetry.last_callback_at
+            if silent_for >= self._callback_stall_timeout_s:
+                self._audio_log.error(f"Mic stream stalled (no callbacks for {silent_for:.2f}s)")
+                return "callback_stalled"
+
+        if ov != prev["logged_degraded_ov"] or uf != prev["logged_degraded_uf"]:
+            prev["logged_degraded_ov"] = ov
+            prev["logged_degraded_uf"] = uf
+            self._state = MicState.DEGRADED
+        elif self._state == MicState.DEGRADED:
+            self._state = MicState.ACTIVE
+
+        return None
+
+    async def _sleep_or_wake(self, timeout_s: float) -> bool:
+        """Sleep up to timeout_s unless woken early by stop or reload.
+
+        Returns True if woken early by an event.
+        """
+        ev = self._wake_event
+        if ev is None:
+            await asyncio.sleep(timeout_s)
+            return False
+        if ev.is_set():
+            ev.clear()
+            return True
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+            ev.clear()
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def run(self) -> None:
+        """Supervise microphone capture across disconnects until stopped or cancelled."""
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        self._wake_event = asyncio.Event()
+        self._done_event = asyncio.Event()
+        with self._stream_lock:
+            if self._stop_requested:
+                self._done_event.set()
+                self._wake_event = None
+                self._loop = None
+                return
+            self._run_active = True
+
+        retry_attempt = 0
+        first_attempt = True
+        outage_notified = False
+
+        try:
+            while not self._stop_requested:
+                with self._stream_lock:
+                    reload_now = self._reload_requested
+                    self._reload_requested = False
+                    if reload_now:
+                        retry_attempt = 0
+                    self._opening_gen += 1
+                    gen = self._opening_gen
+
+                self._state = MicState.OPENING
+                self.open_attempts += 1
+                opened, telemetry, fail_reason = await asyncio.to_thread(
+                    self._open_stream_sync,
+                    gen,
+                    refresh_devices=(not first_attempt) or reload_now,
+                )
+                first_attempt = False
+
+                if self._stop_requested:
+                    break
+
+                if not opened or telemetry is None:
+                    self._state = MicState.RECOVERING
+                    self.recovery_count += 1
+                    if not outage_notified:
+                        outage_notified = True
+                        if fail_reason == "sounddevice unavailable":
+                            self._notify("SYS: Audio capture unavailable in this environment.")
+                        else:
+                            self._notify("SYS: Microphone unavailable — waiting to reconnect.")
+                    delay = min(
+                        self._retry_initial_s * (2 ** min(retry_attempt, 16)),
+                        self._retry_max_s,
+                    )
+                    retry_attempt = min(retry_attempt + 1, 16)
+                    self._audio_rate_log.record(
+                        "mic_recovery_backoff",
+                        logging.WARNING,
+                        lambda sup, meta: (
+                            f"Mic recovery retry scheduled (delay={float(meta.get('delay', 0.0)):.2f}s, "
+                            f"attempt={int(meta.get('attempt', 0))}, suppressed={sup})"
+                        ),
+                        delay=delay,
+                        attempt=retry_attempt,
+                    )
+                    await self._sleep_or_wake(delay)
+                    continue
+
+                self._state = MicState.ACTIVE
+                if outage_notified:
+                    outage_notified = False
+                    self._notify("SYS: Microphone reconnected.")
+
+                prev = {
+                    "ov": 0,
+                    "uf": 0,
+                    "ot": 0,
+                    "logged_degraded_ov": 0,
+                    "logged_degraded_uf": 0,
+                }
+                failure_reason: str | None = None
+                reload_triggered = False
+
+                while not self._stop_requested:
+                    if self._reload_requested:
+                        reload_triggered = True
+                        break
+
+                    failure_reason = self._inspect_stream_health(telemetry, prev)
+                    if failure_reason is not None:
+                        break
+
+                    if (time.monotonic() - telemetry.opened_at) >= self._healthy_reset_s:
+                        retry_attempt = 0
+
+                    await self._sleep_or_wake(self._poll_interval_s)
+
+                await asyncio.to_thread(self._close_current_stream_sync)
+
+                if self._stop_requested:
+                    break
+
+                if reload_triggered:
+                    self._audio_log.info("Reloading microphone stream for updated device settings")
+                    retry_attempt = 0
+                    continue
+
+                if failure_reason is not None:
+                    self._state = MicState.RECOVERING
+                    self.recovery_count += 1
+                    if not outage_notified:
+                        outage_notified = True
+                        self._notify("SYS: Microphone disconnected — reconnecting.")
+                    delay = min(
+                        self._retry_initial_s * (2 ** min(retry_attempt, 16)),
+                        self._retry_max_s,
+                    )
+                    retry_attempt = min(retry_attempt + 1, 16)
+                    await self._sleep_or_wake(delay)
+
+        except asyncio.CancelledError:
+            self._audio_log.info("Mic stream task cancelled")
+            raise
+        finally:
+            with self._stream_lock:
+                self._stop_requested = True
+                self._opening_gen += 1
+            self._close_current_stream_sync()
+            self._state = MicState.STOPPED
+            self._run_active = False
+            if self._done_event is not None:
+                self._done_event.set()
+            self._wake_event = None
+            self._loop = None
