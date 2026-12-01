@@ -86,7 +86,7 @@ def test_is_ready_rejects_tflite_only_empty_files_and_missing_onnxruntime(
     (models_dir / "melspectrogram.tflite").write_bytes(b"tflite")
     (models_dir / "embedding_model.tflite").write_bytes(b"tflite")
 
-    monkeypatch.delenv(wake_word.MODELS_DIR_ENV, raising=False)
+    monkeypatch.setenv(wake_word.MODELS_DIR_ENV, str(models_dir))
     fake_oww = SimpleNamespace(__file__=str(pkg_init))
     real_find_spec = importlib.util.find_spec
 
