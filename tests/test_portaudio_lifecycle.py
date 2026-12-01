@@ -539,6 +539,7 @@ def test_mic_supervisor_retries_configured_device_after_manual_test(
 
     asyncio.run(scenario())
 
+
 def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
