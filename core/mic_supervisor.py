@@ -677,38 +677,62 @@ class MicrophoneSupervisor:
             if fut.done():
                 self._inflight_worker = None
 
-    async def _drain_inflight_and_close_off_loop(self) -> None:
-        """Wait for any in-flight driver worker and run final close off the event loop."""
+    async def _wait_for_inflight_worker(self) -> None:
+        """Retain and await driver ownership until the executor operation finishes.
+
+        Cancelling the coroutine awaiting an executor future cannot stop the
+        synchronous driver call. Repeated cancellation must therefore be
+        deferred while this future is still running.
+        """
         inflight = self._inflight_worker
-        if inflight is not None and not inflight.done():
+        if inflight is None:
+            return
+
+        while not inflight.done():
             try:
-                await asyncio.wait_for(asyncio.shield(inflight), timeout=3.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                pass
-        self._inflight_worker = None
+                await asyncio.shield(inflight)
+            except asyncio.CancelledError:
+                # Keep waiting: the worker owns the driver until it returns.
+                continue
+            except Exception:
+                # The future is complete with an exception; ownership is released.
+                break
 
-        if not self._worker_idle.is_set():
-            return
-
-        with self._stream_lock:
-            has_stream = self._stream is not None
-        if not has_stream:
-            return
-
+        # Retrieve any worker exception and clear only the completed future we
+        # waited for. A newer operation must never be cleared accidentally.
         try:
-            await self._run_in_worker(self._close_current_stream_sync)
-        except asyncio.CancelledError:
-            # Wait briefly for the already-submitted close worker before unwinding.
-            close_fut = self._inflight_worker
-            if close_fut is not None and not close_fut.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(close_fut), timeout=2.0)
-                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                    pass
-            raise
+            inflight.result()
         except Exception:
-            # Fallback only when loop/executor is unavailable or shutting down.
-            self._close_current_stream_sync()
+            pass
+        if self._inflight_worker is inflight and inflight.done():
+            self._inflight_worker = None
+
+    async def _drain_inflight_and_close_off_loop(self) -> None:
+        """Drain driver work and close the stream before reporting shutdown."""
+        while True:
+            await self._wait_for_inflight_worker()
+
+            # The worker wrapper sets this in its finally block. A completed
+            # executor future should imply idle, but retain this guard so that
+            # shutdown never reports completion based on a stale future state.
+            if not self._worker_idle.is_set():
+                await asyncio.to_thread(self._worker_idle.wait)
+
+            with self._stream_lock:
+                has_stream = self._stream is not None
+            if not has_stream:
+                return
+
+            try:
+                await self._run_in_worker(self._close_current_stream_sync)
+            except asyncio.CancelledError:
+                # _run_in_worker has already submitted the close. Keep its
+                # future tracked and finish cleanup before allowing run() to exit.
+                continue
+            except Exception:
+                # The worker is complete at this point. Re-check ownership rather
+                # than racing it with a second synchronous close operation.
+                continue
 
     async def run(self) -> None:
         """Supervise microphone capture across disconnects until stopped or cancelled."""
