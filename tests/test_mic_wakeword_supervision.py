@@ -1523,6 +1523,7 @@ def test_audio_devices_does_not_cache_unverified_inputs_during_capture(
         assert audio_devices.resolve("USB Headset", "input") == 0
     assert audio_devices.resolve("", "input") is None
 
+
 def test_wake_detector_rejects_restart_while_worker_alive_and_discards_stale_worker() -> None:
     entered_predict = threading.Event()
     allow_exit = threading.Event()
