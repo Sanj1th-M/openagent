@@ -383,23 +383,33 @@ def _query() -> dict[str, list[str]]:
     return out
 
 
-def prefetch() -> None:
-    """Warm the cache on a background thread. Called once at startup so the
-    settings drawer never pays for enumeration on the Qt thread."""
+def prefetch() -> threading.Event:
+    """Warm the cache off-thread and return an event set when enumeration ends.
+
+    Startup can wait for the initial verified input-device list before opening
+    persistent microphone capture, avoiding a probe/capture startup race.
+    """
+    completed = threading.Event()
+
     def _work():
         global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
-        with _query_lock:
-            _last_query_input_provisional = False
-            result = _query()
-            input_provisional = _last_query_input_provisional
-            with _cache_lock:
-                _cache = result
-                _input_cache_provisional = input_provisional
-                if not input_provisional and not _input_capture_active():
-                    _verified_input_cache = list(result.get("input", []))
-        print(f"[Audio] {len(result['input'])} input / "
-              f"{len(result['output'])} output devices found")
+        try:
+            with _query_lock:
+                _last_query_input_provisional = False
+                result = _query()
+                input_provisional = _last_query_input_provisional
+                with _cache_lock:
+                    _cache = result
+                    _input_cache_provisional = input_provisional
+                    if not input_provisional and not _input_capture_active():
+                        _verified_input_cache = list(result.get("input", []))
+            print(f"[Audio] {len(result['input'])} input / "
+                  f"{len(result['output'])} output devices found")
+        finally:
+            completed.set()
+
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
+    return completed
 
 
 def list_devices(kind: str, refresh: bool = False) -> list[str]:
