@@ -585,6 +585,8 @@ def resolve(name: str, kind: str):
 
 def _resolve_unlocked(wanted: str, kind: str):
     if not wanted or wanted == DEFAULT_LABEL:
+        if kind == "input" and _manual_input_test_active():
+            return INPUT_PROBE_DEFERRED
         return None
 
     try:
