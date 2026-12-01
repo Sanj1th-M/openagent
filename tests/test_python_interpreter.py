@@ -36,6 +36,7 @@ def _make_venv(root: Path, *, windows: bool = True, with_pythonw: bool = True) -
 def test_resolve_project_python_prefers_project_venv_over_system_and_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(runtime_log.platform, "system", lambda: "Windows")
     project_dir = tmp_path / "OpenAgent With Spaces"
     other_cwd = tmp_path / "Unrelated Working Dir"
     other_cwd.mkdir(parents=True)
@@ -86,8 +87,9 @@ def test_resolve_project_python_switches_pythonw_and_python_when_inside_venv(
 
 
 def test_check_python_environment_rejects_substring_and_foreign_venv_matches(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(runtime_log.platform, "system", lambda: "Windows")
     project_dir = tmp_path / "project"
     exes = _make_venv(project_dir, windows=True, with_pythonw=False)
 
@@ -134,6 +136,7 @@ def test_main_ensure_project_python_reexecs_into_venv_without_silent_fallback(
 ) -> None:
     import main as app_main
 
+    monkeypatch.setattr(runtime_log.platform, "system", lambda: "Windows")
     project_dir = tmp_path / "openagent app"
     exes = _make_venv(project_dir, windows=True, with_pythonw=True)
     system_py = str(tmp_path / "System312" / "python.exe")
@@ -228,9 +231,12 @@ def test_file_processor_and_code_helper_use_resolved_project_python(tmp_path: Pa
     assert seen_cmds[-1] == [expected_py, str(script), "--arg", "one two"]
 
 
-def test_dev_agent_uses_project_python_and_preserves_spaces(tmp_path: Path) -> None:
+def test_dev_agent_uses_project_python_and_preserves_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from actions import dev_agent
 
+    monkeypatch.setattr(runtime_log.platform, "system", lambda: "Windows")
     proj = tmp_path / "my app"
     exes = _make_venv(proj, windows=True, with_pythonw=False)
     seen_cmds: list[list[str]] = []
