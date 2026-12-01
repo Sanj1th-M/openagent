@@ -730,9 +730,12 @@ class MicrophoneSupervisor:
                 # future tracked and finish cleanup before allowing run() to exit.
                 continue
             except Exception:
-                # The worker is complete at this point. Re-check ownership rather
-                # than racing it with a second synchronous close operation.
-                continue
+                # Submission can fail if the executor is unavailable. The worker
+                # is idle in that case, so retain the existing last-resort close.
+                if self._worker_idle.is_set():
+                    self._close_current_stream_sync()
+                else:
+                    continue
 
     async def run(self) -> None:
         """Supervise microphone capture across disconnects until stopped or cancelled."""
