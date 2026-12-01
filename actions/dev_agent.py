@@ -335,7 +335,7 @@ def _split_command_args(run_command: str) -> list[str]:
     # the current executable) and treats leading whitespace as an empty argv[0].
     # Reject empty commands and remove only leading separators before parsing;
     # leave trailing argument data untouched.
-    command_line = run_command.lstrip(" \\t")
+    command_line = run_command.lstrip(" \t")
     if not command_line or command_line in {'""', "''"}:
         return []
 
