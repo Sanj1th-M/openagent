@@ -262,6 +262,10 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
                 assert hung_closed["count"] == 0
                 release_hung.set()
                 assert await asyncio.to_thread(hung_closed_event.wait, 2.0) is True
+                loop = asyncio.get_running_loop()
+                cleanup_deadline = loop.time() + 2.0
+                while audio_devices.has_unreleased_streams() and loop.time() < cleanup_deadline:
+                    await asyncio.sleep(0.01)
                 assert audio_devices.has_unreleased_streams() is False
             finally:
                 release_hung.set()
