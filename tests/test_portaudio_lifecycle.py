@@ -90,6 +90,8 @@ def test_play_audio_waits_for_inflight_write_before_close_on_cancel(
         await host.audio_in_queue.put(b"\x01\x00" * 64)
         task = asyncio.create_task(app_main.JarvisLive._play_audio(host))
         assert await asyncio.to_thread(write_entered.wait, 2.0) is True
+        # PortAudio ownership must be recorded before shutdown can inspect it.
+        assert audio_devices.has_unreleased_streams() is True
         task.cancel()
         await asyncio.sleep(0.05)
         # Must NOT have stopped or closed while stream.write() is still running.
@@ -212,6 +214,7 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
     # 2. Hung write exceeding drain timeout -> never calls close() while write is active.
     hung_entered = threading.Event()
     release_hung = threading.Event()
+    hung_closed_event = threading.Event()
     hung_closed = {"count": 0}
 
     class _HungWriteStream:
@@ -229,6 +232,7 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
 
         def close(self) -> None:
             hung_closed["count"] += 1
+            hung_closed_event.set()
 
     host2 = _make_play_host(runtime_log.get_logger("audio"))
 
@@ -254,17 +258,19 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
                 with pytest.raises(asyncio.CancelledError):
                     await t
                 assert hung_entered.is_set() and not release_hung.is_set()
+                assert audio_devices.has_unreleased_streams() is True
+                assert hung_closed["count"] == 0
+                release_hung.set()
+                assert await asyncio.to_thread(hung_closed_event.wait, 2.0) is True
+                assert audio_devices.has_unreleased_streams() is False
             finally:
                 release_hung.set()
 
         asyncio.run(scenario_hung_write())
 
-    try:
-        assert hung_closed["count"] == 0
-        assert audio_devices.has_unreleased_streams() is True
-    finally:
-        release_hung.set()
-        monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+    assert hung_closed["count"] == 2
+    assert audio_devices.has_unreleased_streams() is False
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
 
 
 def test_audio_devices_probe_measure_and_tone_never_leak_streams(
@@ -481,6 +487,8 @@ def test_manual_input_test_defers_configured_mic_until_released(
 
     assert audio_devices._usable(0, "input") is None
     assert audio_devices.resolve("USB Mic", "input") is audio_devices.INPUT_PROBE_DEFERRED
+    # System-default input is still an input endpoint and must defer as well.
+    assert audio_devices.resolve("", "input") is audio_devices.INPUT_PROBE_DEFERRED
 
 
 def test_mic_supervisor_retries_configured_device_after_manual_test(
@@ -513,14 +521,16 @@ def test_mic_supervisor_retries_configured_device_after_manual_test(
         waiter_called.set()
         return release_manual_test.wait(timeout)
 
-    resolutions = iter((deferred, 5))
+    def _resolve_device(_name: str, _kind: str) -> Any:
+        return 5 if release_manual_test.is_set() else deferred
+
     supervisor = MicrophoneSupervisor(
         sample_rate=16000,
         channels=1,
         blocksize=1024,
         sd_getter=lambda: SimpleNamespace(InputStream=_InputStream),
         input_device_getter=lambda: "USB Mic",
-        device_resolver=lambda _name, _kind: next(resolutions),
+        device_resolver=_resolve_device,
         device_probe_deferred=lambda value: value is deferred,
         device_probe_waiter=_wait_for_test,
         on_frame=lambda *_args: None,
