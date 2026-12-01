@@ -3574,7 +3574,8 @@ class JarvisLive:
 
         # Enumerate audio devices off-thread. The settings drawer must never pay
         # for host-API enumeration on the Qt thread.
-        audio_devices.prefetch()
+        prefetch_done = audio_devices.prefetch()
+        await asyncio.to_thread(prefetch_done.wait)
 
         if self._wake_enabled and self._env_diag.get("warning"):
             self.ui.write_log(f"SYS: {self._env_diag['warning']}")
