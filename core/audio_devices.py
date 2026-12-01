@@ -111,23 +111,27 @@ def disable_portaudio_atexit_if_unreleased() -> bool:
     return False
 
 
-def close_stream_safely(stream: Any, used_context_manager: bool = False) -> None:
-    """Idempotently stop and close a sounddevice/PortAudio stream without raising."""
+def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool:
+    """Best-effort stream cleanup; return whether every teardown step succeeded."""
     if stream is None:
-        return
+        return True
     if used_context_manager and hasattr(stream, "__exit__"):
         try:
             stream.__exit__(None, None, None)
-            return
+            return True
         except Exception:
-            pass
+            # Still attempt stop/close below; the context-manager teardown failed.
+            succeeded = False
+    else:
+        succeeded = True
     for method_name in ("stop", "close"):
         fn = getattr(stream, method_name, None)
         if callable(fn):
             try:
                 fn()
             except Exception:
-                pass
+                succeeded = False
+    return succeeded
 
 
 def _input_capture_active() -> bool:
@@ -257,9 +261,9 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
                 t0 = time.monotonic()
                 st.write(bytes(int(rate * secs) * 2))   # silence — inaudible
                 elapsed = time.monotonic() - t0
-                close_stream_safely(st)
+                teardown_ok = close_stream_safely(st)
                 st = None
-            ok = elapsed > secs * 0.5
+            ok = teardown_ok and elapsed > secs * 0.5
             if not ok:
                 msg = (f"output: host API reports success but moves no "
                        f"audio ({elapsed*1000:.0f} ms for {secs*1000:.0f} ms) — skipping it")
@@ -276,9 +280,9 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
                                 blocksize=1024, device=idx, callback=_cb)
             st.start()
             time.sleep(secs)
-            close_stream_safely(st)
+            teardown_ok = close_stream_safely(st)
             st = None
-            ok = frames[0] > rate * secs * 0.3
+            ok = teardown_ok and frames[0] > rate * secs * 0.3
             if not ok:
                 msg = (f"input: host API delivered {frames[0]} frames in "
                        f"{secs*1000:.0f} ms — skipping it")
@@ -741,21 +745,21 @@ def play_tone(name: str, seconds: float = 0.6) -> dict:
         # room noise. Quiet enough not to startle somebody wearing headphones.
         tone = (np.sin(2 * np.pi * 660 * t) * 6000).astype(np.int16)
         with _output_lock:
-            stream = sd.RawOutputStream(
-                samplerate=rate,
-                channels=1,
-                dtype="int16",
-                blocksize=1024,
-                device=idx,
-            )
-            stream.start()
-            stream.write(tone.tobytes())
+            try:
+                stream = sd.RawOutputStream(
+                    samplerate=rate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=1024,
+                    device=idx,
+                )
+                stream.start()
+                stream.write(tone.tobytes())
+            finally:
+                close_stream_safely(stream)
+                stream = None
     except Exception as e:
         return {"ok": False, "verdict": f"This output could not be played: {e}"}
-    finally:
-        if stream is not None:
-            with _output_lock:
-                close_stream_safely(stream)
     return {"ok": True, "verdict": "Tone played. Did you hear it?"}
 
 
