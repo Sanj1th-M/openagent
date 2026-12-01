@@ -54,6 +54,25 @@ _output_lock = threading.RLock()
 _input_active_probe_check: Callable[[], bool] | None = None
 _manual_input_test_count = 0
 _manual_test_lock = threading.Lock()
+_manual_input_test_finished = threading.Event()
+_manual_input_test_finished.set()
+
+
+class _InputProbeDeferred:
+    """Marker returned when a manual microphone test temporarily owns input."""
+
+
+INPUT_PROBE_DEFERRED = _InputProbeDeferred()
+
+
+def wait_for_manual_input_test(timeout: float | None = None) -> bool:
+    """Wait until manual microphone tests release input, without holding probe locks."""
+    return _manual_input_test_finished.wait(timeout)
+
+
+def _manual_input_test_active() -> bool:
+    with _manual_test_lock:
+        return _manual_input_test_count > 0
 _unreleased_stream_count = 0
 _unreleased_lock = threading.Lock()
 
@@ -344,10 +363,15 @@ def _usable(idx: int, kind: str) -> bool:
     endpoint that then failed to open with "The specified format is not
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
+    if kind == "input" and _manual_input_test_active():
+        # A manual test temporarily owns the input endpoint. This is not a
+        # device failure: callers must defer opening and retry after the test.
+        global _query_unverified_input
+        _query_unverified_input = True
+        return None
     if kind == "input" and _input_capture_active():
         # Do not turn a skipped live-capture probe into a usable-device result.
         # The capture owner performs the real open under input_probe_guard().
-        global _query_unverified_input
         _query_unverified_input = True
         return False
     st = None
@@ -577,6 +601,8 @@ def _resolve_unlocked(wanted: str, kind: str):
                         continue
                 yield idx, (dev.get("name") or "").strip()
 
+        input_probe_deferred = False
+
         # The API the picker settled on for this direction comes first — the
         # endpoint that was listed must be the endpoint that gets opened, or the
         # setting means something different from what it says. list_devices()
@@ -596,15 +622,23 @@ def _resolve_unlocked(wanted: str, kind: str):
             partial = None
             for idx, dev_name in _candidates(api_filter):
                 if dev_name == wanted:
-                    if _usable(idx, kind):
+                    usable = _usable(idx, kind)
+                    if usable is None:
+                        input_probe_deferred = True
+                    elif usable:
                         return idx
                     continue
                 if partial is None and (dev_name.startswith(wanted[:24])
                                         or wanted.startswith(dev_name[:24])):
-                    if _usable(idx, kind):
+                    usable = _usable(idx, kind)
+                    if usable is None:
+                        input_probe_deferred = True
+                    elif usable:
                         partial = idx
             if partial is not None:
                 return partial
+        if input_probe_deferred:
+            return INPUT_PROBE_DEFERRED
 
         print(f"[Audio] Saved {kind} device '{wanted}' cannot be opened at "
               f"{_RATES.get(kind)} Hz on any host API — using system default")
@@ -666,11 +700,18 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
     """
     global _manual_input_test_count
     idx = resolve(name, "input")
+    while idx is INPUT_PROBE_DEFERRED:
+        # Another manual test owns input. Wait outside _query_lock, then resolve
+        # again so the test button never passes the deferred marker to sounddevice.
+        wait_for_manual_input_test()
+        idx = resolve(name, "input")
     peak_seen = [0]
     stream = None
     used_ctx = False
     with _manual_test_lock:
         _manual_input_test_count += 1
+        if _manual_input_test_count == 1:
+            _manual_input_test_finished.clear()
     try:
         import numpy as np
         import sounddevice as sd
@@ -711,6 +752,8 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
         finally:
             with _manual_test_lock:
                 _manual_input_test_count = max(0, _manual_input_test_count - 1)
+                if _manual_input_test_count == 0:
+                    _manual_input_test_finished.set()
 
     if peak < _SILENT_PEAK:
         verdict = ("Nothing arrived. The microphone is muted, its level is at "
