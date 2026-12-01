@@ -1,0 +1,448 @@
+from __future__ import annotations
+
+import asyncio
+import atexit
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+import main as app_main
+from core import audio_devices, runtime_log, tts
+from core.echo import EchoGuard
+from core.viseme import VisemeStream
+
+
+class _FakeSpeakerUI:
+    def __init__(self) -> None:
+        self.logs: list[str] = []
+
+    def write_log(self, msg: str) -> None:
+        self.logs.append(msg)
+
+    def push_visemes(self, *_args: Any) -> None:
+        pass
+
+    def set_audio_level(self, _lvl: float) -> None:
+        pass
+
+
+def _make_play_host(audio_log: runtime_log.ComponentLogger) -> Any:
+    return SimpleNamespace(
+        ui=_FakeSpeakerUI(),
+        _audio_log=audio_log,
+        audio_in_queue=asyncio.Queue(),
+        _turn_done_event=asyncio.Event(),
+        _out_latency=0.1,
+        _play_cursor=0.0,
+        _out_level=0.0,
+        _visemes=VisemeStream(),
+        _echo=EchoGuard(),
+        set_speaking=lambda _val: None,
+        _await_executor_future=app_main.JarvisLive._await_executor_future,
+    )
+
+
+def test_play_audio_waits_for_inflight_write_before_close_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_log.init_logging(log_dir=tmp_path / "play_cancel", force=True)
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+
+    write_entered = threading.Event()
+    allow_write_exit = threading.Event()
+    events: list[str] = []
+    write_active = {"flag": False}
+    closed_during_write = {"flag": False}
+
+    class _TrackedOutStream:
+        latency = 0.05
+
+        def start(self) -> None:
+            events.append("start")
+
+        def write(self, _data: bytes) -> None:
+            write_active["flag"] = True
+            write_entered.set()
+            allow_write_exit.wait(timeout=3.0)
+            write_active["flag"] = False
+            events.append("write_done")
+
+        def stop(self) -> None:
+            if write_active["flag"]:
+                closed_during_write["flag"] = True
+            events.append("stop")
+
+        def close(self) -> None:
+            if write_active["flag"]:
+                closed_during_write["flag"] = True
+            events.append("close")
+
+    fake_sd = SimpleNamespace(RawOutputStream=lambda **_kw: _TrackedOutStream())
+    host = _make_play_host(runtime_log.get_logger("audio"))
+
+    async def scenario() -> None:
+        await host.audio_in_queue.put(b"\x01\x00" * 64)
+        task = asyncio.create_task(app_main.JarvisLive._play_audio(host))
+        assert await asyncio.to_thread(write_entered.wait, 2.0) is True
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # Must NOT have stopped or closed while stream.write() is still running.
+        assert "stop" not in events
+        assert "close" not in events
+        allow_write_exit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with (
+        patch.object(app_main, "sd", fake_sd),
+        patch.object(app_main, "get_output_device", return_value=""),
+        patch.object(app_main.audio_devices, "resolve", return_value=None),
+    ):
+        asyncio.run(scenario())
+
+    assert closed_during_write["flag"] is False
+    assert events == ["start", "write_done", "stop", "close"]
+    assert audio_devices.has_unreleased_streams() is False
+    runtime_log.shutdown_logging()
+
+
+def test_play_audio_custom_fallback_and_start_failure_closes_leaked_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_log.init_logging(log_dir=tmp_path / "play_fallback", force=True)
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+
+    opened_devices: list[Any] = []
+    closed_devices: list[Any] = []
+
+    class _StreamForDevice:
+        def __init__(self, device: Any) -> None:
+            self.device = device
+            self.latency = 0.04
+            opened_devices.append(device)
+
+        def start(self) -> None:
+            if self.device == 7:
+                raise OSError("custom speaker failed on start")
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            closed_devices.append(self.device)
+
+    fake_sd = SimpleNamespace(RawOutputStream=lambda **kw: _StreamForDevice(kw.get("device")))
+    host = _make_play_host(runtime_log.get_logger("audio"))
+
+    async def scenario() -> None:
+        task = asyncio.create_task(app_main.JarvisLive._play_audio(host))
+        await asyncio.sleep(0.08)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with (
+        patch.object(app_main, "sd", fake_sd),
+        patch.object(app_main, "get_output_device", return_value="USB Speaker"),
+        patch.object(app_main.audio_devices, "resolve", return_value=7),
+    ):
+        asyncio.run(scenario())
+
+    # Custom device (7) failed in start() -> immediately closed; fallback (None) opened and closed.
+    assert opened_devices == [7, None]
+    assert closed_devices == [7, None]
+    runtime_log.shutdown_logging()
+
+
+def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_log.init_logging(log_dir=tmp_path / "play_hung", force=True)
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+
+    # 1. Slow open cancelled before RawOutputStream returns -> closes once open finishes.
+    open_entered = threading.Event()
+    allow_open = threading.Event()
+    closed_slow: list[str] = []
+
+    class _SlowOpenStream:
+        latency = 0.05
+
+        def __init__(self) -> None:
+            open_entered.set()
+            allow_open.wait(timeout=2.0)
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            closed_slow.append("stop")
+
+        def close(self) -> None:
+            closed_slow.append("close")
+
+    host1 = _make_play_host(runtime_log.get_logger("audio"))
+    with (
+        patch.object(
+            app_main, "sd", SimpleNamespace(RawOutputStream=lambda **_k: _SlowOpenStream())
+        ),
+        patch.object(app_main, "get_output_device", return_value=""),
+        patch.object(app_main.audio_devices, "resolve", return_value=None),
+    ):
+
+        async def scenario_slow_open() -> None:
+            t = asyncio.create_task(app_main.JarvisLive._play_audio(host1))
+            assert await asyncio.to_thread(open_entered.wait, 2.0) is True
+            t.cancel()
+            await asyncio.sleep(0.03)
+            allow_open.set()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+
+        asyncio.run(scenario_slow_open())
+    assert closed_slow == ["stop", "close"]
+
+    # 2. Hung write exceeding drain timeout -> never calls close() while write is active.
+    hung_entered = threading.Event()
+    release_hung = threading.Event()
+    hung_closed = {"count": 0}
+
+    class _HungWriteStream:
+        latency = 0.05
+
+        def start(self) -> None:
+            pass
+
+        def write(self, _data: bytes) -> None:
+            hung_entered.set()
+            release_hung.wait(timeout=2.0)
+
+        def stop(self) -> None:
+            hung_closed["count"] += 1
+
+        def close(self) -> None:
+            hung_closed["count"] += 1
+
+    host2 = _make_play_host(runtime_log.get_logger("audio"))
+
+    async def fast_await(fut: asyncio.Future[Any], timeout: float = 0.05) -> bool:
+        return await app_main.JarvisLive._await_executor_future(fut, timeout=0.05)
+
+    host2._await_executor_future = fast_await
+
+    with (
+        patch.object(
+            app_main, "sd", SimpleNamespace(RawOutputStream=lambda **_k: _HungWriteStream())
+        ),
+        patch.object(app_main, "get_output_device", return_value=""),
+        patch.object(app_main.audio_devices, "resolve", return_value=None),
+    ):
+
+        async def scenario_hung_write() -> None:
+            await host2.audio_in_queue.put(b"\x01\x00" * 32)
+            t = asyncio.create_task(app_main.JarvisLive._play_audio(host2))
+            assert await asyncio.to_thread(hung_entered.wait, 2.0) is True
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+
+        asyncio.run(scenario_hung_write())
+
+    try:
+        assert hung_closed["count"] == 0
+        assert audio_devices.has_unreleased_streams() is True
+    finally:
+        release_hung.set()
+        monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+        runtime_log.shutdown_logging()
+
+
+def test_audio_devices_probe_measure_and_tone_never_leak_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audio_devices, "_probe_results", {})
+    closed_calls: list[str] = []
+
+    class _FailingWriteStream:
+        def start(self) -> None:
+            pass
+
+        def write(self, _buf: bytes) -> None:
+            raise OSError("device disconnected during write")
+
+        def stop(self) -> None:
+            closed_calls.append("stop")
+            raise OSError("stop failed after unplug")
+
+        def close(self) -> None:
+            closed_calls.append("close")
+
+    fake_sd = SimpleNamespace(
+        RawOutputStream=lambda **_kw: _FailingWriteStream(),
+        InputStream=lambda **_kw: _FailingWriteStream(),
+        RawInputStream=lambda **_kw: _FailingWriteStream(),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    assert audio_devices._transport_works(0, "output", ("mme", "output")) is False
+    assert closed_calls == ["stop", "close"]
+
+    # _usable closes cleanly even when stop() raises after start() succeeds.
+    closed_calls.clear()
+    assert audio_devices._usable(0, "output") is True
+    assert closed_calls == ["stop", "close"]
+
+    # _usable also closes when start() itself raises.
+    class _FailingStartStream(_FailingWriteStream):
+        def start(self) -> None:
+            raise OSError("start failed")
+
+    closed_calls.clear()
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(RawOutputStream=lambda **_kw: _FailingStartStream()),
+    )
+    assert audio_devices._usable(0, "output") is False
+    assert closed_calls == ["stop", "close"]
+
+    # play_tone opens a dedicated RawOutputStream and still closes on write failure.
+    closed_calls.clear()
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    with patch.object(audio_devices, "resolve", return_value=0):
+        res_tone = audio_devices.play_tone("Speaker", seconds=0.05)
+    assert res_tone["ok"] is False
+    assert closed_calls == ["stop", "close"]
+
+    # measure_input prevents concurrent input probes while running and closes on exit.
+    captured_busy: list[bool] = []
+    closed_in: list[str] = []
+
+    class _InputTestStream:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _InputTestStream:
+            captured_busy.append(audio_devices._input_capture_active())
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            closed_in.append("exit")
+            raise OSError("unplugged during test")
+
+        def stop(self) -> None:
+            closed_in.append("stop")
+
+        def close(self) -> None:
+            closed_in.append("close")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(RawInputStream=lambda **kw: _InputTestStream(**kw)),
+    )
+    with patch.object(audio_devices, "resolve", return_value=0):
+        res_mic = audio_devices.measure_input("Mic", seconds=0.05)
+    assert res_mic["ok"] is False
+    assert captured_busy == [True]
+    assert audio_devices._input_capture_active() is False
+    assert closed_in == ["exit", "stop", "close"]
+
+
+def test_disable_portaudio_atexit_only_when_unreleased(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+    called: list[int] = []
+
+    def _fake_exit_handler() -> None:
+        called.append(1)
+
+    fake_sd = SimpleNamespace(_exit_handler=_fake_exit_handler)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    atexit.register(_fake_exit_handler)
+    try:
+        assert audio_devices.disable_portaudio_atexit_if_unreleased() is False
+        audio_devices.mark_unreleased_stream()
+        assert audio_devices.disable_portaudio_atexit_if_unreleased() is True
+    finally:
+        atexit.unregister(_fake_exit_handler)
+        monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+    assert called == []
+
+
+def test_tts_player_uses_dedicated_stream_and_survives_missing_sounddevice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Missing sounddevice: stop() is safe and speak() logs error without crashing.
+    monkeypatch.setattr(tts, "sd", None)
+    with pytest.raises(RuntimeError, match="sounddevice"):
+        tts._play_np(np.zeros(100, dtype=np.float32), 24000)
+
+    class _DummyEngine:
+        def speak(self, _text: str) -> None:
+            tts._play_np(np.zeros(8000, dtype=np.float32), 24000)
+
+    player = tts.TTSPlayer(_DummyEngine())
+    player.stop()  # must not raise when sd is None
+    player.speak("hello")  # catches RuntimeError cleanly
+
+    # 2. Dedicated OutputStream stops cleanly when player.stop() is called mid-playback.
+    stream_events: list[str] = []
+    wrote_once = threading.Event()
+
+    class _FakeTTSOutStream:
+        def start(self) -> None:
+            stream_events.append("start")
+
+        def write(self, _chunk: np.ndarray) -> None:
+            stream_events.append("write")
+            wrote_once.set()
+            time.sleep(0.05)
+
+        def stop(self) -> None:
+            stream_events.append("stop")
+
+        def close(self) -> None:
+            stream_events.append("close")
+
+    monkeypatch.setattr(tts, "sd", SimpleNamespace(OutputStream=lambda **_kw: _FakeTTSOutStream()))
+    done_ev = threading.Event()
+    t = threading.Thread(target=lambda: player.speak("long text", on_done=done_ev.set), daemon=True)
+    t.start()
+    assert wrote_once.wait(timeout=2.0) is True
+    player.stop()
+    assert done_ev.wait(timeout=2.0) is True
+    t.join(timeout=2.0)
+    assert stream_events[0] == "start"
+    assert stream_events[-2:] == ["stop", "close"]
+
+
+@pytest.mark.skipif(
+    os.environ.get("OPENAGENT_HARDWARE_AUDIO_TESTS") != "1",
+    reason="Hardware PortAudio tests only run when OPENAGENT_HARDWARE_AUDIO_TESTS=1",
+)
+def test_real_windows_portaudio_repeated_open_close_cycles() -> None:
+    import sounddevice as sd
+
+    for _ in range(5):
+        st_in = sd.InputStream(
+            samplerate=16000, channels=1, dtype="int16", blocksize=1024, callback=lambda *_a: None
+        )
+        st_out = sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=1024)
+        try:
+            st_in.start()
+            st_out.start()
+            st_out.write(b"\x00" * 4800)
+        finally:
+            audio_devices.close_stream_safely(st_out)
+            audio_devices.close_stream_safely(st_in)

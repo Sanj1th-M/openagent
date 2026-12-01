@@ -1,11 +1,15 @@
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
+
+from core import runtime_log
 
 _CNW: dict = (
     {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -145,10 +149,7 @@ except Exception:
 
 def _schedule_windows(target_dt: datetime, task_name: str,
                       script_path: Path, message: str) -> str:
-    python_exe = Path(sys.executable)
-    pythonw = python_exe.parent / "pythonw.exe"
-    if pythonw.exists():
-        python_exe = pythonw
+    python_exe = Path(runtime_log.resolve_project_python(windowless=True))
 
     xml_path = _scripts_dir() / f"{task_name}.xml"
     xml_content = (
@@ -160,8 +161,8 @@ def _schedule_windows(target_dt: datetime, task_name: str,
         '    <Enabled>true</Enabled>\n'
         '  </TimeTrigger></Triggers>\n'
         '  <Actions><Exec>\n'
-        f'    <Command>{python_exe}</Command>\n'
-        f'    <Arguments>"{script_path}"</Arguments>\n'
+        f'    <Command>{_xml_escape(str(python_exe))}</Command>\n'
+        f'    <Arguments>{_xml_escape(f"{chr(34)}{script_path}{chr(34)}")}</Arguments>\n'
         '  </Exec></Actions>\n'
         '  <Settings>\n'
         '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
@@ -206,17 +207,18 @@ def _schedule_mac(target_dt: datetime, task_name: str,
 
     label     = f"com.jarvis.reminder.{task_name}"
     plist_path = agents_dir / f"{label}.plist"
+    py_exe = runtime_log.resolve_project_python(windowless=False)
 
     plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key>             <string>{label}</string>
+  <key>Label</key>             <string>{_xml_escape(label)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{sys.executable}</string>
-    <string>{script_path}</string>
+    <string>{_xml_escape(py_exe)}</string>
+    <string>{_xml_escape(str(script_path))}</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>
@@ -251,6 +253,7 @@ def _schedule_mac(target_dt: datetime, task_name: str,
 
 def _schedule_linux(target_dt: datetime, task_name: str,
                     script_path: Path) -> str:
+    py_exe = runtime_log.resolve_project_python(windowless=False)
 
     if shutil.which("systemd-run"):
         on_calendar = target_dt.strftime("%Y-%m-%d %H:%M:00")
@@ -261,7 +264,7 @@ def _schedule_linux(target_dt: datetime, task_name: str,
                 f"--on-calendar={on_calendar}",
                 f"--unit={task_name}",
                 "--",
-                sys.executable, str(script_path),
+                py_exe, str(script_path),
             ],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
@@ -271,7 +274,7 @@ def _schedule_linux(target_dt: datetime, task_name: str,
 
     if shutil.which("at"):
         at_time = target_dt.strftime("%H:%M %Y-%m-%d")
-        cmd_str = f"{sys.executable} {script_path}\n"
+        cmd_str = f"{shlex.quote(py_exe)} {shlex.quote(str(script_path))}\n"
         result  = subprocess.run(
             ["at", at_time],
             input=cmd_str, capture_output=True, text=True, encoding="utf-8", errors="replace",

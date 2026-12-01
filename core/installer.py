@@ -12,6 +12,8 @@ import subprocess
 import sys
 from typing import Callable
 
+from core import runtime_log
+
 # ── Package lists ─────────────────────────────────────────────────────────
 # Each entry: (import_name, pip_package_name)
 
@@ -68,9 +70,10 @@ def _available(module: str) -> bool:
 def _pip(package: str, log: Callable | None = None) -> bool:
     if log:
         log(f"SYS: pip install {package} …")
+    py_exe = runtime_log.resolve_project_python(windowless=False)
     result = subprocess.run(
         [
-            sys.executable, "-m", "pip", "install", package,
+            py_exe, "-m", "pip", "install", package,
             "--quiet", "--disable-pip-version-check",
         ],
         capture_output=True,
@@ -128,7 +131,7 @@ def install_for_config(config: dict, log: Callable | None = None) -> None:
         if log:
             log("SYS: Downloading Playwright browser (Chromium, ~150 MB — one-time)…")
         subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
+            [runtime_log.resolve_project_python(windowless=False), "-m", "playwright", "install", "chromium"],
             capture_output=True,
         )
         if log:

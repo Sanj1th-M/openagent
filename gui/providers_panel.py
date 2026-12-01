@@ -1105,8 +1105,8 @@ class ProvidersOverlay(_HudOverlay):
         """Fetch a provider's optional dependency, off the Qt thread — pip takes
         tens of seconds and a frozen window looks like a crashed one."""
         import subprocess
-        import sys as _sys
         import threading
+        from core import runtime_log
 
         decl = self._registry.get_declaration(pid) or {}
         pkg = decl.get("install")
@@ -1116,8 +1116,9 @@ class ProvidersOverlay(_HudOverlay):
 
         def work():
             try:
+                py_exe = runtime_log.resolve_project_python(windowless=False)
                 r = subprocess.run(
-                    [_sys.executable, "-m", "pip", "install", pkg],
+                    [py_exe, "-m", "pip", "install", pkg],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
                 good = r.returncode == 0
                 tail = r.stdout.decode("utf-8", "replace").strip().splitlines()

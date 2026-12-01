@@ -277,7 +277,12 @@ class MicrophoneSupervisor:
     def emergency_close(self) -> None:
         """Synchronized, idempotent fallback close used only when run() is inactive."""
         with self._stream_lock:
-            if self._run_active or not self._worker_idle.is_set() or self._closing_in_progress:
+            if (
+                self._run_active
+                or not self._worker_idle.is_set()
+                or self._opening_in_progress
+                or self._closing_in_progress
+            ):
                 return
             self._stop_requested = True
             self._opening_gen += 1
@@ -344,8 +349,8 @@ class MicrophoneSupervisor:
         with self._stream_lock:
             if self._stop_requested or gen != self._opening_gen:
                 return False, None, None
-            if self._stream is not None:
-                # Defensive guard: never open a second stream while one exists.
+            if self._stream is not None or self._closing_in_progress:
+                # Defensive guard: never open a second stream while one exists or is closing.
                 return False, self._telemetry, None
             self._active_gen = gen
             telemetry = _StreamTelemetry(gen=gen)

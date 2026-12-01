@@ -25,9 +25,11 @@ WHY THIS IS CACHED
 
 from __future__ import annotations
 
+import atexit
+import sys
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from core import runtime_log
 
@@ -48,7 +50,12 @@ _query_unverified_input: bool = False
 _last_query_input_provisional: bool = False
 _cache_lock = threading.Lock()
 _query_lock = threading.RLock()
+_output_lock = threading.RLock()
 _input_active_probe_check: Callable[[], bool] | None = None
+_manual_input_test_count = 0
+_manual_test_lock = threading.Lock()
+_unreleased_stream_count = 0
+_unreleased_lock = threading.Lock()
 
 
 def set_input_active_probe_check(check: Callable[[], bool] | None) -> None:
@@ -62,7 +69,71 @@ def input_probe_guard() -> threading.RLock:
     return _query_lock
 
 
+def output_probe_guard() -> threading.RLock:
+    """Return the re-entrant lock serializing output stream probes and opens."""
+    return _output_lock
+
+
+def mark_unreleased_stream() -> None:
+    """Record that a PortAudio driver call outlived shutdown and was not closed."""
+    global _unreleased_stream_count
+    with _unreleased_lock:
+        _unreleased_stream_count += 1
+
+
+def has_unreleased_streams() -> bool:
+    """True when shutdown left a hung PortAudio driver call owning a stream."""
+    with _unreleased_lock:
+        return _unreleased_stream_count > 0
+
+
+def disable_portaudio_atexit_if_unreleased() -> bool:
+    """Skip sounddevice's Pa_Terminate atexit hook if a stream is still hung.
+
+    Calling Pa_Terminate while a wedged driver thread still holds an active
+    PaStream can trigger a native access violation on Windows. On clean
+    shutdowns (no unreleased streams), PortAudio terminates normally.
+    """
+    if not has_unreleased_streams():
+        return False
+    sd_mod = sys.modules.get("sounddevice")
+    handler = getattr(sd_mod, "_exit_handler", None) if sd_mod is not None else None
+    if callable(handler):
+        try:
+            atexit.unregister(handler)
+            _alog.warning(
+                "Skipping PortAudio termination at exit because a native stream "
+                "did not release before shutdown"
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def close_stream_safely(stream: Any, used_context_manager: bool = False) -> None:
+    """Idempotently stop and close a sounddevice/PortAudio stream without raising."""
+    if stream is None:
+        return
+    if used_context_manager and hasattr(stream, "__exit__"):
+        try:
+            stream.__exit__(None, None, None)
+            return
+        except Exception:
+            pass
+    for method_name in ("stop", "close"):
+        fn = getattr(stream, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
 def _input_capture_active() -> bool:
+    with _manual_test_lock:
+        if _manual_input_test_count > 0:
+            return True
     cb = _input_active_probe_check
     if cb is None:
         return False
@@ -166,6 +237,7 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         return _probe_results[api_key]
 
     ok = False
+    st = None
     try:
         import sounddevice as sd
         rate = _RATES.get(kind, 16000)
@@ -178,13 +250,15 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         if kind == "output":
             # main.py writes with stream.write() — a real sink is rate-limited
             # by the hardware clock, a fake one swallows the buffer instantly.
-            st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
-                                    blocksize=1024, device=idx)
-            st.start()
-            t0 = time.monotonic()
-            st.write(bytes(int(rate * secs) * 2))   # silence — inaudible
-            elapsed = time.monotonic() - t0
-            st.stop(); st.close()
+            with _output_lock:
+                st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
+                                        blocksize=1024, device=idx)
+                st.start()
+                t0 = time.monotonic()
+                st.write(bytes(int(rate * secs) * 2))   # silence — inaudible
+                elapsed = time.monotonic() - t0
+                close_stream_safely(st)
+                st = None
             ok = elapsed > secs * 0.5
             if not ok:
                 msg = (f"output: host API reports success but moves no "
@@ -202,7 +276,8 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
                                 blocksize=1024, device=idx, callback=_cb)
             st.start()
             time.sleep(secs)
-            st.stop(); st.close()
+            close_stream_safely(st)
+            st = None
             ok = frames[0] > rate * secs * 0.3
             if not ok:
                 msg = (f"input: host API delivered {frames[0]} frames in "
@@ -213,6 +288,9 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         print(f"[Audio] {kind} transport probe failed: {e}")
         _alog.exception_safe(f"{kind} transport probe failed", e)
         ok = False
+    finally:
+        if st is not None:
+            close_stream_safely(st)
 
     _probe_results[api_key] = ok
     return ok
@@ -276,19 +354,22 @@ def _usable(idx: int, kind: str) -> bool:
             st = sd.InputStream(samplerate=rate, channels=1, dtype="int16",
                                 blocksize=1024, device=idx,
                                 callback=lambda *_a: None)
+            st.start()
         else:
-            st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
-                                    blocksize=1024, device=idx)
-        st.start()
+            with _output_lock:
+                st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
+                                        blocksize=1024, device=idx)
+                st.start()
         return True
     except Exception:
         return False
     finally:
         if st is not None:
-            try:
-                st.stop(); st.close()
-            except Exception:
-                pass
+            if kind == "output":
+                with _output_lock:
+                    close_stream_safely(st)
+            else:
+                close_stream_safely(st)
 
 # Aliases for "the default device" and internal routing endpoints. Matched
 # case-insensitively as substrings against the device name.
@@ -461,7 +542,8 @@ def resolve(name: str, kind: str):
     if kind == "input":
         with _query_lock:
             return _resolve_unlocked(wanted, kind)
-    return _resolve_unlocked(wanted, kind)
+    with _output_lock:
+        return _resolve_unlocked(wanted, kind)
 
 
 def _resolve_unlocked(wanted: str, kind: str):
@@ -578,8 +660,13 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
         A person needs to see the thing respond to their voice to believe it
         is listening, and that is the entire point of the button.
     """
+    global _manual_input_test_count
     idx = resolve(name, "input")
     peak_seen = [0]
+    stream = None
+    used_ctx = False
+    with _manual_test_lock:
+        _manual_input_test_count += 1
     try:
         import numpy as np
         import sounddevice as sd
@@ -587,7 +674,7 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
         rate = _RATES.get("input", 16000)
 
         def _cb(indata, _frames, _t, _status):
-            block = int(np.abs(np.frombuffer(indata, dtype="int16")).max())                 if len(indata) else 0
+            block = int(np.abs(np.frombuffer(indata, dtype="int16")).max()) if len(indata) else 0
             if block > peak_seen[0]:
                 peak_seen[0] = block
             if on_level is not None:
@@ -596,15 +683,30 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
                 except Exception:
                     pass
 
-        stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16",
-                                   blocksize=int(rate / 20), device=idx,
-                                   callback=_cb)
-        with stream:
-            time.sleep(max(0.5, float(seconds)))
+        with _query_lock:
+            stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16",
+                                       blocksize=int(rate / 20), device=idx,
+                                       callback=_cb)
+            if hasattr(stream, "__enter__"):
+                entered = stream.__enter__()
+                if entered is not None:
+                    stream = entered
+                used_ctx = True
+            elif hasattr(stream, "start"):
+                stream.start()
+        time.sleep(max(0.5, float(seconds)))
         peak = peak_seen[0]
     except Exception as e:
         return {"ok": False, "peak": 0, "level": 0.0,
                 "verdict": f"This microphone could not be opened: {e}"}
+    finally:
+        try:
+            if stream is not None:
+                with _query_lock:
+                    close_stream_safely(stream, used_context_manager=used_ctx)
+        finally:
+            with _manual_test_lock:
+                _manual_input_test_count = max(0, _manual_input_test_count - 1)
 
     if peak < _SILENT_PEAK:
         verdict = ("Nothing arrived. The microphone is muted, its level is at "
@@ -628,6 +730,7 @@ def play_tone(name: str, seconds: float = 0.6) -> dict:
     sound for them to answer about.
     """
     idx = resolve(name, "output")
+    stream = None
     try:
         import numpy as np
         import sounddevice as sd
@@ -637,10 +740,22 @@ def play_tone(name: str, seconds: float = 0.6) -> dict:
         # 660 Hz, well inside every speaker's range and unmistakable against
         # room noise. Quiet enough not to startle somebody wearing headphones.
         tone = (np.sin(2 * np.pi * 660 * t) * 6000).astype(np.int16)
-        sd.play(tone, samplerate=rate, device=idx)
-        sd.wait()
+        with _output_lock:
+            stream = sd.RawOutputStream(
+                samplerate=rate,
+                channels=1,
+                dtype="int16",
+                blocksize=1024,
+                device=idx,
+            )
+            stream.start()
+            stream.write(tone.tobytes())
     except Exception as e:
         return {"ok": False, "verdict": f"This output could not be played: {e}"}
+    finally:
+        if stream is not None:
+            with _output_lock:
+                close_stream_safely(stream)
     return {"ok": True, "verdict": "Tone played. Did you hear it?"}
 
 

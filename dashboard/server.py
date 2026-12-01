@@ -171,14 +171,18 @@ def blocking_firewall_rules() -> list:
         return _BLOCK_CACHE
     import os
     import subprocess
+    from core import runtime_log
 
     py_exe = sys.executable
-    sibling = os.path.join(
-        os.path.dirname(py_exe),
-        "pythonw.exe" if py_exe.lower().endswith("python.exe") else "python.exe")
-    wanted = {py_exe.lower()}
-    if os.path.exists(sibling):
-        wanted.add(sibling.lower())
+    proj_py = runtime_log.resolve_project_python(windowless=False)
+    wanted = set()
+    for base_exe in (py_exe, proj_py):
+        wanted.add(base_exe.lower())
+        sibling = os.path.join(
+            os.path.dirname(base_exe),
+            "pythonw.exe" if base_exe.lower().endswith("python.exe") else "python.exe")
+        if os.path.exists(sibling):
+            wanted.add(sibling.lower())
 
     found: list = []
     try:
@@ -283,11 +287,26 @@ def _ensure_network_access(*ports: int) -> None:
         #     other, and the symptom was a dashboard that worked when launched
         #     one way and "refused to connect" when launched the other, on the
         #     same machine and the same network.
-        py_exe = sys.executable
-        _sibling = os.path.join(os.path.dirname(py_exe),
-                                "pythonw.exe" if py_exe.lower().endswith("python.exe")
-                                else "python.exe")
-        py_exes = [py_exe] + ([_sibling] if os.path.exists(_sibling) else [])
+        from core import runtime_log
+        py_candidates = [
+            sys.executable,
+            runtime_log.resolve_project_python(windowless=False),
+            runtime_log.resolve_project_python(windowless=True),
+        ]
+        py_exes: list[str] = []
+        seen_py: set[str] = set()
+        for cand in py_candidates:
+            for item in (
+                cand,
+                os.path.join(
+                    os.path.dirname(cand),
+                    "pythonw.exe" if cand.lower().endswith("python.exe") else "python.exe",
+                ),
+            ):
+                low = item.lower()
+                if low not in seen_py and os.path.exists(item):
+                    seen_py.add(low)
+                    py_exes.append(item)
 
         def _netsh_rule_exists(name: str) -> bool:
             try:
@@ -470,6 +489,8 @@ def _ensure_network_access(*ports: int) -> None:
 
     # ── macOS ─────────────────────────────────────────────────────────────────
     if sys.platform == "darwin":
+        import shlex
+        from core import runtime_log
         fw_ctl = "/usr/libexec/ApplicationFirewall/socketfilterfw"
         try:
             r = subprocess.run(
@@ -478,7 +499,7 @@ def _ensure_network_access(*ports: int) -> None:
             if "disabled" in r.stdout.lower():
                 return  # firewall off — nothing to do
 
-            py = sys.executable
+            py = runtime_log.resolve_project_python(windowless=False)
             listed = subprocess.run(
                 [fw_ctl, "--listapps"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
@@ -486,9 +507,10 @@ def _ensure_network_access(*ports: int) -> None:
                 return  # already allowed
 
             print("[Dashboard] One-time network setup — enter your password in the macOS dialog.")
+            q_py = shlex.quote(py)
             subprocess.run(
                 ["osascript", "-e",
-                 f'do shell script "{fw_ctl} --add {py} && {fw_ctl} --unblockapp {py}"'
+                 f'do shell script "{fw_ctl} --add {q_py} && {fw_ctl} --unblockapp {q_py}"'
                  f' with administrator privileges'],
                 timeout=60,
             )

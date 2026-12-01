@@ -1,8 +1,10 @@
+import os
 import subprocess
 import sys
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -20,7 +22,7 @@ API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
 PROJECTS_DIR     = Path.home() / "Desktop" / "JarvisProjects"
 MAX_FIX_ATTEMPTS = 5
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
-from core import gemini
+from core import gemini, runtime_log
 
 MODEL_PLANNER    = gemini.SMART
 MODEL_WRITER     = gemini.SMART
@@ -262,15 +264,25 @@ Code for {file_path}:"""
             raise RateLimitError(str(e))
         raise
 
+def _resolve_dev_python(project_dir: Path | None = None) -> str:
+    """Resolve Python for generated projects: target project `.venv` first, then OpenAgent's."""
+    if project_dir is not None:
+        venv_py = runtime_log.find_project_venv_python(project_dir, windowless=False)
+        if venv_py is not None:
+            return str(venv_py)
+    return runtime_log.resolve_project_python(windowless=False)
+
+
 def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No external dependencies."
 
+    py_exe = _resolve_dev_python(project_dir)
     to_install = []
     for dep in dependencies:
         pkg_name = re.split(r"[>=<!]", dep)[0].strip()
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "show", pkg_name],
+            [py_exe, "-m", "pip", "show", pkg_name],
             capture_output=True, text=True
         )
         if result.returncode != 0:
@@ -284,7 +296,7 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     print(f"[DevAgent] 📦 Installing: {to_install}")
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install"] + to_install,
+            [py_exe, "-m", "pip", "install"] + to_install,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=120, cwd=str(project_dir)
@@ -318,12 +330,28 @@ def _open_vscode(project_dir: Path) -> bool:
             continue
     return False
 
+def _split_command_args(run_command: str) -> list[str]:
+    try:
+        parts = shlex.split(run_command, posix=(os.name != "nt"))
+    except ValueError:
+        parts = run_command.split()
+    cleaned: list[str] = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+            cleaned.append(part[1:-1])
+        else:
+            cleaned.append(part)
+    return cleaned
+
+
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = sys.executable
+        parts = _split_command_args(run_command)
+        if not parts:
+            return "Run error: empty command."
+        if parts[0].lower() in ("python", "python3"):
+            parts[0] = _resolve_dev_python(project_dir)
 
         result = subprocess.run(
             parts,
@@ -363,8 +391,9 @@ def _try_auto_install(error_output: str, project_dir: Path) -> bool:
     pkg = match.group(1).replace("_", "-").split(".")[0]
     print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
     try:
+        py_exe = _resolve_dev_python(project_dir)
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", pkg],
+            [py_exe, "-m", "pip", "install", pkg],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=60, cwd=str(project_dir)

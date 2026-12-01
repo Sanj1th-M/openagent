@@ -446,6 +446,124 @@ class RateLimitedLogger:
         return False
 
 
+def get_project_root(project_root: Path | None = None) -> Path:
+    """Return the repository/application root without relying on CWD."""
+    if project_root is not None:
+        return Path(project_root)
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def find_project_venv_python(
+    project_root: Path | None = None,
+    *,
+    windowless: bool = False,
+) -> Path | None:
+    """Locate the project `.venv` Python executable if present on disk."""
+    root = get_project_root(project_root)
+    venv_dir = root / ".venv"
+    candidates: tuple[Path, ...]
+    if windowless:
+        candidates = (
+            venv_dir / "Scripts" / "pythonw.exe",
+            venv_dir / "Scripts" / "python.exe",
+            venv_dir / "bin" / "python",
+            venv_dir / "bin" / "python3",
+        )
+    else:
+        candidates = (
+            venv_dir / "Scripts" / "python.exe",
+            venv_dir / "bin" / "python",
+            venv_dir / "bin" / "python3",
+        )
+    for candidate in candidates:
+        if _safe_is_file(candidate):
+            return candidate
+    return None
+
+
+def _norm_abspath(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _is_path_within(child: str | Path, parent: str | Path) -> bool:
+    child_norm = _norm_abspath(child)
+    parent_norm = _norm_abspath(parent)
+    try:
+        return os.path.commonpath([child_norm, parent_norm]) == parent_norm
+    except ValueError:
+        return False
+
+
+def is_interpreter_in_project_venv(
+    executable: str | Path | None = None,
+    project_root: Path | None = None,
+) -> bool:
+    """Return True if *executable* resides inside `<project_root>/.venv`.
+
+    Avoids resolving symlinks on *executable* because POSIX virtualenvs use a
+    symlinked `bin/python` pointing to the base interpreter.
+    """
+    root = get_project_root(project_root)
+    venv_dir = root / ".venv"
+    exe = executable or sys.executable
+    if exe and _is_path_within(exe, venv_dir):
+        return True
+    if executable is None and sys.prefix:
+        return _norm_abspath(sys.prefix) == _norm_abspath(venv_dir)
+    return False
+
+
+def _match_console_or_windowless(exe: str, *, windowless: bool) -> str:
+    """Switch between `python.exe` and `pythonw.exe` in the same directory when present."""
+    p = Path(exe)
+    name_lower = p.name.lower()
+    if windowless and name_lower == "python.exe":
+        sibling = p.with_name("pythonw.exe")
+        if _safe_is_file(sibling):
+            return str(sibling)
+    elif not windowless and name_lower == "pythonw.exe":
+        sibling = p.with_name("python.exe")
+        if _safe_is_file(sibling):
+            return str(sibling)
+    return exe
+
+
+def resolve_project_python(
+    *,
+    windowless: bool = False,
+    project_root: Path | None = None,
+    executable: str | None = None,
+) -> str:
+    """Return the explicit Python interpreter path for OpenAgent subprocesses and launches.
+
+    Prefers the project's `.venv` when present; otherwise uses the active
+    `sys.executable` (switching between `python.exe` and `pythonw.exe` as
+    requested when the sibling exists). Never returns a bare `'python'` command.
+    """
+    exe = executable or sys.executable
+    if getattr(sys, "frozen", False):
+        return exe
+
+    root = get_project_root(project_root)
+    if is_interpreter_in_project_venv(exe, root):
+        return _match_console_or_windowless(exe, windowless=windowless)
+
+    venv_py = find_project_venv_python(root, windowless=windowless)
+    if venv_py is not None:
+        return str(venv_py)
+
+    return _match_console_or_windowless(exe, windowless=windowless)
+
+
 def check_python_environment(
     wake_enabled: bool,
     wake_installed_fn: Callable[[], bool] | None = None,
@@ -461,16 +579,17 @@ def check_python_environment(
     """
     exe = executable or sys.executable
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    in_venv = (
-        executable is None and sys.prefix != getattr(sys, "base_prefix", sys.prefix)
-    ) or (".venv" in str(exe).lower() or "venv" in str(exe).lower())
+    root = get_project_root(project_root)
+    venv_py = find_project_venv_python(root, windowless=False)
+    expected_venv: str | None = str(venv_py) if venv_py is not None else None
 
-    root = project_root or Path(__file__).resolve().parent.parent
-    venv_candidates = (
-        root / ".venv" / "Scripts" / "python.exe",
-        root / ".venv" / "bin" / "python",
-    )
-    expected_venv: str | None = next((str(p) for p in venv_candidates if p.exists()), None)
+    if expected_venv is not None:
+        in_venv = is_interpreter_in_project_venv(exe, root)
+    else:
+        exe_parts = {part.lower() for part in Path(exe).parts}
+        in_venv = (
+            executable is None and sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        ) or bool(exe_parts & {".venv", "venv"})
 
     wake_installed = False
     wake_ready = False
