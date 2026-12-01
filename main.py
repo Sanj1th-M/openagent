@@ -1226,17 +1226,29 @@ class JarvisLive:
         summary_task = getattr(self, "_summary_task", None)
         shutdown_owner = getattr(self, "_shutdown_owner_task", None)
         bg_tasks = list(getattr(self, "_bg_tasks", ()) or ())
+        mic_stopped = True
         try:
             if sup is not None:
                 if getattr(sup, "_run_active", False):
-                    await sup.stop(timeout=2.0)
+                    mic_stopped = await sup.stop(timeout=2.0)
                 else:
                     sup.request_stop()
 
             if mic_task is not None and mic_task is not skip_task and mic_task is not current:
-                if not mic_task.done():
-                    mic_task.cancel()
-                await asyncio.gather(mic_task, return_exceptions=True)
+                if mic_stopped:
+                    if not mic_task.done():
+                        mic_task.cancel()
+                    await asyncio.gather(mic_task, return_exceptions=True)
+                else:
+                    # Native driver work still owns the stream. Do not cancel
+                    # and gather the supervisor: its cancellation is deferred
+                    # until that driver returns and would make voice shutdown
+                    # unbounded. Preserve the task/worker ownership and proceed.
+                    self._rlog.warning(
+                        "Microphone shutdown deadline exceeded; preserving in-flight "
+                        "driver ownership and continuing application shutdown"
+                    )
+
 
             if sleep_task is not None and sleep_task is not skip_task and sleep_task is not current:
                 if not sleep_task.done():
@@ -1257,7 +1269,8 @@ class JarvisLive:
             if cancel_bg:
                 await asyncio.gather(*cancel_bg, return_exceptions=True)
         finally:
-            self._mic_task = None
+            if mic_task is None or mic_task.done():
+                self._mic_task = None
             self._sleep_watch_task = None
             if sup is not None and not getattr(sup, "_run_active", False):
                 sup.emergency_close()
