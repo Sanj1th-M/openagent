@@ -23,9 +23,8 @@ if _platform.system() == "Windows":
 # down on startup. Reconfiguring to UTF-8 with a replacement fallback costs
 # nothing and makes the app launch the same way in every locale.
 import sys as _sys
-import sys
-from pathlib import Path
-from core import runtime_log
+from pathlib import Path as _Path
+from core import runtime_log as _runtime_log
 
 for _stream in ("stdout", "stderr"):
     try:
