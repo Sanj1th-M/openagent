@@ -355,7 +355,7 @@ def configure(input_rate: int, output_rate: int) -> None:
         _input_cache_provisional = False
 
 
-def _usable(idx: int, kind: str) -> bool:
+def _usable(idx: int, kind: str) -> bool | None:
     """Can this device actually be opened at the rate we need?
 
     Deliberately opens a real stream rather than asking
