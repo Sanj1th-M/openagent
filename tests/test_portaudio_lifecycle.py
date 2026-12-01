@@ -551,7 +551,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
         release_open = threading.Event()
         closed_devices: list[Any] = []
         opened_devices: list[Any] = []
-        closed = threading.Event()
+        late_closed = threading.Event()
 
         class _LateStream:
             latency = 0.05
@@ -572,7 +572,8 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
 
             def close(self) -> None:
                 closed_devices.append(self.device)
-                closed.set()
+                if (self.device is None) == custom_fails:
+                    late_closed.set()
 
         fake_sd = SimpleNamespace(RawOutputStream=lambda **kw: _LateStream(kw.get("device")))
         host = _make_play_host(runtime_log.get_logger("audio"))
@@ -594,7 +595,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
             with pytest.raises(asyncio.CancelledError):
                 await task
             release_open.set()
-            assert await asyncio.to_thread(closed.wait, 2.0) is True
+            assert await asyncio.to_thread(late_closed.wait, 2.0) is True
 
         return opened_devices, closed_devices
 
