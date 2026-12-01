@@ -3588,7 +3588,6 @@ class JarvisLive:
         # Enumerate audio devices off-thread. The settings drawer must never pay
         # for host-API enumeration on the Qt thread.
         prefetch_done = audio_devices.prefetch()
-        await asyncio.to_thread(prefetch_done.wait)
 
         if self._wake_enabled and self._env_diag.get("warning"):
             self.ui.write_log(f"SYS: {self._env_diag['warning']}")
@@ -3619,7 +3618,30 @@ class JarvisLive:
             self._dashboard = None
 
         # Independent microphone & sleep supervision: outlives Gemini disconnects.
-        self._mic_task = asyncio.create_task(self._listen_audio(), name="mic-supervisor")
+        # Device enumeration may block in a platform audio driver. It must not
+        # hold up dashboard/session startup, but persistent capture must not race
+        # an unfinished input probe. Poll the threading.Event without occupying
+        # an executor thread, and abandon the wait promptly during shutdown.
+        async def _listen_audio_after_device_probe() -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            warned = False
+            while not prefetch_done.is_set():
+                if self._shutdown_event.is_set():
+                    return
+                if asyncio.get_running_loop().time() >= deadline and not warned:
+                    warned = True
+                    self.ui.write_log(
+                        "SYS: Audio device detection is taking longer than expected; "
+                        "startup will continue and microphone capture will begin "
+                        "when device detection finishes."
+                    )
+                await asyncio.sleep(0.1)
+            if not self._shutdown_event.is_set():
+                await self._listen_audio()
+
+        self._mic_task = asyncio.create_task(
+            _listen_audio_after_device_probe(), name="mic-supervisor"
+        )
         self._sleep_watch_task = asyncio.create_task(self._run_sleep_watch(), name="sleep-watch")
 
         try:
