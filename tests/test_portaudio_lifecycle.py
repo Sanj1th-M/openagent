@@ -446,9 +446,7 @@ def test_real_windows_portaudio_repeated_open_close_cycles() -> None:
         )
         st_out = None
         try:
-            st_out = sd.RawOutputStream(
-                samplerate=24000, channels=1, dtype="int16", blocksize=1024
-            )
+            st_out = sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=1024)
             st_in.start()
             st_out.start()
             st_out.write(b"\x00" * 4800)
