@@ -23,6 +23,9 @@ if _platform.system() == "Windows":
 # down on startup. Reconfiguring to UTF-8 with a replacement fallback costs
 # nothing and makes the app launch the same way in every locale.
 import sys as _sys
+import sys
+from pathlib import Path
+from core import runtime_log
 
 for _stream in ("stdout", "stderr"):
     try:
@@ -31,6 +34,63 @@ for _stream in ("stdout", "stderr"):
             _s.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass          # pythonw / redirected pipes / anything exotic — never fatal
+
+
+# ── Select the project interpreter before importing application dependencies ──
+def _ensure_project_python(
+    argv: list[str] | None = None,
+    *,
+    project_root: Path | None = None,
+    executable: str | None = None,
+) -> int | None:
+    """Ensure `main.py` runs inside the project's `.venv` when present.
+
+    Returns ``None`` when the current process should continue directly (already
+    in the project `.venv`, frozen build, no `.venv` exists, or explicitly
+    skipped). Otherwise spawns the `.venv` interpreter, waits for it to exit,
+    and returns its exit code without silently falling back to system Python.
+    """
+    import os as _os
+
+    if getattr(sys, "frozen", False):
+        return None
+    if _os.environ.get("OPENAGENT_SKIP_VENV_REEXEC") == "1":
+        return None
+    if _os.environ.get("OPENAGENT_VENV_REEXEC") == "1":
+        return None
+
+    root = runtime_log.get_project_root(project_root)
+    exe = executable or sys.executable
+    if runtime_log.is_interpreter_in_project_venv(exe, root):
+        return None
+
+    windowless = Path(exe).name.lower() == "pythonw.exe"
+    venv_py = runtime_log.find_project_venv_python(root, windowless=windowless)
+    if venv_py is None:
+        return None
+
+    cmd = [
+        str(venv_py),
+        str(Path(__file__).resolve()),
+        *(argv if argv is not None else sys.argv[1:]),
+    ]
+    env = dict(_os.environ)
+    env["OPENAGENT_VENV_REEXEC"] = "1"
+    env["VIRTUAL_ENV"] = str(venv_py.parent.parent)
+    popen_cls = globals().get("_OrigPopen", _subprocess.Popen)
+    try:
+        proc = popen_cls(cmd, env=env)
+        return int(proc.wait())
+    except OSError as exc:
+        print(
+            f"[openagent] Failed to launch project virtualenv interpreter '{venv_py}': {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+_reexec_rc = _ensure_project_python()
+if _reexec_rc is not None:
+    raise SystemExit(_reexec_rc)
 
 # ── HTTPS trusts the system's roots AND certifi's ────────────────────────────
 # A Windows store that never fetched a root failed every urllib call to that
@@ -4159,62 +4219,7 @@ def _exit_process(code: int = 0) -> None:
     _os._exit(code)
 
 
-def _ensure_project_python(
-    argv: list[str] | None = None,
-    *,
-    project_root: Path | None = None,
-    executable: str | None = None,
-) -> int | None:
-    """Ensure `main.py` runs inside the project's `.venv` when present.
-
-    Returns ``None`` when the current process should continue directly (already
-    in the project `.venv`, frozen build, no `.venv` exists, or explicitly
-    skipped). Otherwise spawns the `.venv` interpreter, waits for it to exit,
-    and returns its exit code without silently falling back to system Python.
-    """
-    import os as _os
-
-    if getattr(sys, "frozen", False):
-        return None
-    if _os.environ.get("OPENAGENT_SKIP_VENV_REEXEC") == "1":
-        return None
-    if _os.environ.get("OPENAGENT_VENV_REEXEC") == "1":
-        return None
-
-    root = runtime_log.get_project_root(project_root)
-    exe = executable or sys.executable
-    if runtime_log.is_interpreter_in_project_venv(exe, root):
-        return None
-
-    windowless = Path(exe).name.lower() == "pythonw.exe"
-    venv_py = runtime_log.find_project_venv_python(root, windowless=windowless)
-    if venv_py is None:
-        return None
-
-    cmd = [
-        str(venv_py),
-        str(Path(__file__).resolve()),
-        *(argv if argv is not None else sys.argv[1:]),
-    ]
-    env = dict(_os.environ)
-    env["OPENAGENT_VENV_REEXEC"] = "1"
-    env["VIRTUAL_ENV"] = str(venv_py.parent.parent)
-    popen_cls = globals().get("_OrigPopen", _subprocess.Popen)
-    try:
-        proc = popen_cls(cmd, env=env)
-        return int(proc.wait())
-    except OSError as exc:
-        print(
-            f"[openagent] Failed to launch project virtualenv interpreter '{venv_py}': {exc}",
-            file=sys.stderr,
-        )
-        return 1
-
-
 def main():
-    reexec_rc = _ensure_project_python()
-    if reexec_rc is not None:
-        raise SystemExit(reexec_rc)
     import os as _os
     log_path = runtime_log.init_logging()
     rlog = runtime_log.get_logger("jarvis")
