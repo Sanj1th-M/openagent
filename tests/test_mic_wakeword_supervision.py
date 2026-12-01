@@ -1880,8 +1880,19 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
         jarvis3 = _make_live_jarvis(_HeadlessUI(), wake_enabled=False)
         jarvis3._shutdown_event = asyncio.Event()
         late_done = {"ok": False}
+        late_tasks: list[asyncio.Task[None]] = []
+        save_calls = {"count": 0}
 
         async def fake_late_save() -> None:
+            save_calls["count"] += 1
+            # _shutdown_async() performs the initial _wrap_up() save first.
+            # Only the summary created during run-task cancellation is the
+            # late task whose completion this regression test must verify.
+            if save_calls["count"] == 1:
+                return
+            current = asyncio.current_task()
+            assert current is not None
+            late_tasks.append(current)
             await asyncio.sleep(0.06)
             late_done["ok"] = True
 
@@ -1896,6 +1907,8 @@ def test_main_summary_task_and_voice_shutdown_handoff() -> None:
             jarvis3._run_task = asyncio.create_task(fake_run())
             await asyncio.sleep(0.01)
             await asyncio.wait_for(jarvis3._shutdown_async(timeout=5.0), timeout=2.0)
+            assert late_tasks, "session teardown did not create a late summary task"
+            assert late_tasks[0].done(), "shutdown returned before the late summary completed"
             assert late_done["ok"] is True
 
     asyncio.run(window_shutdown_late_summary())
