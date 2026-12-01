@@ -119,6 +119,7 @@ def test_play_audio_custom_fallback_and_start_failure_closes_leaked_stream(
 
     opened_devices: list[Any] = []
     closed_devices: list[Any] = []
+    default_started = threading.Event()
 
     class _StreamForDevice:
         def __init__(self, device: Any) -> None:
@@ -129,6 +130,7 @@ def test_play_audio_custom_fallback_and_start_failure_closes_leaked_stream(
         def start(self) -> None:
             if self.device == 7:
                 raise OSError("custom speaker failed on start")
+            default_started.set()
 
         def write(self, _data: bytes) -> None:
             pass
@@ -144,7 +146,7 @@ def test_play_audio_custom_fallback_and_start_failure_closes_leaked_stream(
 
     async def scenario() -> None:
         task = asyncio.create_task(app_main.JarvisLive._play_audio(host))
-        await asyncio.sleep(0.08)
+        assert await asyncio.to_thread(default_started.wait, 2.0) is True
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -159,7 +161,6 @@ def test_play_audio_custom_fallback_and_start_failure_closes_leaked_stream(
     # Custom device (7) failed in start() -> immediately closed; fallback (None) opened and closed.
     assert opened_devices == [7, None]
     assert closed_devices == [7, None]
-    runtime_log.shutdown_logging()
 
 
 def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
@@ -265,8 +266,7 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
     finally:
         release_hung.set()
         monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
-        runtime_log.shutdown_logging()
-
+    
 
 def test_audio_devices_probe_measure_and_tone_never_leak_streams(
     monkeypatch: pytest.MonkeyPatch,
