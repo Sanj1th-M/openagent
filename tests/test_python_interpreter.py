@@ -66,7 +66,9 @@ def test_find_project_venv_python_uses_only_current_platform_layout(
 
     with patch.object(runtime_log.platform, "system", return_value="Windows"):
         assert runtime_log.find_project_venv_python(project_dir) == windows["python"]
-        assert runtime_log.find_project_venv_python(project_dir, windowless=True) == windows["pythonw"]
+        assert (
+            runtime_log.find_project_venv_python(project_dir, windowless=True) == windows["pythonw"]
+        )
 
 
 def test_resolve_project_python_switches_pythonw_and_python_when_inside_venv(
