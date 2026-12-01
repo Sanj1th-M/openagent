@@ -455,6 +455,7 @@ def test_real_windows_portaudio_repeated_open_close_cycles() -> None:
             audio_devices.close_stream_safely(st_out)
             audio_devices.close_stream_safely(st_in)
 
+
 def test_manual_input_test_defers_configured_mic_until_released(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -573,9 +574,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
                 closed_devices.append(self.device)
                 closed.set()
 
-        fake_sd = SimpleNamespace(
-            RawOutputStream=lambda **kw: _LateStream(kw.get("device"))
-        )
+        fake_sd = SimpleNamespace(RawOutputStream=lambda **kw: _LateStream(kw.get("device")))
         host = _make_play_host(runtime_log.get_logger("audio"))
 
         async def _expired_wait(_fut: asyncio.Future[Any], timeout: float = 3.0) -> bool:
