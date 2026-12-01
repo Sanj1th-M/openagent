@@ -331,8 +331,16 @@ def _open_vscode(project_dir: Path) -> bool:
     return False
 
 def _split_command_args(run_command: str) -> list[str]:
+    # CommandLineToArgvW treats an empty command line specially (it can return
+    # the current executable) and treats leading whitespace as an empty argv[0].
+    # Reject empty commands and remove only leading separators before parsing;
+    # leave trailing argument data untouched.
+    command_line = run_command.lstrip(" \\t")
+    if not command_line or command_line in {'""', "''"}:
+        return []
+
     if os.name != "nt":
-        return shlex.split(run_command)
+        return shlex.split(command_line)
 
     import ctypes
 
@@ -346,7 +354,7 @@ def _split_command_args(run_command: str) -> list[str]:
     local_free.argtypes = [ctypes.c_void_p]
     local_free.restype = ctypes.c_void_p
 
-    argv = command_line_to_argv(run_command, ctypes.byref(argc))
+    argv = command_line_to_argv(command_line, ctypes.byref(argc))
     if not argv:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
