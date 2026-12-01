@@ -40,6 +40,9 @@ DEFAULT_LABEL = "System default"
 DEFAULT_VALUE = ""
 
 _cache: dict[str, list[str]] | None = None
+# Last input list that was actually opened and verified. A query made while
+# capture is active must never replace this with endpoints that were not tested.
+_verified_input_cache: list[str] | None = None
 _input_cache_provisional: bool = False
 _query_unverified_input: bool = False
 _last_query_input_provisional: bool = False
@@ -152,12 +155,15 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
 
     Probed once per API per direction and cached. Output writes silence, so the
     probe is inaudible; input reads and discards."""
-    if api_key in _probe_results:
-        return _probe_results[api_key]
     if kind == "input" and _input_capture_active():
+        # A skipped probe is unknown, not success. The active capture owner
+        # validates its selected device when it opens the stream under the
+        # shared probe guard.
         global _query_unverified_input
         _query_unverified_input = True
-        return True
+        return False
+    if api_key in _probe_results:
+        return _probe_results[api_key]
 
     ok = False
     try:
@@ -239,11 +245,12 @@ def configure(input_rate: int, output_rate: int) -> None:
 
     Drops any cached list: which devices are usable depends on the rate, so a
     list built under the old rates would be stale."""
-    global _cache, _input_cache_provisional
+    global _cache, _verified_input_cache, _input_cache_provisional
     _RATES["input"]  = int(input_rate)
     _RATES["output"] = int(output_rate)
     with _cache_lock:
         _cache = None
+        _verified_input_cache = None
         _input_cache_provisional = False
 
 
@@ -256,9 +263,11 @@ def _usable(idx: int, kind: str) -> bool:
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
     if kind == "input" and _input_capture_active():
+        # Do not turn a skipped live-capture probe into a usable-device result.
+        # The capture owner performs the real open under input_probe_guard().
         global _query_unverified_input
         _query_unverified_input = True
-        return True
+        return False
     st = None
     try:
         import sounddevice as sd
@@ -378,7 +387,7 @@ def prefetch() -> None:
     """Warm the cache on a background thread. Called once at startup so the
     settings drawer never pays for enumeration on the Qt thread."""
     def _work():
-        global _cache, _input_cache_provisional, _last_query_input_provisional
+        global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
         with _query_lock:
             _last_query_input_provisional = False
             result = _query()
@@ -386,6 +395,8 @@ def prefetch() -> None:
             with _cache_lock:
                 _cache = result
                 _input_cache_provisional = input_provisional
+                if not input_provisional and not _input_capture_active():
+                    _verified_input_cache = list(result.get("input", []))
         print(f"[Audio] {len(result['input'])} input / "
               f"{len(result['output'])} output devices found")
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
@@ -394,8 +405,13 @@ def prefetch() -> None:
 def list_devices(kind: str, refresh: bool = False) -> list[str]:
     """Device names for 'input' or 'output'. Falls back to a synchronous query
     if the prefetch has not landed yet — correctness over the cache."""
-    global _cache, _input_cache_provisional, _last_query_input_provisional
+    global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
     capture_busy = kind == "input" and _input_capture_active()
+    if capture_busy:
+        # Keep showing the last genuinely verified choices while the stream is
+        # live. Never expose endpoints from a query whose input probes were skipped.
+        with _cache_lock:
+            return list(_verified_input_cache or [])
     with _cache_lock:
         cached = None if refresh else _cache
         if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
@@ -414,6 +430,8 @@ def list_devices(kind: str, refresh: bool = False) -> list[str]:
                 with _cache_lock:
                     _cache = cached
                     _input_cache_provisional = input_provisional
+                    if not input_provisional and not _input_capture_active():
+                        _verified_input_cache = list(cached.get("input", []))
     return list(cached.get(kind, []))
 
 
