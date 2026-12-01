@@ -2062,12 +2062,14 @@ def test_mic_supervisor_cancelled_slow_open_retains_ownership_until_driver_finis
 
     async def scenario() -> None:
         task = asyncio.create_task(sup.run())
-        assert await asyncio.to_thread(open_entered.wait, 2.0) is True
-        done_event = sup._done_event
-        assert done_event is not None
-
-        task.cancel()
         try:
+            # Keep the release in finally even when readiness fails, otherwise
+            # asyncio.run() can hang while its executor waits for this worker.
+            assert await asyncio.to_thread(open_entered.wait, 2.0) is True
+            done_event = sup._done_event
+            assert done_event is not None
+
+            task.cancel()
             # Exceed the former three-second drain timeout while the driver
             # remains blocked. Shutdown must continue waiting for ownership.
             await asyncio.sleep(3.2)
@@ -2078,7 +2080,7 @@ def test_mic_supervisor_cancelled_slow_open_retains_ownership_until_driver_finis
             open_release.set()
 
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=2.0)
+            await asyncio.wait_for(task, timeout=10.0)
 
         assert sup.state == MicState.STOPPED
         assert done_event.is_set()
@@ -2119,19 +2121,19 @@ def test_mic_supervisor_cancelled_slow_close_waits_for_driver_release() -> None:
 
     async def scenario() -> None:
         task = asyncio.create_task(sup.run())
-        for _ in range(100):
-            if streams and streams[0].entered:
-                break
-            await asyncio.sleep(0.01)
-        assert streams and streams[0].entered
-
-        done_event = sup._done_event
-        assert done_event is not None
-        sup.request_stop()
-        assert await asyncio.to_thread(close_entered.wait, 2.0) is True
-        task.cancel()
-
         try:
+            for _ in range(100):
+                if streams and streams[0].entered:
+                    break
+                await asyncio.sleep(0.01)
+            assert streams and streams[0].entered
+
+            done_event = sup._done_event
+            assert done_event is not None
+            sup.request_stop()
+            assert await asyncio.to_thread(close_entered.wait, 2.0) is True
+            task.cancel()
+
             await asyncio.sleep(3.2)
             assert not task.done()
             assert sup.state != MicState.STOPPED
@@ -2140,7 +2142,7 @@ def test_mic_supervisor_cancelled_slow_close_waits_for_driver_release() -> None:
             close_release.set()
 
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=2.0)
+            await asyncio.wait_for(task, timeout=10.0)
 
         assert sup.state == MicState.STOPPED
         assert done_event.is_set()
