@@ -470,20 +470,23 @@ def find_project_venv_python(
     """Locate the project `.venv` Python executable if present on disk."""
     root = get_project_root(project_root)
     venv_dir = root / ".venv"
-    candidates: tuple[Path, ...]
-    if windowless:
+    system = platform.system()
+    if system == "Windows":
+        if windowless:
+            candidates = (
+                venv_dir / "Scripts" / "pythonw.exe",
+                venv_dir / "Scripts" / "python.exe",
+            )
+        else:
+            candidates = (venv_dir / "Scripts" / "python.exe",)
+    elif system in {"Linux", "Darwin"}:
         candidates = (
-            venv_dir / "Scripts" / "pythonw.exe",
-            venv_dir / "Scripts" / "python.exe",
             venv_dir / "bin" / "python",
             venv_dir / "bin" / "python3",
         )
     else:
-        candidates = (
-            venv_dir / "Scripts" / "python.exe",
-            venv_dir / "bin" / "python",
-            venv_dir / "bin" / "python3",
-        )
+        # Never select a foreign-platform executable that cannot run here.
+        return None
     for candidate in candidates:
         if _safe_is_file(candidate):
             return candidate
