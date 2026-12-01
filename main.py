@@ -3038,6 +3038,7 @@ class JarvisLive:
                     return None, _e
 
         loop = asyncio.get_running_loop()
+
         async def _close_stream_bounded(stream):
             """Close a stream on a worker, without blocking the asyncio loop."""
             if stream is None:
@@ -3051,7 +3052,13 @@ class JarvisLive:
 
             def _fallback_close():
                 try:
-                    _close()
+                    if not _close():
+                        audio_devices.mark_unreleased_stream()
+                except Exception as exc:
+                    self._audio_log.exception_safe(
+                        "Cancelled speaker stream cleanup failed", exc
+                    )
+                    audio_devices.mark_unreleased_stream()
                 finally:
                     finished.set()
 
