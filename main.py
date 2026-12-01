@@ -3091,7 +3091,7 @@ class JarvisLive:
                 self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
                 audio_devices.mark_unreleased_stream()
 
-        def _schedule_stream_close(stream):
+        def _schedule_stream_close(stream, *, release_unreleased=False):
             """Own a late stream close on a worker, even during executor shutdown."""
             if stream is None:
                 return
@@ -3101,11 +3101,14 @@ class JarvisLive:
                 try:
                     with audio_devices.output_probe_guard():
                         closed = audio_devices.close_stream_safely(stream)
-                    if not closed:
+                    if release_unreleased and closed:
+                        audio_devices.release_unreleased_stream()
+                    elif not closed and not release_unreleased:
                         audio_devices.mark_unreleased_stream()
                 except Exception as exc:
                     self._audio_log.exception_safe("Late speaker stream cleanup failed", exc)
-                    audio_devices.mark_unreleased_stream()
+                    if not release_unreleased:
+                        audio_devices.mark_unreleased_stream()
                 finally:
                     finished.set()
 
@@ -3119,7 +3122,7 @@ class JarvisLive:
                 ).start()
 
             def _watch_close():
-                if not finished.wait(3.0):
+                if not finished.wait(3.0) and not release_unreleased:
                     audio_devices.mark_unreleased_stream()
 
             threading.Thread(
@@ -3133,10 +3136,13 @@ class JarvisLive:
             def _on_open_done(done):
                 try:
                     late_stream = extract_stream(done.result())
-                except Exception:
+                except BaseException:
+                    audio_devices.release_unreleased_stream()
                     return
                 if late_stream is not None:
-                    _schedule_stream_close(late_stream)
+                    _schedule_stream_close(late_stream, release_unreleased=True)
+                else:
+                    audio_devices.release_unreleased_stream()
 
             open_future.add_done_callback(_on_open_done)
 
@@ -3155,6 +3161,7 @@ class JarvisLive:
                 except Exception:
                     pass
             else:
+                audio_devices.mark_unreleased_stream()
                 _own_late_open(open_fut, lambda result: result[0])
             raise
         except Exception as _e:
@@ -3188,6 +3195,7 @@ class JarvisLive:
                     except Exception:
                         pass
                 else:
+                    audio_devices.mark_unreleased_stream()
                     _own_late_open(open_def_fut, lambda result: result)
                 raise
             except Exception as _e2:
