@@ -15,6 +15,7 @@ import pytest
 import main as app_main
 from core import audio_devices, runtime_log, tts
 from core.echo import EchoGuard
+from core.mic_supervisor import MicrophoneSupervisor
 from core.viseme import VisemeStream
 
 
@@ -453,3 +454,164 @@ def test_real_windows_portaudio_repeated_open_close_cycles() -> None:
         finally:
             audio_devices.close_stream_safely(st_out)
             audio_devices.close_stream_safely(st_in)
+
+def test_manual_input_test_defers_configured_mic_until_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audio_devices, "_manual_input_test_count", 1)
+    monkeypatch.setattr(audio_devices, "_manual_input_test_finished", threading.Event())
+    monkeypatch.setattr(audio_devices, "_input_active_probe_check", None)
+    monkeypatch.setattr(audio_devices, "_verified_input_cache", ["USB Mic"])
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(
+            query_devices=lambda: [
+                {
+                    "name": "USB Mic",
+                    "max_input_channels": 1,
+                    "max_output_channels": 0,
+                    "hostapi": 0,
+                }
+            ],
+            query_hostapis=lambda: [{"name": "ALSA"}],
+        ),
+    )
+
+    assert audio_devices._usable(0, "input") is None
+    assert audio_devices.resolve("USB Mic", "input") is audio_devices.INPUT_PROBE_DEFERRED
+
+
+def test_mic_supervisor_retries_configured_device_after_manual_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deferred = audio_devices.INPUT_PROBE_DEFERRED
+    waiter_called = threading.Event()
+    release_manual_test = threading.Event()
+    opened_devices: list[Any] = []
+    opened = threading.Event()
+
+    class _InputStream:
+        active = True
+        stopped = False
+
+        def __init__(self, **kwargs: Any) -> None:
+            self.device = kwargs.get("device")
+            opened_devices.append(self.device)
+
+        def start(self) -> None:
+            opened.set()
+
+        def stop(self) -> None:
+            self.stopped = True
+
+        def close(self) -> None:
+            pass
+
+    def _wait_for_test(timeout: float) -> bool:
+        waiter_called.set()
+        return release_manual_test.wait(timeout)
+
+    resolutions = iter((deferred, 5))
+    supervisor = MicrophoneSupervisor(
+        sample_rate=16000,
+        channels=1,
+        blocksize=1024,
+        sd_getter=lambda: SimpleNamespace(InputStream=_InputStream),
+        input_device_getter=lambda: "USB Mic",
+        device_resolver=lambda _name, _kind: next(resolutions),
+        device_probe_deferred=lambda value: value is deferred,
+        device_probe_waiter=_wait_for_test,
+        on_frame=lambda *_args: None,
+        poll_interval_s=0.02,
+        callback_stall_timeout_s=10.0,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(supervisor.run())
+        assert await asyncio.to_thread(waiter_called.wait, 2.0) is True
+        assert opened_devices == []
+        release_manual_test.set()
+        assert await asyncio.to_thread(opened.wait, 2.0) is True
+        assert opened_devices == [5]
+        assert await supervisor.stop(timeout=2.0) is True
+        await task
+
+    asyncio.run(scenario())
+
+def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+
+    async def _run_late_open(*, custom_fails: bool) -> tuple[list[Any], list[Any]]:
+        open_entered = threading.Event()
+        release_open = threading.Event()
+        closed_devices: list[Any] = []
+        opened_devices: list[Any] = []
+
+        class _LateStream:
+            latency = 0.05
+
+            def __init__(self, device: Any) -> None:
+                self.device = device
+                opened_devices.append(device)
+                if (device is None) == custom_fails:
+                    open_entered.set()
+                    release_open.wait(timeout=3.0)
+
+            def start(self) -> None:
+                if self.device == 7:
+                    raise OSError("custom speaker failed")
+
+            def stop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                closed_devices.append(self.device)
+
+        fake_sd = SimpleNamespace(
+            RawOutputStream=lambda **kw: _LateStream(kw.get("device"))
+        )
+        host = _make_play_host(runtime_log.get_logger("audio"))
+
+        async def _expired_wait(_fut: asyncio.Future[Any], timeout: float = 3.0) -> bool:
+            return False
+
+        host._await_executor_future = _expired_wait
+
+        task = asyncio.create_task(app_main.JarvisLive._play_audio(host))
+        with (
+            patch.object(app_main, "sd", fake_sd),
+            patch.object(app_main, "get_output_device", return_value="USB Speaker"),
+            patch.object(app_main.audio_devices, "resolve", return_value=7),
+        ):
+            # Wait for the custom open or the default fallback open to block.
+            assert await asyncio.to_thread(open_entered.wait, 2.0) is True
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release_open.set()
+            assert await asyncio.to_thread(
+                lambda: _wait_until(lambda: bool(closed_devices), timeout=2.0)
+            ) is True
+
+        return opened_devices, closed_devices
+
+    def _wait_until(predicate: Any, timeout: float) -> bool:
+        deadline = asyncio.get_event_loop_policy().get_event_loop().time() + timeout
+        while asyncio.get_event_loop_policy().get_event_loop().time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    # The custom path returns (stream, error); the fallback path returns stream.
+    custom_opened, custom_closed = asyncio.run(_run_late_open(custom_fails=False))
+    assert custom_opened == [7]
+    assert custom_closed == [7]
+
+    default_opened, default_closed = asyncio.run(_run_late_open(custom_fails=True))
+    assert default_opened == [7, None]
+    assert default_closed == [7, None]
+    assert audio_devices.has_unreleased_streams() is False
