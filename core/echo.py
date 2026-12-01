@@ -122,7 +122,8 @@ class EchoGuard:
     """
 
     def __init__(self) -> None:
-        self._hist: list[tuple[float, np.ndarray, float]] = []   # (t, bands, level)
+        self._reset_seq: int = 0
+        self._hist_state: tuple[int, tuple[tuple[float, np.ndarray, float], ...]] = (0, ())
         self._gain = 0.6          # mic level per unit of output level; learned
         self._seen = 0            # how many echo blocks the estimate has seen
         self._last_sim = 0.0
@@ -173,9 +174,19 @@ class EchoGuard:
         """1.0 = fully explained by our own output, 0.0 = nothing to do with it."""
         return self._last_sim
 
+    @property
+    def _hist(self) -> tuple[tuple[float, np.ndarray, float], ...]:
+        seq, entries = self._hist_state
+        return entries if seq == self._reset_seq else ()
+
+    @property
+    def has_history(self) -> bool:
+        """True while recent playback slices remain in the comparison window."""
+        return bool(self._hist)
+
     def reset(self) -> None:
-        """Playback stopped — drop the history, keep what was learned."""
-        self._hist.clear()
+        """Playback stopped — advance reset boundary without mutating writer state."""
+        self._reset_seq += 1
         self._last_sim = 0.0
 
     # ── the two entry points ────────────────────────────────────────────────
@@ -184,10 +195,17 @@ class EchoGuard:
         """Record a slice of what is being played, for later comparison."""
         try:
             t = time.monotonic() if when is None else when
-            self._hist.append((t, band_energies(pcm, sr), float(level)))
+            seq = self._reset_seq
+            h_seq, prev = self._hist_state
+            if h_seq != seq:
+                prev = ()
+            entry = (t, band_energies(pcm, sr), float(level))
             cutoff = t - _HISTORY_S
-            if len(self._hist) > 8:
-                self._hist = [h for h in self._hist if h[0] >= cutoff]
+            if len(prev) >= 8:
+                prev = tuple(h for h in prev if h[0] >= cutoff)
+            # Single-writer atomic rebind tagged with reset epoch; readers ignore stale epochs.
+            if self._reset_seq == seq:
+                self._hist_state = (seq, prev + (entry,))
         except Exception:
             pass          # never let bookkeeping disturb playback
 
@@ -195,13 +213,14 @@ class EchoGuard:
                        when: float | None = None) -> bool:
         """True if this microphone block is a different voice, not our echo."""
         try:
+            hist = self._hist
             if level < _MIN_LEVEL:
                 # We are playing and the microphone hears nothing back:
                 # this setup returns no echo at all (headphones, or a mic
                 # far from the speaker). Record that, or the window stays
                 # empty and the first person to speak gets mistaken for
                 # the calibration sample.
-                if self._hist and max(h[2] for h in self._hist) > 0.15:
+                if hist and max(h[2] for h in hist) > 0.15:
                     self._residuals.append(0.0)
                     if len(self._residuals) > _FLOOR_WINDOW:
                         del self._residuals[:-_FLOOR_WINDOW]
@@ -210,7 +229,7 @@ class EchoGuard:
                         self._head = float(np.percentile(self._residuals, _HEAD_Q))
                 self._run = 0
                 return False
-            if not self._hist:
+            if not hist:
                 # Nothing playing that we know of — anything audible is theirs.
                 return True
 
@@ -224,7 +243,7 @@ class EchoGuard:
             # subtract as much of it as fits. What is left over is whatever the
             # microphone heard that we did not play.
             best_res, best_level = 1.0, 0.0
-            for ts, ref, ref_level in self._hist:
+            for ts, ref, ref_level in hist:
                 if ts > t or t - ts > _HISTORY_S:
                     continue
                 denom = float(np.dot(ref, ref))

@@ -96,6 +96,7 @@ from gui.widgets import (ArcLogo, CommandFrame, DataRow, HeaderBar, HoloPanel, I
 class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
     _state_sig      = pyqtSignal(str)
+    _state_seq_sig  = pyqtSignal(str, int)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _codejob_sig    = pyqtSignal(object)     # dev_agent job state — live coding panel
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
@@ -400,8 +401,13 @@ class MainWindow(QMainWindow):
         self._metric_tmr.start(2000)
         self._update_metrics()
 
+        self._state_seq_lock = threading.Lock()
+        self._state_pub_seq = 0
+        self._state_applied_seq = 0
+
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
+        self._state_seq_sig.connect(self._apply_state_versioned)
         self._content_sig.connect(self._show_content)
         self._codejob_sig.connect(self._show_code_job)
         self._reconfig_sig.connect(self._show_setup)
@@ -2986,11 +2992,27 @@ class MainWindow(QMainWindow):
         if self.on_text_command:
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
-    def _apply_state(self, state: str):
+    def emit_state(self, state: str) -> None:
+        """Publish a monotonic state update signal from any thread."""
+        with self._state_seq_lock:
+            self._state_pub_seq += 1
+            seq = self._state_pub_seq
+        self._state_seq_sig.emit(state, seq)
+
+    def _apply_state_versioned(self, state: str, seq: int) -> None:
+        if seq < self._state_applied_seq:
+            return
+        self._state_applied_seq = seq
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
+
+    def _apply_state(self, state: str):
+        with self._state_seq_lock:
+            self._state_pub_seq += 1
+            seq = self._state_pub_seq
+        self._apply_state_versioned(state, seq)
 
     def _check_config(self) -> bool:
         d = _read_full_config()
