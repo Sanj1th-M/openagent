@@ -508,10 +508,11 @@ def _ensure_network_access(*ports: int) -> None:
 
             print("[Dashboard] One-time network setup — enter your password in the macOS dialog.")
             q_py = shlex.quote(py)
+            shell_command = f"{fw_ctl} --add {q_py} && {fw_ctl} --unblockapp {q_py}"
+            applescript_command = shell_command.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.run(
                 ["osascript", "-e",
-                 f'do shell script "{fw_ctl} --add {q_py} && {fw_ctl} --unblockapp {q_py}"'
-                 f' with administrator privileges'],
+                 f'do shell script "{applescript_command}" with administrator privileges'],
                 timeout=60,
             )
         except Exception:
