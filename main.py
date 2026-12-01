@@ -23,6 +23,8 @@ if _platform.system() == "Windows":
 # down on startup. Reconfiguring to UTF-8 with a replacement fallback costs
 # nothing and makes the app launch the same way in every locale.
 import sys as _sys
+from pathlib import Path as _Path
+from core import runtime_log as _runtime_log
 
 for _stream in ("stdout", "stderr"):
     try:
@@ -31,6 +33,64 @@ for _stream in ("stdout", "stderr"):
             _s.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass          # pythonw / redirected pipes / anything exotic — never fatal
+
+
+# ── Select the project interpreter before importing application dependencies ──
+def _ensure_project_python(
+    argv: list[str] | None = None,
+    *,
+    project_root: _Path | None = None,
+    executable: str | None = None,
+) -> int | None:
+    """Ensure `main.py` runs inside the project's `.venv` when present.
+
+    Returns ``None`` when the current process should continue directly (already
+    in the project `.venv`, frozen build, no `.venv` exists, or explicitly
+    skipped). Otherwise spawns the `.venv` interpreter, waits for it to exit,
+    and returns its exit code without silently falling back to system Python.
+    """
+    import os as _os
+
+    if getattr(_sys, "frozen", False):
+        return None
+    if _os.environ.get("OPENAGENT_SKIP_VENV_REEXEC") == "1":
+        return None
+    if _os.environ.get("OPENAGENT_VENV_REEXEC") == "1":
+        return None
+
+    root = _runtime_log.get_project_root(project_root)
+    exe = executable or _sys.executable
+    if _runtime_log.is_interpreter_in_project_venv(exe, root):
+        return None
+
+    windowless = _Path(exe).name.lower() == "pythonw.exe"
+    venv_py = _runtime_log.find_project_venv_python(root, windowless=windowless)
+    if venv_py is None:
+        return None
+
+    cmd = [
+        str(venv_py),
+        str(_Path(__file__).resolve()),
+        *(argv if argv is not None else _sys.argv[1:]),
+    ]
+    env = dict(_os.environ)
+    env["OPENAGENT_VENV_REEXEC"] = "1"
+    env["VIRTUAL_ENV"] = str(venv_py.parent.parent)
+    popen_cls = globals().get("_OrigPopen", _subprocess.Popen)
+    try:
+        proc = popen_cls(cmd, env=env)
+        return int(proc.wait())
+    except OSError as exc:
+        print(
+            f"[openagent] Failed to launch project virtualenv interpreter '{venv_py}': {exc}",
+            file=_sys.stderr,
+        )
+        return 1
+
+if __name__ == "__main__":
+    _reexec_rc = _ensure_project_python()
+    if _reexec_rc is not None:
+        raise SystemExit(_reexec_rc)
 
 # ── HTTPS trusts the system's roots AND certifi's ────────────────────────────
 # A Windows store that never fetched a root failed every urllib call to that
@@ -1244,6 +1304,7 @@ class JarvisLive:
                     # and gather the supervisor: its cancellation is deferred
                     # until that driver returns and would make voice shutdown
                     # unbounded. Preserve the task/worker ownership and proceed.
+                    audio_devices.mark_unreleased_stream()
                     self._rlog.warning(
                         "Microphone shutdown deadline exceeded; preserving in-flight "
                         "driver ownership and continuing application shutdown"
@@ -2714,6 +2775,8 @@ class JarvisLive:
             input_device_getter=lambda: get_input_device(),
             device_resolver=lambda name, kind: audio_devices.resolve(name, kind),
             device_refresher=lambda kind: audio_devices.list_devices(kind, refresh=True),
+            device_probe_deferred=lambda value: value is audio_devices.INPUT_PROBE_DEFERRED,
+            device_probe_waiter=audio_devices.wait_for_manual_input_test,
             probe_guard_getter=lambda: audio_devices.input_probe_guard(),
             on_frame=_on_frame,
             notify=lambda msg: host.ui.write_log(msg),
@@ -2808,8 +2871,9 @@ class JarvisLive:
                             # (24000 Hz × 2 bytes/sample × 0.05 s = 2400 bytes per slice)
                             _audio_data = response.data
                             _SLICE = 2400
-                            for _i in range(0, len(_audio_data), _SLICE):
-                                self.audio_in_queue.put_nowait(_audio_data[_i : _i + _SLICE])
+                            if sd is not None and hasattr(sd, "RawOutputStream"):
+                                for _i in range(0, len(_audio_data), _SLICE):
+                                    self.audio_in_queue.put_nowait(_audio_data[_i : _i + _SLICE])
 
                     if response.server_content:
                         sc = response.server_content
@@ -2909,8 +2973,36 @@ class JarvisLive:
             traceback.print_exc()
             raise
 
+    @staticmethod
+    async def _await_executor_future(fut: asyncio.Future[Any], timeout: float = 3.0) -> bool:
+        """Wait up to *timeout* seconds for an executor future, deferring CancelledError.
+
+        Returns True once the worker thread has returned from the blocking driver
+        call (even if it raised), or False if the driver is still blocked past
+        *timeout*.
+        """
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while not fut.done():
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return fut.done()
+            try:
+                await asyncio.wait_for(asyncio.shield(fut), timeout=rem)
+                return True
+            except asyncio.CancelledError:
+                continue
+            except asyncio.TimeoutError:
+                return fut.done()
+            except Exception:
+                return True
+        return True
+
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play started")
+
+        if sd is None or not hasattr(sd, "RawOutputStream"):
+            self._audio_log.warning("sounddevice unavailable; speaker output disabled")
+            return
 
         _spk_name = get_output_device()
         _spk_dev  = await asyncio.to_thread(audio_devices.resolve, _spk_name, "output")
@@ -2930,25 +3022,186 @@ class JarvisLive:
                 blocksize=CHUNK_SIZE,
                 device=dev,
             )
-            st.start()
+            try:
+                if hasattr(st, "start"):
+                    st.start()
+            except Exception:
+                audio_devices.close_stream_safely(st)
+                raise
             return st
 
+        def _open_with_fallback():
+            with audio_devices.output_probe_guard():
+                try:
+                    return _open_spk(_spk_dev), None
+                except Exception as _e:
+                    if _spk_dev is None:
+                        raise
+                    return None, _e
+
+        loop = asyncio.get_running_loop()
+
+        async def _close_stream_bounded(stream):
+            """Close a stream on a worker, without blocking the asyncio loop."""
+            if stream is None:
+                return
+
+            def _close():
+                with audio_devices.output_probe_guard():
+                    return audio_devices.close_stream_safely(stream)
+
+            finished = threading.Event()
+
+            def _fallback_close():
+                try:
+                    if not _close():
+                        audio_devices.mark_unreleased_stream()
+                except Exception as exc:
+                    self._audio_log.exception_safe(
+                        "Cancelled speaker stream cleanup failed", exc
+                    )
+                    audio_devices.mark_unreleased_stream()
+                finally:
+                    finished.set()
+
+            try:
+                close_fut = loop.run_in_executor(None, _close)
+            except RuntimeError:
+                # The default executor may already be shutting down. A daemon
+                # worker still keeps a wedged native close off the event loop.
+                threading.Thread(
+                    target=_fallback_close,
+                    name="openagent-audio-close",
+                    daemon=True,
+                ).start()
+                deadline = time.monotonic() + 3.0
+                while not finished.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                if not finished.is_set():
+                    audio_devices.mark_unreleased_stream()
+                return
+
+            try:
+                closed = await asyncio.wait_for(asyncio.shield(close_fut), timeout=3.0)
+                if not closed:
+                    audio_devices.mark_unreleased_stream()
+            except asyncio.TimeoutError:
+                audio_devices.mark_unreleased_stream()
+            except Exception as exc:
+                self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
+                audio_devices.mark_unreleased_stream()
+
+        def _schedule_stream_close(stream, *, release_unreleased=False):
+            """Own a late stream close on a worker, even during executor shutdown."""
+            if stream is None:
+                return
+            finished = threading.Event()
+
+            def _close_late():
+                try:
+                    with audio_devices.output_probe_guard():
+                        closed = audio_devices.close_stream_safely(stream)
+                    if release_unreleased and closed:
+                        audio_devices.release_unreleased_stream()
+                    elif not closed and not release_unreleased:
+                        audio_devices.mark_unreleased_stream()
+                except Exception as exc:
+                    self._audio_log.exception_safe("Late speaker stream cleanup failed", exc)
+                    if not release_unreleased:
+                        audio_devices.mark_unreleased_stream()
+                finally:
+                    finished.set()
+
+            try:
+                loop.run_in_executor(None, _close_late)
+            except RuntimeError:
+                threading.Thread(
+                    target=_close_late,
+                    name="openagent-late-audio-close",
+                    daemon=True,
+                ).start()
+
+            def _watch_close():
+                if not finished.wait(3.0) and not release_unreleased:
+                    audio_devices.mark_unreleased_stream()
+
+            threading.Thread(
+                target=_watch_close,
+                name="openagent-audio-close-watchdog",
+                daemon=True,
+            ).start()
+
+        def _own_late_open(open_future, extract_stream):
+            """Attach cleanup ownership to a stream returned after cancellation."""
+            def _on_open_done(done):
+                try:
+                    late_stream = extract_stream(done.result())
+                except BaseException:
+                    audio_devices.release_unreleased_stream()
+                    return
+                if late_stream is not None:
+                    _schedule_stream_close(late_stream, release_unreleased=True)
+                else:
+                    audio_devices.release_unreleased_stream()
+
+            open_future.add_done_callback(_on_open_done)
+
+        open_fut = loop.run_in_executor(None, _open_with_fallback)
+        stream = None
+        write_fut: asyncio.Future[Any] | None = None
+        write_stream_reserved = False
+
         try:
-            stream = _open_spk(_spk_dev)
+            stream, open_err = await asyncio.shield(open_fut)
+        except asyncio.CancelledError:
+            if await self._await_executor_future(open_fut, timeout=3.0):
+                try:
+                    maybe_stream, _ = open_fut.result()
+                    if maybe_stream is not None:
+                        await _close_stream_bounded(maybe_stream)
+                except Exception:
+                    pass
+            else:
+                audio_devices.mark_unreleased_stream()
+                _own_late_open(open_fut, lambda result: result[0])
+            raise
         except Exception as _e:
+            self._audio_log.exception_safe("Default speaker open failed", _e)
+            raise
+
+        if open_err is not None and stream is None:
             # A chosen output that the host API accepts by name but refuses to
             # open (exclusive mode, wrong sample rate, device asleep) must not
             # cost the user their voice. Fall back to the default and say so.
-            if _spk_dev is None:
-                self._audio_log.exception_safe("Default speaker open failed", _e)
-                raise
+            _e = open_err
             print("[JARVIS] ⚠️  Configured output device failed — using system default")
             self._audio_log.exception_safe(
                 "Configured custom speaker failed; falling back to system default", _e,
                 level=logging.WARNING,
             )
             self.ui.write_log("SYS: Configured speaker unavailable — using system default.")
-            stream = _open_spk(None)
+            def _open_default():
+                with audio_devices.output_probe_guard():
+                    return _open_spk(None)
+
+            open_def_fut = loop.run_in_executor(None, _open_default)
+            try:
+                stream = await asyncio.shield(open_def_fut)
+            except asyncio.CancelledError:
+                if await self._await_executor_future(open_def_fut, timeout=3.0):
+                    try:
+                        maybe_stream = open_def_fut.result()
+                        if maybe_stream is not None:
+                            await _close_stream_bounded(maybe_stream)
+                    except Exception:
+                        pass
+                else:
+                    audio_devices.mark_unreleased_stream()
+                    _own_late_open(open_def_fut, lambda result: result)
+                raise
+            except Exception as _e2:
+                self._audio_log.exception_safe("Default speaker open failed", _e2)
+                raise
 
         # Ask the device how far behind the speakers actually are, rather than
         # assuming. This is what the echo tail is sized from, so a machine with a
@@ -3042,10 +3295,26 @@ class JarvisLive:
                 except Exception:
                     pass
 
+                payload = bytes(batch)
                 try:
-                    await asyncio.to_thread(stream.write, bytes(batch))
-                except (RuntimeError, asyncio.CancelledError):
+                    write_fut = loop.run_in_executor(None, stream.write, payload)
+                    if not write_stream_reserved:
+                        # Reserve ownership before yielding: shutdown must not
+                        # terminate PortAudio while this worker may own a stream.
+                        audio_devices.mark_unreleased_stream()
+                        write_stream_reserved = True
+                except RuntimeError:
+                    write_fut = None
                     break   # executor shutting down — exit cleanly
+                try:
+                    await asyncio.shield(write_fut)
+                    write_fut = None
+                except asyncio.CancelledError:
+                    raise
+                except RuntimeError:
+                    # Keep the completed future so finalization can verify the
+                    # worker has returned before closing its stream.
+                    break
         except asyncio.CancelledError:
             self._audio_log.info("Speaker playback task cancelled")
             raise
@@ -3055,9 +3324,73 @@ class JarvisLive:
             raise
         finally:
             self.set_speaking(False)
-            stream.stop()
-            stream.close()
-            self._audio_log.info("Speaker stream closed")
+            # Never call Pa_StopStream / Pa_CloseStream while another thread is
+            # still inside Pa_WriteStream (causes native 0xC0000005 on Windows).
+            safe_to_close = True
+            if write_fut is not None and not write_fut.done():
+                safe_to_close = await self._await_executor_future(write_fut, timeout=3.0)
+                if safe_to_close:
+                    try:
+                        write_fut.result()
+                    except Exception:
+                        pass
+            if not safe_to_close:
+                self._audio_log.warning(
+                    "Speaker write did not return before close deadline; "
+                    "transferring stream cleanup until the driver write completes"
+                )
+                if stream is not None and write_fut is not None:
+                    late_stream = stream
+                    release_reservation = write_stream_reserved
+                    write_fut.add_done_callback(
+                        lambda _done: _schedule_stream_close(
+                            late_stream, release_unreleased=release_reservation
+                        )
+                    )
+                    stream = None
+                    write_stream_reserved = False
+            elif stream is not None:
+                def _close_spk() -> bool:
+                    with audio_devices.output_probe_guard():
+                        return audio_devices.close_stream_safely(stream)
+
+                try:
+                    close_fut = loop.run_in_executor(None, _close_spk)
+                    if await self._await_executor_future(close_fut, timeout=3.0):
+                        try:
+                            closed = bool(close_fut.result())
+                        except Exception:
+                            closed = False
+                        if closed and write_stream_reserved:
+                            audio_devices.release_unreleased_stream()
+                            write_stream_reserved = False
+                        elif not closed:
+                            if not write_stream_reserved:
+                                audio_devices.mark_unreleased_stream()
+                            self._audio_log.warning("Speaker stream cleanup did not complete cleanly")
+                    else:
+                        self._audio_log.warning("Speaker stream close timed out in driver")
+                        if not write_stream_reserved:
+                            audio_devices.mark_unreleased_stream()
+                        release_reservation = True
+                        def _release_after_close(done) -> None:
+                            try:
+                                if done.result():
+                                    if release_reservation:
+                                        audio_devices.release_unreleased_stream()
+                                elif not release_reservation:
+                                    audio_devices.mark_unreleased_stream()
+                            except Exception:
+                                if not release_reservation:
+                                    audio_devices.mark_unreleased_stream()
+                        close_fut.add_done_callback(_release_after_close)
+                        write_stream_reserved = False
+                except RuntimeError:
+                    _schedule_stream_close(
+                        stream, release_unreleased=write_stream_reserved
+                    )
+                    write_stream_reserved = False
+                self._audio_log.info("Speaker stream close scheduled")
 
     # ── Morning briefing ────────────────────────────────────────────────────────
 
@@ -4022,6 +4355,10 @@ def _exit_process(code: int = 0) -> None:
     import atexit
     import os as _os
     runtime_log.get_logger("jarvis").info(f"Application exiting (code={code})")
+    try:
+        audio_devices.disable_portaudio_atexit_if_unreleased()
+    except Exception:
+        pass
     try:
         atexit._run_exitfuncs()
     except Exception:

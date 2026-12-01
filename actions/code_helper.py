@@ -18,7 +18,7 @@ MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the
 # fallback ladder. Writing a model name here is what left this file hanging
 # forever whenever that one alias was unwell.
-from core import gemini
+from core import gemini, runtime_log
 
 
 def _get_api_key() -> str:
@@ -210,7 +210,7 @@ Fixed code:"""
 
 def _run_file(path: Path, args: list, timeout: int) -> str:
     interpreters = {
-        ".py":  [sys.executable],
+        ".py":  [runtime_log.resolve_project_python(windowless=False)],
         ".js":  ["node"],
         ".ts":  ["ts-node"],
         ".sh":  ["bash"],

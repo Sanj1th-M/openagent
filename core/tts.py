@@ -11,10 +11,16 @@ import asyncio
 import os
 import queue as _queue
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
-import sounddevice as sd
+
+sd: Any = None
+try:
+    import sounddevice as _sd
+    sd = _sd
+except Exception:
+    pass
 
 
 
@@ -77,15 +83,57 @@ def _compress_silence(
     return np.concatenate(out) if out else arr
 
 
-def _play_np(samples, sample_rate: int) -> None:
+_PLAY_LOCK = threading.Lock()
+_ACTIVE_STOP_EVENT: threading.Event | None = None
+
+
+def _play_float32_stream(
+    arr: np.ndarray,
+    sample_rate: int,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Play float32 samples on a dedicated OutputStream, avoiding global sd._last_callback."""
+    if sd is None or not hasattr(sd, "OutputStream"):
+        raise RuntimeError("sounddevice is unavailable in this environment.")
+    from core import audio_devices
+
+    data = np.asarray(arr, dtype=np.float32)
+    if data.size == 0:
+        return
+    channels = 1 if data.ndim == 1 else int(data.shape[1])
+    if data.ndim == 1:
+        data = data.reshape(-1, 1)
+
+    ev = stop_event or _ACTIVE_STOP_EVENT
+    chunk_frames = 2048
+    stream = None
+    with _PLAY_LOCK:
+        try:
+            with audio_devices.output_probe_guard():
+                stream = sd.OutputStream(
+                    samplerate=int(sample_rate),
+                    channels=channels,
+                    dtype="float32",
+                )
+                stream.start()
+            for start in range(0, len(data), chunk_frames):
+                if ev is not None and ev.is_set():
+                    break
+                stream.write(np.ascontiguousarray(data[start : start + chunk_frames]))
+        finally:
+            if stream is not None:
+                with audio_devices.output_probe_guard():
+                    audio_devices.close_stream_safely(stream)
+
+
+def _play_np(samples, sample_rate: int, stop_event: threading.Event | None = None) -> None:
     """Play float32 mono (or stereo) audio via sounddevice.
     Accepts numpy arrays or PyTorch tensors.
     """
-    sd.play(_to_numpy(samples), sample_rate)
-    sd.wait()
+    _play_float32_stream(_to_numpy(samples), sample_rate, stop_event=stop_event)
 
 
-def _play_audio_bytes(audio_bytes: bytes) -> None:
+def _play_audio_bytes(audio_bytes: bytes, stop_event: threading.Event | None = None) -> None:
     """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio)."""
     import miniaudio
     decoded = miniaudio.decode(
@@ -94,8 +142,7 @@ def _play_audio_bytes(audio_bytes: bytes) -> None:
         nchannels=1,
     )
     samples = np.array(decoded.samples, dtype=np.float32)
-    sd.play(samples, decoded.sample_rate)
-    sd.wait()
+    _play_float32_stream(samples, decoded.sample_rate, stop_event=stop_event)
 
 
 # ---------------------------------------------------------------------------
@@ -168,8 +215,9 @@ def _import_kokoro_pipeline():
         # ── Version mismatch: upgrade kokoro silently and retry ──────────
         print("[TTS] Kokoro/transformers version mismatch detected — upgrading kokoro…")
         import subprocess
+        from core import runtime_log
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "kokoro>=0.9",
+            [runtime_log.resolve_project_python(windowless=False), "-m", "pip", "install", "kokoro>=0.9",
              "--upgrade", "--quiet", "--disable-pip-version-check"],
             capture_output=True,
         )
@@ -390,6 +438,7 @@ class TTSPlayer:
         self._engine  = engine
         self._playing = False
         self._lock    = threading.Lock()
+        self._stop_event = threading.Event()
 
     @property
     def is_playing(self) -> bool:
@@ -402,9 +451,12 @@ class TTSPlayer:
         on_done:  Optional[Callable] = None,
     ) -> None:
         """Synthesise and play text. BLOCKING – call from a dedicated thread."""
+        global _ACTIVE_STOP_EVENT
         try:
             with self._lock:
                 self._playing = True
+                self._stop_event = threading.Event()
+                _ACTIVE_STOP_EVENT = self._stop_event
             if on_start:
                 on_start()
             self._engine.speak(text)
@@ -413,11 +465,21 @@ class TTSPlayer:
         finally:
             with self._lock:
                 self._playing = False
+                if _ACTIVE_STOP_EVENT is self._stop_event:
+                    _ACTIVE_STOP_EVENT = None
             if on_done:
                 on_done()
 
     def stop(self) -> None:
-        sd.stop()
+        self._stop_event.set()
+        ev = _ACTIVE_STOP_EVENT
+        if ev is not None:
+            ev.set()
+        if sd is not None and hasattr(sd, "stop"):
+            try:
+                sd.stop()
+            except Exception:
+                pass
         with self._lock:
             self._playing = False
 

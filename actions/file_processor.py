@@ -26,7 +26,7 @@ from pathlib import Path
 from datetime import datetime
 
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
-from core import gemini
+from core import gemini, runtime_log
 
 def _get_api_key() -> str:
     config_path = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
@@ -465,8 +465,9 @@ def _process_code(path: Path, action: str, params: dict, speak=None) -> str:
     if action == "run":
         if ext == "py":
             try:
+                py_exe = runtime_log.resolve_project_python(windowless=False)
                 result = subprocess.run(
-                    ["python", str(path)],
+                    [py_exe, str(path)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
                 )
                 out = result.stdout or result.stderr

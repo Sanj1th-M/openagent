@@ -13,8 +13,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
 
 import psutil
+
+from core import runtime_log
 
 from PyQt6.QtCore import (
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
@@ -943,14 +946,17 @@ class MainWindow(QMainWindow):
 
         # ── Option 2: wscript.exe + VBScript (always available on Windows,
         #    GUI-mode executable — never opens a console window) ────────────
+        def _vbs_str(value: str) -> str:
+            return '"' + value.replace('"', '" & Chr(34) & "') + '"'
+
         vbs = "\n".join([
             'Set ws = CreateObject("WScript.Shell")',
-            f'Set sc = ws.CreateShortcut("{lnk}")',
-            f'sc.TargetPath = "{target}"',
-            f'sc.Arguments = Chr(34) & "{args}" & Chr(34)',
-            f'sc.WorkingDirectory = "{work_dir}"',
+            f"Set sc = ws.CreateShortcut({_vbs_str(lnk)})",
+            f"sc.TargetPath = {_vbs_str(target)}",
+            f"sc.Arguments = Chr(34) & {_vbs_str(args)} & Chr(34)",
+            f"sc.WorkingDirectory = {_vbs_str(work_dir)}",
             'sc.Description = "openagent AI Assistant"',
-            f'sc.IconLocation = "{icon_loc}"',
+            f"sc.IconLocation = {_vbs_str(icon_loc)}",
             'sc.Save',
         ])
         import tempfile
@@ -1057,7 +1063,7 @@ class MainWindow(QMainWindow):
         """
         import stat as _stat
         script  = Path(__file__).resolve().parent.parent / "main.py"
-        python  = Path(sys.executable)
+        python  = Path(runtime_log.resolve_project_python(windowless=False))
         desktop = self._get_desktop_dir()
 
         # Application icon (.ico — also exported as .png for Linux/macOS)
@@ -1072,8 +1078,7 @@ class MainWindow(QMainWindow):
 
             # ── Windows ───────────────────────────────────────────────────────
             if _os == "Windows":
-                pythonw  = python.parent / "pythonw.exe"
-                target   = str(pythonw if pythonw.exists() else python)
+                target   = runtime_log.resolve_project_python(windowless=True)
                 lnk      = str(desktop / "openagent.lnk")
                 icon_loc = str(ico_path) if ico_path.exists() else f"{target},0"
                 self._create_lnk_windows(lnk, target, str(script),
@@ -1151,7 +1156,7 @@ class MainWindow(QMainWindow):
                 desk.write_text(
                     "[Desktop Entry]\n"
                     "Name=openagent\n"
-                    f"Exec={python} {script}\n"
+                    f'Exec="{python}" "{script}"\n'
                     f"Path={script.parent}\n"
                     "Type=Application\n"
                     "Terminal=false\n"
@@ -2425,8 +2430,7 @@ class MainWindow(QMainWindow):
                 if currently_on:
                     winreg.DeleteValue(reg, "JARVIS_AI")
                 else:
-                    pythonw = Path(sys.executable).parent / "pythonw.exe"
-                    exe = str(pythonw if pythonw.exists() else sys.executable)
+                    exe = runtime_log.resolve_project_python(windowless=True)
                     winreg.SetValueEx(reg, "JARVIS_AI", 0, winreg.REG_SZ,
                                       f'"{exe}" "{script}"')
                 winreg.CloseKey(reg)
@@ -2437,6 +2441,7 @@ class MainWindow(QMainWindow):
                 if currently_on:
                     plist.unlink(missing_ok=True)
                 else:
+                    py_exe = runtime_log.resolve_project_python(windowless=False)
                     plist.write_text(
                         '<?xml version="1.0" encoding="UTF-8"?>\n'
                         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -2444,8 +2449,8 @@ class MainWindow(QMainWindow):
                         '<plist version="1.0"><dict>\n'
                         '  <key>Label</key><string>com.jarvis.assistant</string>\n'
                         '  <key>ProgramArguments</key><array>\n'
-                        f'    <string>{sys.executable}</string>\n'
-                        f'    <string>{script}</string>\n'
+                        f'    <string>{_xml_escape(py_exe)}</string>\n'
+                        f'    <string>{_xml_escape(script)}</string>\n'
                         '  </array>\n'
                         '  <key>RunAtLoad</key><true/>\n'
                         '</dict></plist>\n'
@@ -2457,10 +2462,11 @@ class MainWindow(QMainWindow):
                 if currently_on:
                     desk.unlink(missing_ok=True)
                 else:
+                    py_exe = runtime_log.resolve_project_python(windowless=False)
                     desk.write_text(
                         "[Desktop Entry]\n"
                         f"Name={self._assistant_name}\n"
-                        f"Exec={sys.executable} {script}\n"
+                        f'Exec="{py_exe}" "{script}"\n'
                         "Type=Application\nTerminal=false\n"
                         "X-GNOME-Autostart-enabled=true\n"
                     )

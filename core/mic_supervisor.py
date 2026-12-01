@@ -135,6 +135,8 @@ class MicrophoneSupervisor:
         input_device_getter: Callable[[], str],
         device_resolver: Callable[[str, str], Any],
         device_refresher: Callable[[str], Any] | None = None,
+        device_probe_deferred: Callable[[Any], bool] | None = None,
+        device_probe_waiter: Callable[[float], bool] | None = None,
         probe_guard_getter: Callable[[], Any] | None = None,
         on_frame: Callable[[Any, asyncio.AbstractEventLoop | None], None],
         notify: Callable[[str], None] | None = None,
@@ -155,6 +157,8 @@ class MicrophoneSupervisor:
         self._input_device_getter = input_device_getter
         self._device_resolver = device_resolver
         self._device_refresher = device_refresher
+        self._device_probe_deferred = device_probe_deferred or (lambda _value: False)
+        self._device_probe_waiter = device_probe_waiter
         self._probe_guard_getter = probe_guard_getter
         self._on_frame = on_frame
         self._notify = notify or (lambda _msg: None)
@@ -277,7 +281,12 @@ class MicrophoneSupervisor:
     def emergency_close(self) -> None:
         """Synchronized, idempotent fallback close used only when run() is inactive."""
         with self._stream_lock:
-            if self._run_active or not self._worker_idle.is_set() or self._closing_in_progress:
+            if (
+                self._run_active
+                or not self._worker_idle.is_set()
+                or self._opening_in_progress
+                or self._closing_in_progress
+            ):
                 return
             self._stop_requested = True
             self._opening_gen += 1
@@ -344,8 +353,8 @@ class MicrophoneSupervisor:
         with self._stream_lock:
             if self._stop_requested or gen != self._opening_gen:
                 return False, None, None
-            if self._stream is not None:
-                # Defensive guard: never open a second stream while one exists.
+            if self._stream is not None or self._closing_in_progress:
+                # Defensive guard: never open a second stream while one exists or is closing.
                 return False, self._telemetry, None
             self._active_gen = gen
             telemetry = _StreamTelemetry(gen=gen)
@@ -422,6 +431,12 @@ class MicrophoneSupervisor:
                 with self._stream_lock:
                     if self._stop_requested or gen != self._opening_gen:
                         return False, None, False, mic_dev, None
+
+                if self._device_probe_deferred(mic_dev):
+                    # A manual input test owns the device temporarily. Release
+                    # the probe guard and retry when that test signals completion;
+                    # this is not a reason to fall back to the system default.
+                    return False, None, False, mic_dev, "manual_input_test_active"
 
                 target_dev = mic_dev
                 if prefer_default and mic_dev is not None:
@@ -806,6 +821,16 @@ class MicrophoneSupervisor:
 
                 if not opened or telemetry is None:
                     prefer_default = False
+                    if (
+                        fail_reason == "manual_input_test_active"
+                        and self._device_probe_waiter is not None
+                    ):
+                        # Wait in short, cancellable intervals without holding
+                        # the input probe lock, then retry the configured device.
+                        await asyncio.to_thread(
+                            self._device_probe_waiter, self._poll_interval_s
+                        )
+                        continue
                     self._state = MicState.RECOVERING
                     self.recovery_count += 1
                     if not outage_notified:

@@ -17,10 +17,11 @@ CPU. The pretrained wake phrase used here is "Hey Jarvis".
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
 import queue
 import subprocess
-import sys
 import threading
 from pathlib import Path
 from typing import Callable
@@ -33,19 +34,194 @@ WAKE_MODEL = "hey_jarvis"
 DEFAULT_THRESHOLD = 0.5
 # Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
 SAMPLE_RATE = 16000
+# Environment variable for overriding the wake-word model directory.
+MODELS_DIR_ENV = "OPENAGENT_WAKEWORD_MODELS_DIR"
+_REQUIRED_FEATURE_MODELS = ("melspectrogram.onnx", "embedding_model.onnx")
+
+
+def _safe_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _candidate_model_dirs(
+    models_dir: str | Path | None = None,
+    *,
+    project_root: Path | None = None,
+) -> tuple[list[Path], bool]:
+    """Return `(candidate_dirs, explicit)` for wake-word model discovery.
+
+    When `models_dir` or `OPENAGENT_WAKEWORD_MODELS_DIR` is explicitly supplied,
+    discovery is restricted to that configured directory so missing files fail
+    loudly instead of silently falling back to an unintended model set.
+    """
+    if models_dir is not None and str(models_dir).strip():
+        return [Path(models_dir).expanduser()], True
+
+    env_dir = os.environ.get(MODELS_DIR_ENV, "").strip()
+    if env_dir:
+        return [Path(env_dir).expanduser()], True
+
+    dirs: list[Path] = []
+    try:
+        import openwakeword
+
+        pkg_file = getattr(openwakeword, "__file__", None)
+        if pkg_file:
+            dirs.append(Path(pkg_file).resolve().parent / "resources" / "models")
+    except Exception:
+        pass
+
+    root = runtime_log.get_project_root(project_root)
+    dirs.append(root / ".models" / "openwakeword")
+    dirs.append(root / ".models" / "openwakeword" / "v0.5.1")
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        key = os.path.normcase(os.path.abspath(str(d)))
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique, False
+
+
+def _inspect_model_dir(directory: Path) -> tuple[dict[str, Path], list[str]]:
+    """Inspect *directory* for the required ONNX wake-word and feature models."""
+    if not _safe_is_dir(directory):
+        return {}, [f"directory not found: {directory}"]
+
+    found: dict[str, Path] = {}
+    missing: list[str] = []
+
+    wake_matches = sorted(
+        (p for p in directory.glob(f"{WAKE_MODEL}*.onnx") if _safe_nonempty_file(p)),
+        key=lambda p: p.name,
+    )
+    if wake_matches:
+        found["wake"] = wake_matches[0]
+    else:
+        missing.append(f"{WAKE_MODEL}*.onnx")
+
+    melspec = directory / "melspectrogram.onnx"
+    if _safe_nonempty_file(melspec):
+        found["melspectrogram"] = melspec
+    else:
+        missing.append("melspectrogram.onnx")
+
+    embedding = directory / "embedding_model.onnx"
+    if _safe_nonempty_file(embedding):
+        found["embedding"] = embedding
+    else:
+        missing.append("embedding_model.onnx")
+
+    return found, missing
+
+
+def resolve_model_paths(
+    models_dir: str | Path | None = None,
+    *,
+    project_root: Path | None = None,
+) -> dict[str, Path]:
+    """Locate and validate all required ONNX wake-word model files on disk.
+
+    Raises `FileNotFoundError` with an actionable message if the directory or
+    any required `.onnx` file (`hey_jarvis*.onnx`, `melspectrogram.onnx`,
+    `embedding_model.onnx`) is missing or empty.
+    """
+    candidates, explicit = _candidate_model_dirs(models_dir, project_root=project_root)
+    if not candidates:
+        raise FileNotFoundError(
+            "No wake-word model directory could be resolved (openwakeword package path unavailable)."
+        )
+
+    errors: list[str] = []
+    for cand in candidates:
+        found, missing = _inspect_model_dir(cand)
+        if not missing:
+            return {
+                "models_dir": cand,
+                "wake": found["wake"],
+                "melspectrogram": found["melspectrogram"],
+                "embedding": found["embedding"],
+            }
+        errors.append(f"{cand} (missing: {', '.join(missing)})")
+        if explicit:
+            break
+
+    raise FileNotFoundError(
+        f"Required ONNX wake-word models for '{WAKE_MODEL}' are unavailable. "
+        f"Checked: {'; '.join(errors)}. "
+        "Launch with the project `.venv` or download models via Wake Word settings."
+    )
+
+
+def get_model_status(
+    models_dir: str | Path | None = None,
+    *,
+    project_root: Path | None = None,
+) -> dict[str, object]:
+    """Return a diagnostic snapshot of wake-word package and model availability."""
+    installed = is_installed()
+    try:
+        has_ort = importlib.util.find_spec("onnxruntime") is not None
+    except Exception:
+        has_ort = False
+
+    if not installed:
+        return {
+            "installed": False,
+            "onnxruntime": has_ort,
+            "ready": False,
+            "models_dir": None,
+            "files": {},
+            "error": "openwakeword package is not installed in this Python environment.",
+        }
+
+    try:
+        resolved = resolve_model_paths(models_dir=models_dir, project_root=project_root)
+        return {
+            "installed": True,
+            "onnxruntime": has_ort,
+            "ready": has_ort,
+            "models_dir": str(resolved["models_dir"]),
+            "files": {
+                "wake": str(resolved["wake"]),
+                "melspectrogram": str(resolved["melspectrogram"]),
+                "embedding": str(resolved["embedding"]),
+            },
+            "error": None if has_ort else "onnxruntime package is not installed.",
+        }
+    except FileNotFoundError as exc:
+        return {
+            "installed": True,
+            "onnxruntime": has_ort,
+            "ready": False,
+            "models_dir": None,
+            "files": {},
+            "error": str(exc),
+        }
 
 
 def is_installed() -> bool:
     """True if the openwakeword package is importable (no model check)."""
     try:
-        import importlib.util
         return importlib.util.find_spec("openwakeword") is not None
     except Exception:
         return False
 
 
-def is_ready() -> bool:
-    """True if openwakeword is installed AND its model files are present on disk.
+def is_ready(models_dir: str | Path | None = None) -> bool:
+    """True if openwakeword, onnxruntime, and all required ONNX models exist on disk.
 
     This is a cheap, DETERMINISTIC file-existence check. It deliberately does NOT
     construct a Model to probe readiness — doing that is slow and, worse, can clash
@@ -55,17 +231,10 @@ def is_ready() -> bool:
     if not is_installed():
         return False
     try:
-        import openwakeword
-        models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
-        if not models_dir.is_dir():
+        if importlib.util.find_spec("onnxruntime") is None:
             return False
-        has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
-                    or any(models_dir.glob(f"{WAKE_MODEL}*.tflite")))
-        has_mel = (any(models_dir.glob("melspectrogram*.onnx"))
-                   or any(models_dir.glob("melspectrogram*.tflite")))
-        has_emb = (any(models_dir.glob("embedding_model*.onnx"))
-                   or any(models_dir.glob("embedding_model*.tflite")))
-        return bool(has_wake and has_mel and has_emb)
+        resolve_model_paths(models_dir=models_dir)
+        return True
     except Exception:
         return False
 
@@ -79,11 +248,14 @@ def install_and_download(logger: Callable[[str], None] = print,
     """
     _tell = notify or (lambda _msg: None)
     try:
+        if is_ready():
+            logger("Wake word: models already installed and ready.")
+            return True, "Wake word installed and ready."
         if not is_installed():
             logger("Wake word: installing openwakeword (one-time)…")
             _tell("Wake word: installing openwakeword (one-time)…")
             r = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "openwakeword"],
+                [runtime_log.resolve_project_python(windowless=False), "-m", "pip", "install", "openwakeword"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if r.returncode != 0:
@@ -101,8 +273,10 @@ def install_and_download(logger: Callable[[str], None] = print,
         except Exception as e:
             return False, f"model download failed: {e}"
 
-        if not is_ready():
-            return False, "installed, but the wake model could not be loaded."
+        status = get_model_status()
+        if not status["ready"]:
+            err = status.get("error") or "the wake model could not be loaded."
+            return False, f"installed, but {err}"
         logger("Wake word: ready.")
         return True, "Wake word installed and ready."
     except Exception as e:
@@ -119,13 +293,15 @@ class WakeWordDetector:
     def __init__(self, on_detect: Callable[[], None],
                  threshold: float = DEFAULT_THRESHOLD,
                  logger: Callable[[str], None] = print,
-                 notify: Callable[[str], None] | None = None):
+                 notify: Callable[[str], None] | None = None,
+                 models_dir: str | Path | None = None):
         self._on_detect = on_detect
         self._threshold = threshold
         self._logger    = logger
         # See PluginRegistry: `logger` is the console and gets everything,
         # `notify` is the activity log and gets only what the user must act on.
         self._notify    = notify or (lambda _msg: None)
+        self._models_dir = models_dir
         self._queue: queue.Queue = queue.Queue(maxsize=50)
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
@@ -157,8 +333,27 @@ class WakeWordDetector:
                 return False
         self._log.info(f"Starting wake-word detector (model={WAKE_MODEL})")
         try:
+            import openwakeword
             from openwakeword.model import Model
-            model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
+
+            explicit_dir = (
+                self._models_dir is not None
+                or bool(os.environ.get(MODELS_DIR_ENV, "").strip())
+            )
+            has_pkg_file = bool(getattr(openwakeword, "__file__", None))
+            if explicit_dir or has_pkg_file:
+                resolved = resolve_model_paths(models_dir=self._models_dir)
+                self._log.info(
+                    f"Loading wake-word ONNX models from '{resolved['models_dir']}'"
+                )
+                model = Model(
+                    wakeword_models=[str(resolved["wake"])],
+                    inference_framework="onnx",
+                    melspec_model_path=str(resolved["melspectrogram"]),
+                    embedding_model_path=str(resolved["embedding"]),
+                )
+            else:
+                model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")

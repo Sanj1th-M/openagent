@@ -490,7 +490,10 @@ def test_gemini_lifecycle_logging_without_api_key_leak(tmp_path: Path) -> None:
     assert "Voluntary reconnect triggered" in contents
 
 
-def test_environment_diagnostic_detects_missing_models_outside_venv(tmp_path: Path) -> None:
+def test_environment_diagnostic_detects_missing_models_outside_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_log.platform, "system", lambda: "Windows")
     venv_py = tmp_path / ".venv" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True)
     venv_py.write_text("", encoding="utf-8")

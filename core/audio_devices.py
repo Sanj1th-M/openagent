@@ -25,9 +25,11 @@ WHY THIS IS CACHED
 
 from __future__ import annotations
 
+import atexit
+import sys
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from core import runtime_log
 
@@ -48,7 +50,33 @@ _query_unverified_input: bool = False
 _last_query_input_provisional: bool = False
 _cache_lock = threading.Lock()
 _query_lock = threading.RLock()
+_output_lock = threading.RLock()
 _input_active_probe_check: Callable[[], bool] | None = None
+_manual_input_test_count = 0
+_manual_test_lock = threading.Lock()
+_manual_input_test_finished = threading.Event()
+_manual_input_test_finished.set()
+
+
+class _InputProbeDeferred:
+    """Marker returned when a manual microphone test temporarily owns input."""
+
+
+INPUT_PROBE_DEFERRED = _InputProbeDeferred()
+
+
+def wait_for_manual_input_test(timeout: float | None = None) -> bool:
+    """Wait until manual microphone tests release input, without holding probe locks."""
+    return _manual_input_test_finished.wait(timeout)
+
+
+def _manual_input_test_active() -> bool:
+    with _manual_test_lock:
+        return _manual_input_test_count > 0
+
+
+_unreleased_stream_count = 0
+_unreleased_lock = threading.Lock()
 
 
 def set_input_active_probe_check(check: Callable[[], bool] | None) -> None:
@@ -62,7 +90,82 @@ def input_probe_guard() -> threading.RLock:
     return _query_lock
 
 
+def output_probe_guard() -> threading.RLock:
+    """Return the re-entrant lock serializing output stream probes and opens."""
+    return _output_lock
+
+
+def mark_unreleased_stream() -> None:
+    """Record that a PortAudio driver call outlived shutdown and was not closed."""
+    global _unreleased_stream_count
+    with _unreleased_lock:
+        _unreleased_stream_count += 1
+
+
+def has_unreleased_streams() -> bool:
+    """True when shutdown left a hung PortAudio driver call owning a stream."""
+    with _unreleased_lock:
+        return _unreleased_stream_count > 0
+
+
+def release_unreleased_stream() -> None:
+    """Release one previously recorded in-flight stream after cleanup succeeds."""
+    global _unreleased_stream_count
+    with _unreleased_lock:
+        _unreleased_stream_count = max(0, _unreleased_stream_count - 1)
+
+
+def disable_portaudio_atexit_if_unreleased() -> bool:
+    """Skip sounddevice's Pa_Terminate atexit hook if a stream is still hung.
+
+    Calling Pa_Terminate while a wedged driver thread still holds an active
+    PaStream can trigger a native access violation on Windows. On clean
+    shutdowns (no unreleased streams), PortAudio terminates normally.
+    """
+    if not has_unreleased_streams():
+        return False
+    sd_mod = sys.modules.get("sounddevice")
+    handler = getattr(sd_mod, "_exit_handler", None) if sd_mod is not None else None
+    if callable(handler):
+        try:
+            atexit.unregister(handler)
+            _alog.warning(
+                "Skipping PortAudio termination at exit because a native stream "
+                "did not release before shutdown"
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool:
+    """Best-effort stream cleanup; return whether every teardown step succeeded."""
+    if stream is None:
+        return True
+    if used_context_manager and hasattr(stream, "__exit__"):
+        try:
+            stream.__exit__(None, None, None)
+            return True
+        except Exception:
+            # Still attempt stop/close below; the context-manager teardown failed.
+            succeeded = False
+    else:
+        succeeded = True
+    for method_name in ("stop", "close"):
+        fn = getattr(stream, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                succeeded = False
+    return succeeded
+
+
 def _input_capture_active() -> bool:
+    with _manual_test_lock:
+        if _manual_input_test_count > 0:
+            return True
     cb = _input_active_probe_check
     if cb is None:
         return False
@@ -166,6 +269,7 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         return _probe_results[api_key]
 
     ok = False
+    st = None
     try:
         import sounddevice as sd
         rate = _RATES.get(kind, 16000)
@@ -178,14 +282,16 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         if kind == "output":
             # main.py writes with stream.write() — a real sink is rate-limited
             # by the hardware clock, a fake one swallows the buffer instantly.
-            st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
-                                    blocksize=1024, device=idx)
-            st.start()
-            t0 = time.monotonic()
-            st.write(bytes(int(rate * secs) * 2))   # silence — inaudible
-            elapsed = time.monotonic() - t0
-            st.stop(); st.close()
-            ok = elapsed > secs * 0.5
+            with _output_lock:
+                st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
+                                        blocksize=1024, device=idx)
+                st.start()
+                t0 = time.monotonic()
+                st.write(bytes(int(rate * secs) * 2))   # silence — inaudible
+                elapsed = time.monotonic() - t0
+                teardown_ok = close_stream_safely(st)
+                st = None
+            ok = teardown_ok and elapsed > secs * 0.5
             if not ok:
                 msg = (f"output: host API reports success but moves no "
                        f"audio ({elapsed*1000:.0f} ms for {secs*1000:.0f} ms) — skipping it")
@@ -202,8 +308,9 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
                                 blocksize=1024, device=idx, callback=_cb)
             st.start()
             time.sleep(secs)
-            st.stop(); st.close()
-            ok = frames[0] > rate * secs * 0.3
+            teardown_ok = close_stream_safely(st)
+            st = None
+            ok = teardown_ok and frames[0] > rate * secs * 0.3
             if not ok:
                 msg = (f"input: host API delivered {frames[0]} frames in "
                        f"{secs*1000:.0f} ms — skipping it")
@@ -213,6 +320,9 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
         print(f"[Audio] {kind} transport probe failed: {e}")
         _alog.exception_safe(f"{kind} transport probe failed", e)
         ok = False
+    finally:
+        if st is not None:
+            close_stream_safely(st)
 
     _probe_results[api_key] = ok
     return ok
@@ -254,7 +364,7 @@ def configure(input_rate: int, output_rate: int) -> None:
         _input_cache_provisional = False
 
 
-def _usable(idx: int, kind: str) -> bool:
+def _usable(idx: int, kind: str) -> bool | None:
     """Can this device actually be opened at the rate we need?
 
     Deliberately opens a real stream rather than asking
@@ -262,10 +372,15 @@ def _usable(idx: int, kind: str) -> bool:
     endpoint that then failed to open with "The specified format is not
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
+    if kind == "input" and _manual_input_test_active():
+        # A manual test temporarily owns the input endpoint. This is not a
+        # device failure: callers must defer opening and retry after the test.
+        global _query_unverified_input
+        _query_unverified_input = True
+        return None
     if kind == "input" and _input_capture_active():
         # Do not turn a skipped live-capture probe into a usable-device result.
         # The capture owner performs the real open under input_probe_guard().
-        global _query_unverified_input
         _query_unverified_input = True
         return False
     st = None
@@ -276,19 +391,22 @@ def _usable(idx: int, kind: str) -> bool:
             st = sd.InputStream(samplerate=rate, channels=1, dtype="int16",
                                 blocksize=1024, device=idx,
                                 callback=lambda *_a: None)
+            st.start()
         else:
-            st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
-                                    blocksize=1024, device=idx)
-        st.start()
+            with _output_lock:
+                st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
+                                        blocksize=1024, device=idx)
+                st.start()
         return True
     except Exception:
         return False
     finally:
         if st is not None:
-            try:
-                st.stop(); st.close()
-            except Exception:
-                pass
+            if kind == "output":
+                with _output_lock:
+                    close_stream_safely(st)
+            else:
+                close_stream_safely(st)
 
 # Aliases for "the default device" and internal routing endpoints. Matched
 # case-insensitively as substrings against the device name.
@@ -458,14 +576,17 @@ def resolve(name: str, kind: str):
     same device — which happens to work, but means the setting quietly refers to
     a different endpoint than the one on screen."""
     wanted = (name or "").strip()
-    if kind == "input":
-        with _query_lock:
-            return _resolve_unlocked(wanted, kind)
-    return _resolve_unlocked(wanted, kind)
+    # Resolution may populate the device cache and probe output devices.
+    # Keep the global lock order consistent with enumeration: query first,
+    # then acquire _output_lock only inside the output stream operations.
+    with _query_lock:
+        return _resolve_unlocked(wanted, kind)
 
 
 def _resolve_unlocked(wanted: str, kind: str):
     if not wanted or wanted == DEFAULT_LABEL:
+        if kind == "input" and _manual_input_test_active():
+            return INPUT_PROBE_DEFERRED
         return None
 
     try:
@@ -491,6 +612,8 @@ def _resolve_unlocked(wanted: str, kind: str):
                         continue
                 yield idx, (dev.get("name") or "").strip()
 
+        input_probe_deferred = False
+
         # The API the picker settled on for this direction comes first — the
         # endpoint that was listed must be the endpoint that gets opened, or the
         # setting means something different from what it says. list_devices()
@@ -510,15 +633,23 @@ def _resolve_unlocked(wanted: str, kind: str):
             partial = None
             for idx, dev_name in _candidates(api_filter):
                 if dev_name == wanted:
-                    if _usable(idx, kind):
+                    usable = _usable(idx, kind)
+                    if usable is None:
+                        input_probe_deferred = True
+                    elif usable:
                         return idx
                     continue
                 if partial is None and (dev_name.startswith(wanted[:24])
                                         or wanted.startswith(dev_name[:24])):
-                    if _usable(idx, kind):
+                    usable = _usable(idx, kind)
+                    if usable is None:
+                        input_probe_deferred = True
+                    elif usable:
                         partial = idx
             if partial is not None:
                 return partial
+        if input_probe_deferred:
+            return INPUT_PROBE_DEFERRED
 
         print(f"[Audio] Saved {kind} device '{wanted}' cannot be opened at "
               f"{_RATES.get(kind)} Hz on any host API — using system default")
@@ -578,8 +709,20 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
         A person needs to see the thing respond to their voice to believe it
         is listening, and that is the entire point of the button.
     """
+    global _manual_input_test_count
     idx = resolve(name, "input")
+    while idx is INPUT_PROBE_DEFERRED:
+        # Another manual test owns input. Wait outside _query_lock, then resolve
+        # again so the test button never passes the deferred marker to sounddevice.
+        wait_for_manual_input_test()
+        idx = resolve(name, "input")
     peak_seen = [0]
+    stream = None
+    used_ctx = False
+    with _manual_test_lock:
+        _manual_input_test_count += 1
+        if _manual_input_test_count == 1:
+            _manual_input_test_finished.clear()
     try:
         import numpy as np
         import sounddevice as sd
@@ -587,7 +730,7 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
         rate = _RATES.get("input", 16000)
 
         def _cb(indata, _frames, _t, _status):
-            block = int(np.abs(np.frombuffer(indata, dtype="int16")).max())                 if len(indata) else 0
+            block = int(np.abs(np.frombuffer(indata, dtype="int16")).max()) if len(indata) else 0
             if block > peak_seen[0]:
                 peak_seen[0] = block
             if on_level is not None:
@@ -596,15 +739,32 @@ def measure_input(name: str, seconds: float = 3.0, on_level=None) -> dict:
                 except Exception:
                     pass
 
-        stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16",
-                                   blocksize=int(rate / 20), device=idx,
-                                   callback=_cb)
-        with stream:
-            time.sleep(max(0.5, float(seconds)))
+        with _query_lock:
+            stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16",
+                                       blocksize=int(rate / 20), device=idx,
+                                       callback=_cb)
+            if hasattr(stream, "__enter__"):
+                entered = stream.__enter__()
+                if entered is not None:
+                    stream = entered
+                used_ctx = True
+            elif hasattr(stream, "start"):
+                stream.start()
+        time.sleep(max(0.5, float(seconds)))
         peak = peak_seen[0]
     except Exception as e:
         return {"ok": False, "peak": 0, "level": 0.0,
                 "verdict": f"This microphone could not be opened: {e}"}
+    finally:
+        try:
+            if stream is not None:
+                with _query_lock:
+                    close_stream_safely(stream, used_context_manager=used_ctx)
+        finally:
+            with _manual_test_lock:
+                _manual_input_test_count = max(0, _manual_input_test_count - 1)
+                if _manual_input_test_count == 0:
+                    _manual_input_test_finished.set()
 
     if peak < _SILENT_PEAK:
         verdict = ("Nothing arrived. The microphone is muted, its level is at "
@@ -628,6 +788,7 @@ def play_tone(name: str, seconds: float = 0.6) -> dict:
     sound for them to answer about.
     """
     idx = resolve(name, "output")
+    stream = None
     try:
         import numpy as np
         import sounddevice as sd
@@ -637,8 +798,20 @@ def play_tone(name: str, seconds: float = 0.6) -> dict:
         # 660 Hz, well inside every speaker's range and unmistakable against
         # room noise. Quiet enough not to startle somebody wearing headphones.
         tone = (np.sin(2 * np.pi * 660 * t) * 6000).astype(np.int16)
-        sd.play(tone, samplerate=rate, device=idx)
-        sd.wait()
+        with _output_lock:
+            try:
+                stream = sd.RawOutputStream(
+                    samplerate=rate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=1024,
+                    device=idx,
+                )
+                stream.start()
+                stream.write(tone.tobytes())
+            finally:
+                close_stream_safely(stream)
+                stream = None
     except Exception as e:
         return {"ok": False, "verdict": f"This output could not be played: {e}"}
     return {"ok": True, "verdict": "Tone played. Did you hear it?"}
