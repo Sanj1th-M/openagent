@@ -3370,7 +3370,9 @@ class JarvisLive:
                             self._audio_log.warning("Speaker stream cleanup did not complete cleanly")
                     else:
                         self._audio_log.warning("Speaker stream close timed out in driver")
-                        release_reservation = write_stream_reserved
+                        if not write_stream_reserved:
+                            audio_devices.mark_unreleased_stream()
+                        release_reservation = True
                         def _release_after_close(done) -> None:
                             try:
                                 if done.result():
