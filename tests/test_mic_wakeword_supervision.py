@@ -1422,11 +1422,12 @@ def test_echo_guard_reset_epoch_prevents_note_output_resurrection() -> None:
     assert not errors
 
 
-def test_audio_devices_skips_input_probe_when_capture_busy_and_serializes_resolve(
+def test_audio_devices_does_not_cache_unverified_inputs_during_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(audio_devices, "_probe_results", {})
     monkeypatch.setattr(audio_devices, "_cache", None)
+    monkeypatch.setattr(audio_devices, "_verified_input_cache", ["Built-in Mic"])
     monkeypatch.setattr(audio_devices, "_input_cache_provisional", False)
     capture_busy = {"active": True}
     input_probe_calls = {"n": 0}
@@ -1459,19 +1460,29 @@ def test_audio_devices_skips_input_probe_when_capture_busy_and_serializes_resolv
         query_hostapis=lambda: [{"name": "Windows WASAPI"}],
     )
     monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
-
+    monkeypatch.setattr(audio_devices, "_PROBE_SECONDS", {"output": 0.01, "input": 0.01})
     audio_devices.set_input_active_probe_check(lambda: capture_busy["active"])
-    assert audio_devices._transport_works(0, "input", ("wasapi", "input")) is True
+
+    # A skipped transport check is unverified, never a successful result.
+    assert audio_devices._transport_works(0, "input", ("wasapi", "input")) is False
     assert input_probe_calls["n"] == 0
     assert ("wasapi", "input") not in audio_devices._probe_results
 
-    # Listing while capture is active skips InputStream and marks input cache provisional.
-    provisional_list = audio_devices.list_devices("input")
-    assert provisional_list == ["USB Headset"]
-    assert input_probe_calls["n"] == 0
+    # A background refresh while capture is active may enumerate endpoints, but
+    # it must not publish the untested USB endpoint as usable or overwrite the
+    # last verified choices.
+    audio_devices.prefetch()
+    assert query_devices_called.wait(timeout=2.0) is True
+    for _ in range(100):
+        if audio_devices._input_cache_provisional:
+            break
+        time.sleep(0.01)
     assert audio_devices._input_cache_provisional is True
+    assert input_probe_calls["n"] == 0
+    assert audio_devices.list_devices("input") == ["Built-in Mic"]
 
-    # Hold query guard on this thread; resolve() on another thread waits until release.
+    # resolve() is serialized with capture/probe ownership and cannot select an
+    # unverified endpoint while the existing capture is busy.
     query_devices_called.clear()
     resolved_holder: list[Any] = []
     real_guard = audio_devices.input_probe_guard()
@@ -1497,18 +1508,20 @@ def test_audio_devices_skips_input_probe_when_capture_busy_and_serializes_resolv
         assert not query_devices_called.is_set()
     assert query_devices_called.wait(timeout=2.0) is True
     t_res.join(timeout=2.0)
-    assert resolved_holder == [0]
+    assert resolved_holder == [None]
     assert input_probe_calls["n"] == 0
 
-    # Once capture goes idle, list_devices("input") refreshes provisional cache with real probes.
+    # Once capture is idle, refresh and validate the candidate under the same
+    # probe guard the capture owner uses before opening its own stream.
+    monkeypatch.setattr(audio_devices, "_query_lock", real_guard)
     capture_busy["active"] = False
-    monkeypatch.setattr(audio_devices, "_PROBE_SECONDS", {"output": 0.01, "input": 0.01})
     verified_list = audio_devices.list_devices("input")
     assert verified_list == ["USB Headset"]
     assert input_probe_calls["n"] >= 1
     assert audio_devices._input_cache_provisional is False
+    with audio_devices.input_probe_guard():
+        assert audio_devices.resolve("USB Headset", "input") == 0
     assert audio_devices.resolve("", "input") is None
-
 
 def test_wake_detector_rejects_restart_while_worker_alive_and_discards_stale_worker() -> None:
     entered_predict = threading.Event()
