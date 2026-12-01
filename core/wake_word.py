@@ -317,6 +317,17 @@ class WakeWordDetector:
                         # drain any backlog and clear the model, so one utterance is one wake
                         self._drain()
                         self._reset_model()
+                        # stop() or a replacement worker may take ownership
+                        # while inference cleanup is running. Revalidate at
+                        # dispatch time so a stale result cannot wake Jarvis.
+                        with self._state_lock:
+                            still_active = (
+                                self._running
+                                and self._worker_gen == worker_gen
+                                and self._thread is threading.current_thread()
+                            )
+                        if not still_active:
+                            break
                         try:
                             self._on_detect()
                         except Exception as e:
