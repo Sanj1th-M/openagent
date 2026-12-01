@@ -380,6 +380,9 @@ def test_dev_agent_command_parser_rejects_blank_input_and_trims_leading_whitespa
     for command in ("", " ", "\t", '""', "''"):
         assert dev_agent._split_command_args(command) == []
 
-    assert dev_agent._split_command_args(
-        '  python main.py --name "Alice Bob"  '
-    ) == ["python", "main.py", "--name", "Alice Bob"]
+    assert dev_agent._split_command_args('  python main.py --name "Alice Bob"  ') == [
+        "python",
+        "main.py",
+        "--name",
+        "Alice Bob",
+    ]
