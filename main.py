@@ -40,7 +40,7 @@ for _stream in ("stdout", "stderr"):
 def _ensure_project_python(
     argv: list[str] | None = None,
     *,
-    project_root: Path | None = None,
+    project_root: _Path | None = None,
     executable: str | None = None,
 ) -> int | None:
     """Ensure `main.py` runs inside the project's `.venv` when present.
@@ -52,27 +52,27 @@ def _ensure_project_python(
     """
     import os as _os
 
-    if getattr(sys, "frozen", False):
+    if getattr(_sys, "frozen", False):
         return None
     if _os.environ.get("OPENAGENT_SKIP_VENV_REEXEC") == "1":
         return None
     if _os.environ.get("OPENAGENT_VENV_REEXEC") == "1":
         return None
 
-    root = runtime_log.get_project_root(project_root)
-    exe = executable or sys.executable
-    if runtime_log.is_interpreter_in_project_venv(exe, root):
+    root = _runtime_log.get_project_root(project_root)
+    exe = executable or _sys.executable
+    if _runtime_log.is_interpreter_in_project_venv(exe, root):
         return None
 
-    windowless = Path(exe).name.lower() == "pythonw.exe"
-    venv_py = runtime_log.find_project_venv_python(root, windowless=windowless)
+    windowless = _Path(exe).name.lower() == "pythonw.exe"
+    venv_py = _runtime_log.find_project_venv_python(root, windowless=windowless)
     if venv_py is None:
         return None
 
     cmd = [
         str(venv_py),
-        str(Path(__file__).resolve()),
-        *(argv if argv is not None else sys.argv[1:]),
+        str(_Path(__file__).resolve()),
+        *(argv if argv is not None else _sys.argv[1:]),
     ]
     env = dict(_os.environ)
     env["OPENAGENT_VENV_REEXEC"] = "1"
@@ -84,7 +84,7 @@ def _ensure_project_python(
     except OSError as exc:
         print(
             f"[openagent] Failed to launch project virtualenv interpreter '{venv_py}': {exc}",
-            file=sys.stderr,
+            file=_sys.stderr,
         )
         return 1
 
