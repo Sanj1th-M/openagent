@@ -5,8 +5,6 @@ import atexit
 import os
 import sys
 import threading
-import time
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -266,7 +264,7 @@ def test_play_audio_cancels_slow_open_and_marks_hung_write_without_closing(
     finally:
         release_hung.set()
         monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
-    
+
 
 def test_audio_devices_probe_measure_and_tone_never_leak_streams(
     monkeypatch: pytest.MonkeyPatch,
