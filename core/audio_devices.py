@@ -106,6 +106,13 @@ def has_unreleased_streams() -> bool:
         return _unreleased_stream_count > 0
 
 
+def release_unreleased_stream() -> None:
+    """Release one previously recorded in-flight stream after cleanup succeeds."""
+    global _unreleased_stream_count
+    with _unreleased_lock:
+        _unreleased_stream_count = max(0, _unreleased_stream_count - 1)
+
+
 def disable_portaudio_atexit_if_unreleased() -> bool:
     """Skip sounddevice's Pa_Terminate atexit hook if a stream is still hung.
 
