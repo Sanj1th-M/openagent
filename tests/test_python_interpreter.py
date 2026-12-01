@@ -374,6 +374,7 @@ def test_gui_shortcut_and_autostart_use_resolved_python_and_quote_spaces(tmp_pat
     # Ensure os.environ wasn't mutated unexpectedly
     assert "OPENAGENT_VENV_REEXEC" not in os.environ
 
+
 def test_dev_agent_command_parser_rejects_blank_input_and_trims_leading_whitespace() -> None:
     from actions import dev_agent
 
