@@ -3126,7 +3126,7 @@ class JarvisLive:
                     try:
                         maybe_stream = open_def_fut.result()
                         if maybe_stream is not None:
-                        await _close_stream_bounded(maybe_stream)
+                            await _close_stream_bounded(maybe_stream)
                     except Exception:
                         pass
                 else:
