@@ -543,10 +543,10 @@ def resolve(name: str, kind: str):
     same device — which happens to work, but means the setting quietly refers to
     a different endpoint than the one on screen."""
     wanted = (name or "").strip()
-    if kind == "input":
-        with _query_lock:
-            return _resolve_unlocked(wanted, kind)
-    with _output_lock:
+    # Resolution may populate the device cache and probe output devices.
+    # Keep the global lock order consistent with enumeration: query first,
+    # then acquire _output_lock only inside the output stream operations.
+    with _query_lock:
         return _resolve_unlocked(wanted, kind)
 
 
