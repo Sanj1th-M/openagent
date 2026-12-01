@@ -3149,6 +3149,7 @@ class JarvisLive:
         open_fut = loop.run_in_executor(None, _open_with_fallback)
         stream = None
         write_fut: asyncio.Future[Any] | None = None
+        write_stream_reserved = False
 
         try:
             stream, open_err = await asyncio.shield(open_fut)
@@ -3297,6 +3298,11 @@ class JarvisLive:
                 payload = bytes(batch)
                 try:
                     write_fut = loop.run_in_executor(None, stream.write, payload)
+                    if not write_stream_reserved:
+                        # Reserve ownership before yielding: shutdown must not
+                        # terminate PortAudio while this worker may own a stream.
+                        audio_devices.mark_unreleased_stream()
+                        write_stream_reserved = True
                 except RuntimeError:
                     write_fut = None
                     break   # executor shutting down — exit cleanly
@@ -3306,7 +3312,8 @@ class JarvisLive:
                 except asyncio.CancelledError:
                     raise
                 except RuntimeError:
-                    write_fut = None
+                    # Keep the completed future so finalization can verify the
+                    # worker has returned before closing its stream.
                     break
         except asyncio.CancelledError:
             self._audio_log.info("Speaker playback task cancelled")
@@ -3328,23 +3335,53 @@ class JarvisLive:
                     except Exception:
                         pass
             if not safe_to_close:
-                audio_devices.mark_unreleased_stream()
                 self._audio_log.warning(
                     "Speaker write did not return before close deadline; "
-                    "skipping close to avoid native PortAudio race"
+                    "transferring stream cleanup until the driver write completes"
                 )
+                if stream is not None and write_fut is not None:
+                    late_stream = stream
+                    release_reservation = write_stream_reserved
+                    write_fut.add_done_callback(
+                        lambda _done: _schedule_stream_close(
+                            late_stream, release_unreleased=release_reservation
+                        )
+                    )
+                    stream = None
+                    write_stream_reserved = False
             elif stream is not None:
-                def _close_spk() -> None:
+                def _close_spk() -> bool:
                     with audio_devices.output_probe_guard():
-                        audio_devices.close_stream_safely(stream)
+                        return audio_devices.close_stream_safely(stream)
 
                 try:
                     close_fut = loop.run_in_executor(None, _close_spk)
-                    if not await self._await_executor_future(close_fut, timeout=3.0):
-                        audio_devices.mark_unreleased_stream()
+                    if await self._await_executor_future(close_fut, timeout=3.0):
+                        try:
+                            closed = bool(close_fut.result())
+                        except Exception:
+                            closed = False
+                        if closed and write_stream_reserved:
+                            audio_devices.release_unreleased_stream()
+                            write_stream_reserved = False
+                        elif not closed:
+                            self._audio_log.warning("Speaker stream cleanup did not complete cleanly")
+                    else:
                         self._audio_log.warning("Speaker stream close timed out in driver")
+                        if write_stream_reserved:
+                            def _release_after_close(done) -> None:
+                                try:
+                                    if done.result():
+                                        audio_devices.release_unreleased_stream()
+                                except Exception:
+                                    pass
+                            close_fut.add_done_callback(_release_after_close)
+                            write_stream_reserved = False
                 except RuntimeError:
-                    _schedule_stream_close(stream)
+                    _schedule_stream_close(
+                        stream, release_unreleased=write_stream_reserved
+                    )
+                    write_stream_reserved = False
                 self._audio_log.info("Speaker stream close scheduled")
 
     # ── Morning briefing ────────────────────────────────────────────────────────
