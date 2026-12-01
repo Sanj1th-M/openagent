@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from core import runtime_log
 
@@ -40,7 +40,36 @@ DEFAULT_LABEL = "System default"
 DEFAULT_VALUE = ""
 
 _cache: dict[str, list[str]] | None = None
+# Last input list that was actually opened and verified. A query made while
+# capture is active must never replace this with endpoints that were not tested.
+_verified_input_cache: list[str] | None = None
+_input_cache_provisional: bool = False
+_query_unverified_input: bool = False
+_last_query_input_provisional: bool = False
 _cache_lock = threading.Lock()
+_query_lock = threading.RLock()
+_input_active_probe_check: Callable[[], bool] | None = None
+
+
+def set_input_active_probe_check(check: Callable[[], bool] | None) -> None:
+    """Register a callback reporting whether live input capture is open/opening."""
+    global _input_active_probe_check
+    _input_active_probe_check = check
+
+
+def input_probe_guard() -> threading.RLock:
+    """Return the re-entrant lock serializing input stream probes and opens."""
+    return _query_lock
+
+
+def _input_capture_active() -> bool:
+    cb = _input_active_probe_check
+    if cb is None:
+        return False
+    try:
+        return bool(cb())
+    except Exception:
+        return False
 
 # Which host API each direction settled on, so resolve() opens the same endpoint
 # the picker listed. Filled in by _query().
@@ -126,6 +155,13 @@ def _transport_works(idx: int, kind: str, api_key) -> bool:
 
     Probed once per API per direction and cached. Output writes silence, so the
     probe is inaudible; input reads and discards."""
+    if kind == "input" and _input_capture_active():
+        # A skipped probe is unknown, not success. The active capture owner
+        # validates its selected device when it opens the stream under the
+        # shared probe guard.
+        global _query_unverified_input
+        _query_unverified_input = True
+        return False
     if api_key in _probe_results:
         return _probe_results[api_key]
 
@@ -209,11 +245,13 @@ def configure(input_rate: int, output_rate: int) -> None:
 
     Drops any cached list: which devices are usable depends on the rate, so a
     list built under the old rates would be stale."""
-    global _cache
+    global _cache, _verified_input_cache, _input_cache_provisional
     _RATES["input"]  = int(input_rate)
     _RATES["output"] = int(output_rate)
     with _cache_lock:
         _cache = None
+        _verified_input_cache = None
+        _input_cache_provisional = False
 
 
 def _usable(idx: int, kind: str) -> bool:
@@ -224,6 +262,12 @@ def _usable(idx: int, kind: str) -> bool:
     endpoint that then failed to open with "The specified format is not
     supported or cannot be translated" [MME error 32]. Opening and immediately
     closing costs milliseconds and is the only answer that holds."""
+    if kind == "input" and _input_capture_active():
+        # Do not turn a skipped live-capture probe into a usable-device result.
+        # The capture owner performs the real open under input_probe_guard().
+        global _query_unverified_input
+        _query_unverified_input = True
+        return False
     st = None
     try:
         import sounddevice as sd
@@ -268,7 +312,9 @@ def _query() -> dict[str, list[str]]:
     """Return {'input': [names...], 'output': [names...]}. Never raises.
 
     Only real, selectable devices — see the note above."""
+    global _last_query_input_provisional, _query_unverified_input
     out: dict[str, list[str]] = {"input": [], "output": []}
+    input_provisional = False
     try:
         import platform
         import sounddevice as sd
@@ -306,53 +352,96 @@ def _query() -> dict[str, list[str]]:
         # problems — on Windows the microphone works on DirectSound while the
         # speakers only work on MME — and a single global choice cannot be right
         # for both.
-        for kind in ("input", "output"):
-            for api_filter in list(preferred) + [None]:
-                found = _collect(api_filter, kind)
-                if not found:
-                    continue
-                # One probe per API per direction, cached, on this thread.
-                if not _transport_works(found[0][0], kind, (api_filter, kind)):
-                    continue
-                _chosen_api[kind] = api_filter
-                out[kind] = [_display_name(n, devices) for _i, n in found]
-                break
-            if out[kind]:
-                msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
-                       f"({len(out[kind])} devices)")
-                print(f"[Audio] {msg}")
-                _alog.info(msg)
+        with _query_lock:
+            for kind in ("input", "output"):
+                if kind == "input":
+                    _query_unverified_input = False
+                for api_filter in list(preferred) + [None]:
+                    found = _collect(api_filter, kind)
+                    if not found:
+                        continue
+                    # One probe per API per direction, cached, on this thread.
+                    if not _transport_works(found[0][0], kind, (api_filter, kind)):
+                        continue
+                    _chosen_api[kind] = api_filter
+                    out[kind] = [_display_name(n, devices) for _i, n in found]
+                    break
+                if kind == "input":
+                    input_provisional = bool(_query_unverified_input)
+                    _last_query_input_provisional = input_provisional
+                if out[kind]:
+                    msg = (f"{kind}: using {_chosen_api[kind] or 'any host API'} "
+                           f"({len(out[kind])} devices)")
+                    print(f"[Audio] {msg}")
+                    _alog.info(msg)
         return out
 
     except Exception as e:
         print(f"[Audio] Device enumeration failed: {e}")
         _alog.exception_safe("Device enumeration failed", e)
+    _last_query_input_provisional = input_provisional
     return out
 
 
-def prefetch() -> None:
-    """Warm the cache on a background thread. Called once at startup so the
-    settings drawer never pays for enumeration on the Qt thread."""
+def prefetch() -> threading.Event:
+    """Warm the cache off-thread and return an event set when enumeration ends.
+
+    Startup can wait for the initial verified input-device list before opening
+    persistent microphone capture, avoiding a probe/capture startup race.
+    """
+    completed = threading.Event()
+
     def _work():
-        global _cache
-        result = _query()
-        with _cache_lock:
-            _cache = result
-        print(f"[Audio] {len(result['input'])} input / "
-              f"{len(result['output'])} output devices found")
+        global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
+        try:
+            with _query_lock:
+                _last_query_input_provisional = False
+                result = _query()
+                input_provisional = _last_query_input_provisional
+                with _cache_lock:
+                    _cache = result
+                    _input_cache_provisional = input_provisional
+                    if not input_provisional and not _input_capture_active():
+                        _verified_input_cache = list(result.get("input", []))
+            print(f"[Audio] {len(result['input'])} input / "
+                  f"{len(result['output'])} output devices found")
+        finally:
+            completed.set()
+
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
+    return completed
 
 
 def list_devices(kind: str, refresh: bool = False) -> list[str]:
     """Device names for 'input' or 'output'. Falls back to a synchronous query
     if the prefetch has not landed yet — correctness over the cache."""
-    global _cache
+    global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
+    capture_busy = kind == "input" and _input_capture_active()
+    if capture_busy:
+        # Keep showing the last genuinely verified choices while the stream is
+        # live. Never expose endpoints from a query whose input probes were skipped.
+        with _cache_lock:
+            return list(_verified_input_cache or [])
     with _cache_lock:
         cached = None if refresh else _cache
+        if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
+            cached = None
     if cached is None:
-        cached = _query()
-        with _cache_lock:
-            _cache = cached
+        with _query_lock:
+            capture_busy = kind == "input" and _input_capture_active()
+            with _cache_lock:
+                cached = None if refresh else _cache
+                if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
+                    cached = None
+            if cached is None:
+                _last_query_input_provisional = False
+                cached = _query()
+                input_provisional = _last_query_input_provisional
+                with _cache_lock:
+                    _cache = cached
+                    _input_cache_provisional = input_provisional
+                    if not input_provisional and not _input_capture_active():
+                        _verified_input_cache = list(cached.get("input", []))
     return list(cached.get(kind, []))
 
 
@@ -369,6 +458,13 @@ def resolve(name: str, kind: str):
     same device — which happens to work, but means the setting quietly refers to
     a different endpoint than the one on screen."""
     wanted = (name or "").strip()
+    if kind == "input":
+        with _query_lock:
+            return _resolve_unlocked(wanted, kind)
+    return _resolve_unlocked(wanted, kind)
+
+
+def _resolve_unlocked(wanted: str, kind: str):
     if not wanted or wanted == DEFAULT_LABEL:
         return None
 
