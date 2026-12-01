@@ -2087,3 +2087,65 @@ def test_mic_supervisor_cancelled_slow_open_retains_ownership_until_driver_finis
     assert len(streams) == 1
     assert streams[0].close_count == 1
     assert streams[0].closed is True
+
+
+def test_mic_supervisor_cancelled_slow_close_waits_for_driver_release() -> None:
+    """A cancelled close remains owned until the driver has released the stream."""
+    streams: list[_TrackedFakeStream] = []
+    close_entered = threading.Event()
+    close_release = threading.Event()
+
+    class _BlockedCloseStream(_TrackedFakeStream):
+        def __exit__(self, *_args):
+            close_entered.set()
+            close_release.wait()
+            return super().__exit__(*_args)
+
+    def make_stream(**kwargs):
+        return _BlockedCloseStream(
+            streams, callback=kwargs["callback"], device=kwargs.get("device")
+        )
+
+    sup = MicrophoneSupervisor(
+        sample_rate=16000,
+        channels=1,
+        blocksize=1024,
+        sd_getter=lambda: SimpleNamespace(InputStream=make_stream),
+        input_device_getter=lambda: "",
+        device_resolver=lambda _name, _kind: None,
+        on_frame=lambda _indata, _loop: None,
+        poll_interval_s=0.02,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(sup.run())
+        for _ in range(100):
+            if streams and streams[0].entered:
+                break
+            await asyncio.sleep(0.01)
+        assert streams and streams[0].entered
+
+        done_event = sup._done_event
+        assert done_event is not None
+        sup.request_stop()
+        assert await asyncio.to_thread(close_entered.wait, 2.0) is True
+        task.cancel()
+
+        try:
+            await asyncio.sleep(3.2)
+            assert not task.done()
+            assert sup.state != MicState.STOPPED
+            assert not done_event.is_set()
+        finally:
+            close_release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert sup.state == MicState.STOPPED
+        assert done_event.is_set()
+
+    asyncio.run(scenario())
+    assert len(streams) == 1
+    assert streams[0].close_count == 1
+    assert streams[0].closed is True
