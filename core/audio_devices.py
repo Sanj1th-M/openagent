@@ -73,6 +73,8 @@ def wait_for_manual_input_test(timeout: float | None = None) -> bool:
 def _manual_input_test_active() -> bool:
     with _manual_test_lock:
         return _manual_input_test_count > 0
+
+
 _unreleased_stream_count = 0
 _unreleased_lock = threading.Lock()
 
