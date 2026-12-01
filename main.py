@@ -2775,6 +2775,8 @@ class JarvisLive:
             input_device_getter=lambda: get_input_device(),
             device_resolver=lambda name, kind: audio_devices.resolve(name, kind),
             device_refresher=lambda kind: audio_devices.list_devices(kind, refresh=True),
+            device_probe_deferred=lambda value: value is audio_devices.INPUT_PROBE_DEFERRED,
+            device_probe_waiter=audio_devices.wait_for_manual_input_test,
             probe_guard_getter=lambda: audio_devices.input_probe_guard(),
             on_frame=_on_frame,
             notify=lambda msg: host.ui.write_log(msg),
@@ -3089,6 +3091,55 @@ class JarvisLive:
                 self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
                 audio_devices.mark_unreleased_stream()
 
+        def _schedule_stream_close(stream):
+            """Own a late stream close on a worker, even during executor shutdown."""
+            if stream is None:
+                return
+            finished = threading.Event()
+
+            def _close_late():
+                try:
+                    with audio_devices.output_probe_guard():
+                        closed = audio_devices.close_stream_safely(stream)
+                    if not closed:
+                        audio_devices.mark_unreleased_stream()
+                except Exception as exc:
+                    self._audio_log.exception_safe("Late speaker stream cleanup failed", exc)
+                    audio_devices.mark_unreleased_stream()
+                finally:
+                    finished.set()
+
+            try:
+                loop.run_in_executor(None, _close_late)
+            except RuntimeError:
+                threading.Thread(
+                    target=_close_late,
+                    name="openagent-late-audio-close",
+                    daemon=True,
+                ).start()
+
+            def _watch_close():
+                if not finished.wait(3.0):
+                    audio_devices.mark_unreleased_stream()
+
+            threading.Thread(
+                target=_watch_close,
+                name="openagent-audio-close-watchdog",
+                daemon=True,
+            ).start()
+
+        def _own_late_open(open_future, extract_stream):
+            """Attach cleanup ownership to a stream returned after cancellation."""
+            def _on_open_done(done):
+                try:
+                    late_stream = extract_stream(done.result())
+                except Exception:
+                    return
+                if late_stream is not None:
+                    _schedule_stream_close(late_stream)
+
+            open_future.add_done_callback(_on_open_done)
+
         open_fut = loop.run_in_executor(None, _open_with_fallback)
         stream = None
         write_fut: asyncio.Future[Any] | None = None
@@ -3104,7 +3155,7 @@ class JarvisLive:
                 except Exception:
                     pass
             else:
-                audio_devices.mark_unreleased_stream()
+                _own_late_open(open_fut, lambda result: result[0])
             raise
         except Exception as _e:
             self._audio_log.exception_safe("Default speaker open failed", _e)
@@ -3137,7 +3188,7 @@ class JarvisLive:
                     except Exception:
                         pass
                 else:
-                    audio_devices.mark_unreleased_stream()
+                    _own_late_open(open_def_fut, lambda result: result)
                 raise
             except Exception as _e2:
                 self._audio_log.exception_safe("Default speaker open failed", _e2)
@@ -3285,8 +3336,8 @@ class JarvisLive:
                         audio_devices.mark_unreleased_stream()
                         self._audio_log.warning("Speaker stream close timed out in driver")
                 except RuntimeError:
-                    _close_spk()
-                self._audio_log.info("Speaker stream closed")
+                    _schedule_stream_close(stream)
+                self._audio_log.info("Speaker stream close scheduled")
 
     # ── Morning briefing ────────────────────────────────────────────────────────
 
