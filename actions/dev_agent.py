@@ -331,17 +331,28 @@ def _open_vscode(project_dir: Path) -> bool:
     return False
 
 def _split_command_args(run_command: str) -> list[str]:
+    if os.name != "nt":
+        return shlex.split(run_command)
+
+    import ctypes
+
+    argc = ctypes.c_int()
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    command_line_to_argv = shell32.CommandLineToArgvW
+    command_line_to_argv.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    command_line_to_argv.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    argv = command_line_to_argv(run_command, ctypes.byref(argc))
+    if not argv:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        parts = shlex.split(run_command, posix=(os.name != "nt"))
-    except ValueError:
-        parts = run_command.split()
-    cleaned: list[str] = []
-    for part in parts:
-        if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
-            cleaned.append(part[1:-1])
-        else:
-            cleaned.append(part)
-    return cleaned
+        return [argv[index] for index in range(argc.value)]
+    finally:
+        local_free(ctypes.cast(argv, ctypes.c_void_p))
 
 
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
