@@ -255,17 +255,24 @@ class MicrophoneSupervisor:
             self._reload_requested = True
         self._wake_supervisor()
 
-    async def stop(self, timeout: float = 3.0) -> None:
-        """Request normal shutdown and await supervisor completion."""
+    async def stop(self, timeout: float = 3.0) -> bool:
+        """Request shutdown; return False if driver ownership outlives the deadline.
+
+        A timed-out stop never detaches an in-flight worker or claims the stream
+        is closed. The caller may abandon waiting and let process shutdown proceed.
+        """
         self.request_stop()
         done_ev = self._done_event
         if self._run_active and done_ev is not None:
             try:
                 await asyncio.wait_for(done_ev.wait(), timeout=max(0.1, float(timeout)))
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-        if not self._run_active:
-            self.emergency_close()
+            except asyncio.TimeoutError:
+                return False
+            except asyncio.CancelledError:
+                raise
+            return done_ev.is_set()
+        self.emergency_close()
+        return True
 
     def emergency_close(self) -> None:
         """Synchronized, idempotent fallback close used only when run() is inactive."""
