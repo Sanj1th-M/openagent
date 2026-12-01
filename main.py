@@ -3365,18 +3365,24 @@ class JarvisLive:
                             audio_devices.release_unreleased_stream()
                             write_stream_reserved = False
                         elif not closed:
+                            if not write_stream_reserved:
+                                audio_devices.mark_unreleased_stream()
                             self._audio_log.warning("Speaker stream cleanup did not complete cleanly")
                     else:
                         self._audio_log.warning("Speaker stream close timed out in driver")
-                        if write_stream_reserved:
-                            def _release_after_close(done) -> None:
-                                try:
-                                    if done.result():
+                        release_reservation = write_stream_reserved
+                        def _release_after_close(done) -> None:
+                            try:
+                                if done.result():
+                                    if release_reservation:
                                         audio_devices.release_unreleased_stream()
-                                except Exception:
-                                    pass
-                            close_fut.add_done_callback(_release_after_close)
-                            write_stream_reserved = False
+                                elif not release_reservation:
+                                    audio_devices.mark_unreleased_stream()
+                            except Exception:
+                                if not release_reservation:
+                                    audio_devices.mark_unreleased_stream()
+                        close_fut.add_done_callback(_release_after_close)
+                        write_stream_reserved = False
                 except RuntimeError:
                     _schedule_stream_close(
                         stream, release_unreleased=write_stream_reserved
