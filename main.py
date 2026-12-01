@@ -87,9 +87,10 @@ def _ensure_project_python(
         )
         return 1
 
-_reexec_rc = _ensure_project_python()
-if _reexec_rc is not None:
-    raise SystemExit(_reexec_rc)
+if __name__ == "__main__":
+    _reexec_rc = _ensure_project_python()
+    if _reexec_rc is not None:
+        raise SystemExit(_reexec_rc)
 
 # ── HTTPS trusts the system's roots AND certifi's ────────────────────────────
 # A Windows store that never fetched a root failed every urllib call to that
@@ -3037,6 +3038,50 @@ class JarvisLive:
                     return None, _e
 
         loop = asyncio.get_running_loop()
+        async def _close_stream_bounded(stream):
+            """Close a stream on a worker, without blocking the asyncio loop."""
+            if stream is None:
+                return
+
+            def _close():
+                with audio_devices.output_probe_guard():
+                    return audio_devices.close_stream_safely(stream)
+
+            finished = threading.Event()
+
+            def _fallback_close():
+                try:
+                    _close()
+                finally:
+                    finished.set()
+
+            try:
+                close_fut = loop.run_in_executor(None, _close)
+            except RuntimeError:
+                # The default executor may already be shutting down. A daemon
+                # worker still keeps a wedged native close off the event loop.
+                threading.Thread(
+                    target=_fallback_close,
+                    name="openagent-audio-close",
+                    daemon=True,
+                ).start()
+                deadline = time.monotonic() + 3.0
+                while not finished.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                if not finished.is_set():
+                    audio_devices.mark_unreleased_stream()
+                return
+
+            try:
+                closed = await asyncio.wait_for(asyncio.shield(close_fut), timeout=3.0)
+                if not closed:
+                    audio_devices.mark_unreleased_stream()
+            except asyncio.TimeoutError:
+                audio_devices.mark_unreleased_stream()
+            except Exception as exc:
+                self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
+                audio_devices.mark_unreleased_stream()
+
         open_fut = loop.run_in_executor(None, _open_with_fallback)
         stream = None
         write_fut: asyncio.Future[Any] | None = None
@@ -3048,8 +3093,7 @@ class JarvisLive:
                 try:
                     maybe_stream, _ = open_fut.result()
                     if maybe_stream is not None:
-                        with audio_devices.output_probe_guard():
-                            audio_devices.close_stream_safely(maybe_stream)
+                        await _close_stream_bounded(maybe_stream)
                 except Exception:
                     pass
             else:
@@ -3082,8 +3126,7 @@ class JarvisLive:
                     try:
                         maybe_stream = open_def_fut.result()
                         if maybe_stream is not None:
-                            with audio_devices.output_probe_guard():
-                                audio_devices.close_stream_safely(maybe_stream)
+                        await _close_stream_bounded(maybe_stream)
                     except Exception:
                         pass
                 else:
