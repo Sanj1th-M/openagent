@@ -549,6 +549,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
         release_open = threading.Event()
         closed_devices: list[Any] = []
         opened_devices: list[Any] = []
+        closed = threading.Event()
 
         class _LateStream:
             latency = 0.05
@@ -561,7 +562,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
                     release_open.wait(timeout=3.0)
 
             def start(self) -> None:
-                if self.device == 7:
+                if self.device == 7 and custom_fails:
                     raise OSError("custom speaker failed")
 
             def stop(self) -> None:
@@ -569,6 +570,7 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
 
             def close(self) -> None:
                 closed_devices.append(self.device)
+                closed.set()
 
         fake_sd = SimpleNamespace(
             RawOutputStream=lambda **kw: _LateStream(kw.get("device"))
@@ -592,19 +594,9 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
             with pytest.raises(asyncio.CancelledError):
                 await task
             release_open.set()
-            assert await asyncio.to_thread(
-                lambda: _wait_until(lambda: bool(closed_devices), timeout=2.0)
-            ) is True
+            assert await asyncio.to_thread(closed.wait, 2.0) is True
 
         return opened_devices, closed_devices
-
-    def _wait_until(predicate: Any, timeout: float) -> bool:
-        deadline = asyncio.get_event_loop_policy().get_event_loop().time() + timeout
-        while asyncio.get_event_loop_policy().get_event_loop().time() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.01)
-        return bool(predicate())
 
     # The custom path returns (stream, error); the fallback path returns stream.
     custom_opened, custom_closed = asyncio.run(_run_late_open(custom_fails=False))
