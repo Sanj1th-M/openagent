@@ -677,22 +677,24 @@ class MicrophoneSupervisor:
             if fut.done():
                 self._inflight_worker = None
 
-    async def _wait_for_inflight_worker(self) -> None:
-        """Retain and await driver ownership until the executor operation finishes.
+    async def _wait_for_inflight_worker(self) -> bool:
+        """Await driver ownership to finish, returning whether cancellation occurred.
 
         Cancelling the coroutine awaiting an executor future cannot stop the
-        synchronous driver call. Repeated cancellation must therefore be
-        deferred while this future is still running.
+        synchronous driver call. Defer cancellation until ownership is released,
+        then let the shutdown caller re-raise it after cleanup.
         """
         inflight = self._inflight_worker
         if inflight is None:
-            return
+            return False
 
+        cancellation_pending = False
         while not inflight.done():
             try:
                 await asyncio.shield(inflight)
             except asyncio.CancelledError:
                 # Keep waiting: the worker owns the driver until it returns.
+                cancellation_pending = True
                 continue
             except Exception:
                 # The future is complete with an exception; ownership is released.
@@ -706,28 +708,37 @@ class MicrophoneSupervisor:
             pass
         if self._inflight_worker is inflight and inflight.done():
             self._inflight_worker = None
+        return cancellation_pending
 
     async def _drain_inflight_and_close_off_loop(self) -> None:
         """Drain driver work and close the stream before reporting shutdown."""
+        cancellation_pending = False
         while True:
-            await self._wait_for_inflight_worker()
+            cancellation_pending |= await self._wait_for_inflight_worker()
 
             # The worker wrapper sets this in its finally block. A completed
             # executor future should imply idle, but retain this guard so that
             # shutdown never reports completion based on a stale future state.
             if not self._worker_idle.is_set():
-                await asyncio.to_thread(self._worker_idle.wait)
+                try:
+                    await asyncio.to_thread(self._worker_idle.wait)
+                except asyncio.CancelledError:
+                    cancellation_pending = True
+                    continue
 
             with self._stream_lock:
                 has_stream = self._stream is not None
             if not has_stream:
+                if cancellation_pending:
+                    raise asyncio.CancelledError
                 return
 
             try:
                 await self._run_in_worker(self._close_current_stream_sync)
             except asyncio.CancelledError:
                 # _run_in_worker has already submitted the close. Keep its
-                # future tracked and finish cleanup before allowing run() to exit.
+                # future tracked and finish cleanup before propagating cancellation.
+                cancellation_pending = True
                 continue
             except Exception:
                 # Submission can fail if the executor is unavailable. The worker
