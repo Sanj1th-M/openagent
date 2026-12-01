@@ -51,6 +51,24 @@ def test_resolve_project_python_prefers_project_venv_over_system_and_cwd(
     ) == str(exes["pythonw"])
 
 
+def test_find_project_venv_python_uses_only_current_platform_layout(
+    tmp_path: Path,
+) -> None:
+    project_dir = tmp_path / "mixed checkout"
+    windows = _make_venv(project_dir, windows=True, with_pythonw=True)
+    linux = project_dir / ".venv" / "bin" / "python"
+    linux.parent.mkdir(parents=True)
+    linux.write_text("", encoding="utf-8")
+
+    with patch.object(runtime_log.platform, "system", return_value="Linux"):
+        assert runtime_log.find_project_venv_python(project_dir) == linux
+        assert runtime_log.find_project_venv_python(project_dir, windowless=True) == linux
+
+    with patch.object(runtime_log.platform, "system", return_value="Windows"):
+        assert runtime_log.find_project_venv_python(project_dir) == windows["python"]
+        assert runtime_log.find_project_venv_python(project_dir, windowless=True) == windows["pythonw"]
+
+
 def test_resolve_project_python_switches_pythonw_and_python_when_inside_venv(
     tmp_path: Path,
 ) -> None:
