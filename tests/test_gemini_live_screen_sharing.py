@@ -472,12 +472,14 @@ def test_session_disconnection_and_sleep_stop_screen_sharing() -> None:
             # Sleep stops sharing
             ok, _ = jarvis.start_screen_sharing(source="ui")
             assert ok is True
+            jarvis._wake_enabled = True
             jarvis._awake = True
             jarvis.sleep(reason="timeout")
             assert jarvis._screen_sharing is False
             assert ui.screen_sharing_states[-1] is False
 
             # Finish stops sharing
+            jarvis._wake_enabled = False
             jarvis._awake = True
             ok2, _ = jarvis.start_screen_sharing(source="ui")
             assert ok2 is True

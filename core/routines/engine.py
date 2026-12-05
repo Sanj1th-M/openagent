@@ -135,13 +135,24 @@ class RoutineEngine:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, daemon=True, name="routines")
-            self._thread.start()
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._stop.clear()
+                self._wake.clear()
+                th = threading.Thread(target=self._loop, daemon=True, name="routines")
+                self._thread = th
+                th.start()
 
-    def shutdown(self) -> None:
+    def shutdown(self, wait: float = 2.0) -> None:
         self._stop.set()
         self._wake.set()
+        with self._lock:
+            th = self._thread
+        if th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=max(0.0, float(wait)))
+        with self._lock:
+            if self._thread is th and (th is None or not th.is_alive()):
+                self._thread = None
 
     def poke(self) -> None:
         """Look again now — the assistant just became able to speak, say."""
@@ -158,13 +169,20 @@ class RoutineEngine:
         self._wake.set()
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.tick()
-            except Exception:
-                traceback.print_exc()
-            self._wake.wait(self._tick)
-            self._wake.clear()
+        try:
+            while not self._stop.is_set():
+                try:
+                    self.tick()
+                except Exception:
+                    traceback.print_exc()
+                if self._stop.is_set():
+                    break
+                self._wake.wait(self._tick)
+                self._wake.clear()
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     # ── the public surface ───────────────────────────────────────────────────
     def list(self) -> list[dict]:
@@ -320,6 +338,8 @@ class RoutineEngine:
         ready = bool(self._host("ready", default=False))
         idle = float(self._host("idle_seconds", default=0.0) or 0.0)
         for r in self.list():
+            if self._stop.is_set():
+                break
             if not r["enabled"]:
                 continue
             t = r["trigger"]["type"]

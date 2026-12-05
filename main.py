@@ -112,7 +112,7 @@ import time
 import json
 import sys
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -196,6 +196,16 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+# 600 × 2400 B (50 ms at 24 kHz 16-bit mono PCM) = 30 s max (~1.37 MiB)
+AUDIO_IN_QUEUE_MAXSIZE = 600
+# 200 × 2048 B (64 ms at 16 kHz 16-bit mono PCM) = 12.8 s max (~400 KiB)
+OUT_QUEUE_MAXSIZE = 200
+# Both dashboard browser capture paths emit 16 kHz mono PCM16: AudioWorklet
+# batches 1,024 samples (2,048 B), while the ScriptProcessor fallback emits
+# 4,096 samples (8,192 B).  Bound each frame to that largest valid client
+# frame and the queue to 30 seconds (960,000 B) regardless of frame count.
+RELAY_AUDIO_FRAME_MAX_BYTES = 8_192
+OUT_QUEUE_MAX_BYTES = int(SEND_SAMPLE_RATE * 30.0) * 2 * CHANNELS
 
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
 # reads as a full-height waveform. Tuned so ordinary speech lands mid-range and
@@ -710,6 +720,8 @@ class JarvisLive:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
+        self._active_tool_calls   = 0
+        self._connected           = False
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
         self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
@@ -746,6 +758,14 @@ class JarvisLive:
         self._ptt_enabled          = False
         self._ptt_held             = False
         self._ptt                  = None    # core.hotkey.PushToTalk
+        self._ptt_lock             = threading.Lock()
+        self._ptt_lifecycle_lock   = threading.Lock()
+        # The PortAudio callback cannot take `_ptt_lock`: it runs on the audio
+        # thread and must not block.  It instead reads this immutable snapshot,
+        # then the voice loop verifies its generation before accepting a queued
+        # frame.  Replacing the tuple is atomic while Python holds the GIL.
+        self._ptt_generation        = 0
+        self._ptt_capture_state     = (False, False, 0)  # enabled, held, generation
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
         # `stream.write()` returns when the buffer accepts the audio, not when the
@@ -874,11 +894,14 @@ class JarvisLive:
         self._wake_detector: WakeWordDetector | None = None
         self._wake_lock        = threading.Lock()
         self._wake_pub_lock    = threading.Lock()
+        self._wake_toggle_lock = threading.Lock()
         self._wake_detector_lock = threading.Lock()
         self._wake_start_lock  = threading.Lock()
+        self._wake_workers_lock = threading.Lock()
         self._wake_seq         = 0
         self._wake_toggle_token = 0
         self._wake_init_thread: threading.Thread | None = None
+        self._wake_worker_threads: set[threading.Thread] = set()
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
 
         # Persistent runtime diagnostics loggers (never raise on log failures).
@@ -887,6 +910,10 @@ class JarvisLive:
         self._gemini_log = runtime_log.get_logger("gemini")
         self._audio_rate_log = runtime_log.RateLimitedLogger(self._audio_log, interval_s=5.0)
         self._out_queue_drops = 0
+        self._out_queue_dropped_bytes = 0
+        self._out_queue_rejected = 0
+        self._out_queue_bytes = 0
+        self._audio_in_queue_drops = 0
         self._shutdown_requested = False
         self._shutdown_event: asyncio.Event | None = None
         self._session_teardown_event: asyncio.Event | None = None
@@ -923,7 +950,10 @@ class JarvisLive:
         # session to talk to.
         if get_push_to_talk_enabled():
             try:
-                self.set_push_to_talk(True)
+                scope = self.set_push_to_talk(True)
+                set_ptt_sc = getattr(self.ui, "set_ptt_shortcut", None)
+                if callable(set_ptt_sc):
+                    set_ptt_sc(scope != "global")
             except Exception as e:
                 print(f"[openagent] ⚠ Push-to-talk unavailable: {e}")
         # UI control surface for the Wake Word settings section.
@@ -932,23 +962,137 @@ class JarvisLive:
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+        self._refresh_wake_ui_buttons()
 
     # ── Wake word: state machine ─────────────────────────────────────────────
+
+    def _lock_ctx(self, attr: str):
+        lock = getattr(self, attr, None)
+        return lock if lock is not None else nullcontext()
+
+    def _wake_snapshot(self) -> tuple[bool, bool, int]:
+        with JarvisLive._lock_ctx(self, "_wake_lock"):
+            return (
+                bool(getattr(self, "_wake_enabled", False)),
+                bool(getattr(self, "_awake", True)),
+                int(getattr(self, "_wake_seq", 0)),
+            )
+
+    def _is_asleep(self) -> bool:
+        enabled, awake, _ = JarvisLive._wake_snapshot(self)
+        return enabled and not awake
+
+    def _note_user_speech(self) -> None:
+        with self._lock_ctx("_wake_lock"):
+            self._last_user_speech = time.monotonic()
+
+    def _refresh_wake_ui_buttons(self) -> None:
+        fn = getattr(self.ui, "refresh_wake_buttons", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _broadcast_dashboard_status(self) -> None:
+        dash = getattr(self, "_dashboard", None)
+        loop = getattr(self, "_loop", None)
+        if dash is None or loop is None or loop.is_closed():
+            return
+        state = (
+            "active"
+            if (getattr(self, "session", None) is not None and not self._is_asleep())
+            else "sleeping"
+        )
+        payload = {"type": "status", "state": state}
+
+        def _schedule() -> None:
+            try:
+                asyncio.create_task(dash.broadcast(payload))
+            except Exception:
+                pass
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _schedule()
+        else:
+            try:
+                loop.call_soon_threadsafe(_schedule)
+            except RuntimeError:
+                pass
 
     def _wake_state(self) -> dict:
         # A loaded, running detector is definitively ready; otherwise fall back
         # to the cheap on-disk model-file check (no Model construction).
-        ready = bool(self._wake_detector and self._wake_detector.ready) or wake_is_ready()
-        return {"enabled": self._wake_enabled, "awake": self._awake, "ready": ready}
+        enabled, awake, _ = self._wake_snapshot()
+        with self._lock_ctx("_wake_detector_lock"):
+            det = getattr(self, "_wake_detector", None)
+            det_ready = bool(det is not None and det.ready)
+        ready = det_ready or wake_is_ready()
+        return {"enabled": enabled, "awake": awake, "ready": ready}
+
+    def _get_wake_start_lock(self) -> threading.Lock:
+        lock = getattr(self, "_wake_start_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._wake_start_lock = lock
+        return lock
+
+    def _get_wake_workers_lock(self) -> threading.Lock:
+        lock = getattr(self, "_wake_workers_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._wake_workers_lock = lock
+        return lock
+
+    def _track_wake_worker(self, thread: threading.Thread) -> None:
+        with self._get_wake_workers_lock():
+            workers = getattr(self, "_wake_worker_threads", None)
+            if workers is None:
+                workers = set()
+                self._wake_worker_threads = workers
+            workers.add(thread)
+
+    def _untrack_wake_worker(self, thread: threading.Thread) -> None:
+        with self._get_wake_workers_lock():
+            workers = getattr(self, "_wake_worker_threads", None)
+            if workers is not None:
+                workers.discard(thread)
+            if getattr(self, "_wake_init_thread", None) is thread:
+                self._wake_init_thread = None
+
+    def _stop_wake_detector_if_disabled_or_shutdown(
+        self, expected_token: int | None = None
+    ) -> None:
+        start_lock = self._get_wake_start_lock()
+        with start_lock:
+            with self._lock_ctx("_wake_lock"):
+                if not getattr(self, "_shutdown_requested", False):
+                    if self._wake_enabled:
+                        return
+                    if (
+                        expected_token is not None
+                        and getattr(self, "_wake_toggle_token", 0) != expected_token
+                    ):
+                        return
+            with self._lock_ctx("_wake_detector_lock"):
+                det = getattr(self, "_wake_detector", None)
+            if det is not None:
+                try:
+                    det.stop()
+                except Exception as e:
+                    self._rlog.exception_safe(
+                        "Wake detector stop failed", e, level=logging.WARNING
+                    )
 
     def _ensure_wake_detector(self) -> bool:
         """Load the detector once (model loads on first start). Idempotent."""
         if getattr(self, "_shutdown_requested", False):
             return False
-        start_lock = getattr(self, "_wake_start_lock", None)
-        if start_lock is None:
-            start_lock = threading.Lock()
-            self._wake_start_lock = start_lock
+        start_lock = self._get_wake_start_lock()
         with start_lock:
             if getattr(self, "_shutdown_requested", False):
                 return False
@@ -980,15 +1124,22 @@ class JarvisLive:
 
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Jarvis' is heard."""
+        with self._lock_ctx("_wake_lock"):
+            was_awake = bool(self._awake)
         self._rlog.info(
-            f"Wake-word activation callback (was_awake={self._awake}, "
+            f"Wake-word activation callback (was_awake={was_awake}, "
             f"thread={threading.current_thread().name})"
         )
-        self.wake(reason="wake word")
+        self.wake(reason="wake word", require_enabled=True)
 
     def _is_wake_seq_current(self, seq: int, expected_awake: bool) -> bool:
-        with self._wake_lock:
+        with self._lock_ctx("_wake_lock"):
             return self._wake_seq == seq and self._awake == expected_awake
+
+    def _emit_ui_state_respecting_mute(self, state: str) -> None:
+        if getattr(self.ui, "muted", False) and not hasattr(self.ui, "_win"):
+            return
+        self.ui.set_state(state)
 
     def _publish_wake_ui(
         self,
@@ -998,138 +1149,350 @@ class JarvisLive:
         log_msg: str | None = None,
     ) -> bool:
         """Publish wake/sleep UI updates only if ``seq`` was not superseded."""
-        with self._wake_pub_lock:
+        if getattr(self, "_shutdown_requested", False):
+            return False
+        with self._lock_ctx("_wake_pub_lock"):
+            if getattr(self, "_shutdown_requested", False):
+                return False
             if not self._is_wake_seq_current(seq, expected_awake):
                 return False
             if state is not None:
-                self.ui.set_state(state)
+                self._emit_ui_state_respecting_mute(state)
             if log_msg is not None:
                 self.ui.write_log(log_msg)
             return True
 
-    def wake(self, reason: str = "wake word") -> None:
-        with self._wake_lock:
+    def _sync_ui_state(
+        self,
+        *,
+        expected_seq: int | None = None,
+        expected_awake: bool | None = None,
+        log_msg: str | None = None,
+        force_state: str | None = None,
+        on_published: Any = None,
+    ) -> bool:
+        """Compute and publish authoritative HUD state under strict lock ordering."""
+        if getattr(self, "_shutdown_requested", False):
+            return False
+        with self._lock_ctx("_wake_pub_lock"):
+            if getattr(self, "_shutdown_requested", False):
+                return False
+            with self._lock_ctx("_wake_lock"):
+                enabled = bool(getattr(self, "_wake_enabled", False))
+                awake = bool(getattr(self, "_awake", True))
+                seq = int(getattr(self, "_wake_seq", 0))
+                if expected_seq is not None and seq != expected_seq:
+                    return False
+                if expected_awake is not None and awake != expected_awake:
+                    return False
+                asleep = enabled and not awake
+                with self._lock_ctx("_speaking_lock"):
+                    speaking = bool(getattr(self, "_is_speaking", False))
+                    active_tools = int(getattr(self, "_active_tool_calls", 0))
+            if asleep:
+                state = "SLEEPING"
+            elif force_state is not None:
+                state = force_state
+            elif speaking:
+                state = "SPEAKING"
+            elif active_tools > 0:
+                state = "THINKING"
+            else:
+                state = "LISTENING"
+            self._emit_ui_state_respecting_mute(state)
+            if log_msg is not None:
+                self.ui.write_log(log_msg)
+            if callable(on_published):
+                on_published()
+            return True
+
+    def _on_sleep_loop_cleanup(self, seq: int) -> None:
+        """Drain queued playback audio and reset local pipeline mic buffer on sleep."""
+        def _do_cleanup() -> None:
+            if not self._is_wake_seq_current(seq, False):
+                return
+            q = getattr(self, "audio_in_queue", None)
+            if q is not None:
+                while True:
+                    try:
+                        q.get_nowait()
+                    except Exception:
+                        break
+            self._drain_out_queue(detach=False)
+            self._drain_dashboard_phone_audio()
+            eng = getattr(self, "_engine", None)
+            reset_buf = getattr(eng, "reset_input_buffer", None) if eng is not None else None
+            if callable(reset_buf):
+                try:
+                    reset_buf()
+                except Exception:
+                    pass
+
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _do_cleanup()
+            else:
+                try:
+                    loop.call_soon_threadsafe(_do_cleanup)
+                except RuntimeError:
+                    _do_cleanup()
+        else:
+            _do_cleanup()
+
+    def wake(self, reason: str = "wake word", *, require_enabled: bool = False) -> bool:
+        with self._lock_ctx("_wake_lock"):
+            if require_enabled and not self._wake_enabled:
+                self._rlog.debug(f"wake() ignored — wake word disabled (reason={reason})")
+                return False
             if self._awake:
                 self._rlog.debug(f"wake() ignored — already awake (reason={reason})")
-                return
+                return False
             self._awake = True
             self._wake_seq += 1
             seq = self._wake_seq
             self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
         self._rlog.info(f"State transition: SLEEPING -> AWAKE (reason={reason})")
-        self._publish_wake_ui(
-            seq,
-            True,
-            None if self.ui.muted else "LISTENING",
-            f"SYS: Awake — {reason}.",
+        self._sync_ui_state(
+            expected_seq=seq,
+            expected_awake=True,
+            log_msg=f"SYS: Awake — {reason}.",
         )
+        self._refresh_wake_ui_buttons()
+        self._broadcast_dashboard_status()
+        return True
 
-    def sleep(self, reason: str = "timeout", token: int | None = None) -> None:
-        with self._wake_lock:
-            if token is not None and not (
-                self._wake_enabled
-                and getattr(self, "_wake_toggle_token", 0) == token
-            ):
-                return
+    def sleep(
+        self,
+        reason: str = "timeout",
+        token: int | None = None,
+        *,
+        require_idle_s: float | None = None,
+    ) -> bool:
+        with self._lock_ctx("_wake_lock"):
+            if not self._wake_enabled:
+                self._rlog.debug(f"sleep() ignored — wake word disabled (reason={reason})")
+                return False
+            if token is not None and getattr(self, "_wake_toggle_token", 0) != token:
+                return False
+            if require_idle_s is not None:
+                if getattr(self, "_ptt_held", False):
+                    return False
+                if getattr(self, "session", None) is None:
+                    return False
+                with self._lock_ctx("_speaking_lock"):
+                    if getattr(self, "_is_speaking", False):
+                        return False
+                    if getattr(self, "_active_tool_calls", 0) > 0:
+                        return False
+                if (time.monotonic() - getattr(self, "_last_user_speech", 0.0)) <= require_idle_s:
+                    return False
             if not self._awake:
                 self._rlog.debug(f"sleep() ignored — already asleep (reason={reason})")
-                return
+                return False
             self._awake = False
             self._wake_seq += 1
             seq = self._wake_seq
-        self.stop_screen_sharing(reason="assistant asleep")
-        detector = getattr(self, "_wake_detector", None)
-        if detector is not None:
+        # Any microphone callback captured before sleep must not be delivered
+        # after the microphone path has been drained below.
+        with self._lock_ctx("_ptt_lock"):
+            self._advance_ptt_generation_locked()
+        if self._is_wake_seq_current(seq, False):
+            self.stop_screen_sharing(reason="assistant asleep")
+        with self._lock_ctx("_wake_detector_lock"):
+            detector = getattr(self, "_wake_detector", None)
+        if detector is not None and self._is_wake_seq_current(seq, False):
             detector.reset()        # nothing heard before sleeping may wake it again
         self._rlog.info(f"State transition: AWAKE -> SLEEPING (reason={reason})")
-        self.set_speaking(False)
-        self._publish_wake_ui(
-            seq,
-            False,
-            "SLEEPING",
-            f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.",
+        self._on_sleep_loop_cleanup(seq)
+        if self._is_wake_seq_current(seq, False):
+            self.set_speaking(False, sync_ui=False)
+        self._sync_ui_state(
+            expected_seq=seq,
+            expected_awake=False,
+            log_msg=f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.",
         )
+        self._refresh_wake_ui_buttons()
+        self._broadcast_dashboard_status()
+        return True
 
     async def _run_sleep_watch(self) -> None:
         """Auto-sleep after the configured silence window (wake-word mode only)."""
+        shutdown_ev = getattr(self, "_shutdown_event", None)
         while True:
+            if shutdown_ev is not None and shutdown_ev.is_set():
+                return
             await asyncio.sleep(5)
-            if not self._wake_enabled or not self._awake:
-                continue
-            # Asleep with no detector running is asleep for good.
-            if not (self._wake_detector and self._wake_detector.ready):
-                continue
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if speaking:
-                continue
-            if (time.monotonic() - self._last_user_speech) > self._wake_sleep_timeout:
-                self.sleep(reason="no speech for 2 minutes")
+            if shutdown_ev is not None and shutdown_ev.is_set():
+                return
+            try:
+                if getattr(self, "session", None) is None:
+                    continue
+                if getattr(self, "_ptt_held", False):
+                    continue
+                with self._lock_ctx("_wake_lock"):
+                    if not self._wake_enabled or not self._awake:
+                        continue
+                    last_speech = self._last_user_speech
+                with self._lock_ctx("_wake_detector_lock"):
+                    det = getattr(self, "_wake_detector", None)
+                    det_ready = bool(det is not None and det.ready)
+                if not det_ready:
+                    continue
+                with self._lock_ctx("_speaking_lock"):
+                    if self._is_speaking or getattr(self, "_active_tool_calls", 0) > 0:
+                        continue
+                if (time.monotonic() - last_speech) > self._wake_sleep_timeout:
+                    self.sleep(
+                        reason="no speech for 2 minutes",
+                        require_idle_s=self._wake_sleep_timeout,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._rlog.exception_safe("Sleep watch error", e, level=logging.WARNING)
 
     # ── Wake word: UI callbacks (called from the Qt thread) ──────────────────
 
     def _enable_wake_from_ui_worker(self, token: int) -> None:
         """Start wake-word detector off the Qt thread and sleep if still enabled."""
-        ok = self._ensure_wake_detector()
-        if getattr(self, "_shutdown_requested", False):
-            return
-        with self._wake_lock:
-            still_current = (
-                self._wake_enabled
-                and getattr(self, "_wake_toggle_token", 0) == token
-            )
-        if not still_current:
-            return
-        if not ok:
-            self.ui.write_log(
-                "SYS: Wake word is on, but the detector could not start — listening normally."
-            )
-            return
-        self.sleep(reason="wake word enabled", token=token)
+        current = threading.current_thread()
+        try:
+            ok = self._ensure_wake_detector()
+            if getattr(self, "_shutdown_requested", False):
+                if ok:
+                    self._stop_wake_detector_if_disabled_or_shutdown(expected_token=None)
+                return
+            with self._lock_ctx("_wake_lock"):
+                still_current = (
+                    self._wake_enabled
+                    and getattr(self, "_wake_toggle_token", 0) == token
+                )
+            if not still_current:
+                if ok:
+                    self._stop_wake_detector_if_disabled_or_shutdown(expected_token=None)
+                self._refresh_wake_ui_buttons()
+                return
+            if not ok:
+                self.ui.write_log(
+                    "SYS: Wake word is on, but the detector could not start — listening normally."
+                )
+                self._refresh_wake_ui_buttons()
+                return
+            self.sleep(reason="wake word enabled", token=token)
+        finally:
+            self._untrack_wake_worker(current)
+
+    def _disable_wake_from_ui_worker(self, token: int) -> None:
+        """Stop wake-word detector off the Qt thread when wake word is disabled."""
+        current = threading.current_thread()
+        try:
+            self._stop_wake_detector_if_disabled_or_shutdown(expected_token=token)
+        finally:
+            self._untrack_wake_worker(current)
 
     def _ui_wake_toggle(self, enable: bool) -> str:
         """Enable/disable wake word from the settings UI. Returns a status token:
         'enabled' | 'disabled' | 'need_download'."""
-        if enable:
-            if not wake_is_ready():
-                return "need_download"
-            with self._wake_lock:
-                self._wake_enabled = True
-                self._wake_toggle_token = getattr(self, "_wake_toggle_token", 0) + 1
-                token = self._wake_toggle_token
-            save_wake_word_enabled(True)
-            with self._wake_detector_lock:
-                det = self._wake_detector
-                already_ready = bool(det is not None and det.ready)
-            if already_ready:
-                self.sleep(reason="wake word enabled")
+        with self._lock_ctx("_wake_toggle_lock"):
+            if getattr(self, "_shutdown_requested", False):
+                return "disabled"
+            if enable:
+                if not wake_is_ready():
+                    return "need_download"
+                with self._lock_ctx("_wake_lock"):
+                    self._wake_enabled = True
+                    self._wake_toggle_token = getattr(self, "_wake_toggle_token", 0) + 1
+                    token = self._wake_toggle_token
+                try:
+                    save_wake_word_enabled(True)
+                except (OSError, PermissionError) as e:
+                    self._rlog.exception_safe(
+                        "Failed to save wake-word setting", e, level=logging.WARNING
+                    )
+                    self.ui.write_log(
+                        "SYS: Could not save wake-word setting (config is read-only)."
+                    )
+                with self._lock_ctx("_wake_detector_lock"):
+                    det = self._wake_detector
+                    already_ready = bool(det is not None and det.ready)
+                if already_ready:
+                    self.sleep(reason="wake word enabled", token=token)
+                    self._refresh_wake_ui_buttons()
+                    return "enabled"
+                # Never block the Qt thread while ONNX / openwakeword initializes.
+                t = threading.Thread(
+                    target=self._enable_wake_from_ui_worker,
+                    args=(token,),
+                    name="jarvis-wake-init",
+                    daemon=True,
+                )
+                self._track_wake_worker(t)
+                with self._get_wake_workers_lock():
+                    self._wake_init_thread = t
+                try:
+                    t.start()
+                except Exception:
+                    self._untrack_wake_worker(t)
+                    raise
+                self._refresh_wake_ui_buttons()
                 return "enabled"
-            # Never block the Qt thread while ONNX / openwakeword initializes.
-            t = threading.Thread(
-                target=self._enable_wake_from_ui_worker,
-                args=(token,),
-                name="jarvis-wake-init",
-                daemon=True,
-            )
-            self._wake_init_thread = t
-            t.start()
-            return "enabled"
-        else:
-            with self._wake_lock:
-                self._wake_enabled = False
-                self._wake_toggle_token = getattr(self, "_wake_toggle_token", 0) + 1
-            save_wake_word_enabled(False)
-            self.wake(reason="wake word disabled")
-            return "disabled"
+            else:
+                with self._lock_ctx("_wake_lock"):
+                    self._wake_enabled = False
+                    self._wake_toggle_token = getattr(self, "_wake_toggle_token", 0) + 1
+                    token = self._wake_toggle_token
+                try:
+                    save_wake_word_enabled(False)
+                except (OSError, PermissionError) as e:
+                    self._rlog.exception_safe(
+                        "Failed to save wake-word setting", e, level=logging.WARNING
+                    )
+                    self.ui.write_log(
+                        "SYS: Could not save wake-word setting (config is read-only)."
+                    )
+                self.wake(reason="wake word disabled")
+                self._refresh_wake_ui_buttons()
+                with self._lock_ctx("_wake_detector_lock"):
+                    has_det = getattr(self, "_wake_detector", None) is not None
+                if has_det:
+                    t_stop = threading.Thread(
+                        target=self._disable_wake_from_ui_worker,
+                        args=(token,),
+                        name="jarvis-wake-stop",
+                        daemon=True,
+                    )
+                    self._track_wake_worker(t_stop)
+                    try:
+                        t_stop.start()
+                    except Exception:
+                        self._untrack_wake_worker(t_stop)
+                        raise
+                return "disabled"
 
     def _ui_wake_manual(self) -> None:
         """Manual sleep/wake button in the UI."""
-        if not self._wake_enabled:
+        with self._lock_ctx("_wake_lock"):
+            enabled = bool(self._wake_enabled)
+            awake = bool(self._awake)
+        if not enabled:
             return
-        if self._awake:
+        if awake:
+            with self._lock_ctx("_wake_detector_lock"):
+                det = getattr(self, "_wake_detector", None)
+                det_ready = bool(det is not None and det.ready)
+            if not det_ready:
+                self.ui.write_log(
+                    "SYS: Wake word detector is not ready yet — staying awake."
+                )
+                return
             self.sleep(reason="you tapped sleep")
         else:
-            self.wake(reason="you tapped wake")
+            self.wake(reason="you tapped wake", require_enabled=True)
 
     def _ui_wake_install(self) -> tuple[bool, str]:
         """Download openwakeword + the model (runs in a UI worker thread)."""
@@ -1257,25 +1620,108 @@ class JarvisLive:
         except Exception as e:
             print(f"[JARVIS] session summary not saved on exit: {e!r}")
 
+    def _drain_audio_in_queue(self) -> None:
+        q = getattr(self, "audio_in_queue", None)
+        self.audio_in_queue = None
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                except Exception:
+                    break
+        self._play_cursor = 0.0
+        vis = getattr(self, "_visemes", None)
+        if vis is not None:
+            try:
+                vis.reset()
+            except Exception:
+                pass
+
+    def _drain_out_queue(self, *, detach: bool = True) -> None:
+        q = getattr(self, "out_queue", None)
+        if detach:
+            self.out_queue = None
+        if q is not None:
+            while True:
+                try:
+                    item = q.get_nowait()
+                    self._out_queue_bytes = max(
+                        0,
+                        getattr(self, "_out_queue_bytes", 0)
+                        - JarvisLive._audio_payload_bytes(item),
+                    )
+                except Exception:
+                    break
+
+    def _drain_dashboard_phone_audio(self) -> None:
+        dash = getattr(self, "_dashboard", None)
+        if dash is None:
+            return
+        drain_fn = getattr(dash, "drain_phone_audio", None)
+        if callable(drain_fn):
+            try:
+                drain_fn()
+            except Exception:
+                pass
+
     def _stop_wake_and_ptt(self) -> None:
         """Stop the wake-word detector thread and push-to-talk watcher cleanly."""
-        lock = getattr(self, "_wake_detector_lock", None)
-        if lock is not None:
-            with lock:
+        self._shutdown_requested = True
+        with self._get_wake_workers_lock():
+            workers = list(getattr(self, "_wake_worker_threads", ()) or ())
+            init_t = getattr(self, "_wake_init_thread", None)
+            if init_t is not None and init_t not in workers:
+                workers.append(init_t)
+        current = threading.current_thread()
+        deadline = time.monotonic() + 2.5
+        for worker in workers:
+            if worker is current or not worker.is_alive():
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            try:
+                worker.join(timeout=rem)
+            except Exception:
+                pass
+
+        start_lock = getattr(self, "_wake_start_lock", None)
+        acquired = False
+        if start_lock is not None:
+            try:
+                acquired = bool(start_lock.acquire(timeout=2.0))
+            except TypeError:
+                acquired = bool(start_lock.acquire())
+        try:
+            with self._lock_ctx("_wake_detector_lock"):
                 det = getattr(self, "_wake_detector", None)
-        else:
-            det = getattr(self, "_wake_detector", None)
-        if det is not None:
-            try:
-                det.stop()
-            except Exception as e:
-                self._rlog.exception_safe("Wake detector stop failed", e, level=logging.WARNING)
-        ptt = getattr(self, "_ptt", None)
-        if ptt is not None:
-            try:
-                ptt.stop()
-            except Exception as e:
-                self._rlog.exception_safe("Push-to-talk stop failed", e, level=logging.WARNING)
+            if det is not None:
+                try:
+                    det.stop()
+                except Exception as e:
+                    self._rlog.exception_safe(
+                        "Wake detector stop failed", e, level=logging.WARNING
+                    )
+        finally:
+            if acquired and start_lock is not None:
+                start_lock.release()
+
+        with self._lock_ctx("_ptt_lifecycle_lock"):
+            with self._lock_ctx("_ptt_lock"):
+                ptt = getattr(self, "_ptt", None)
+                self._ptt_enabled = False
+                self._ptt_held = False
+                self._advance_ptt_generation_locked()
+            if ptt is not None:
+                try:
+                    try:
+                        ptt.stop(notify=False)
+                    except TypeError:
+                        ptt.stop()
+                except Exception as e:
+                    self._rlog.exception_safe(
+                        "Push-to-talk stop failed", e, level=logging.WARNING
+                    )
 
     async def _cleanup_runtime_tasks(self, skip_task: asyncio.Task | None = None) -> None:
         """Stop independent mic supervision, background tasks, and wake/PTT workers."""
@@ -1285,6 +1731,7 @@ class JarvisLive:
         sleep_task = getattr(self, "_sleep_watch_task", None)
         summary_task = getattr(self, "_summary_task", None)
         shutdown_owner = getattr(self, "_shutdown_owner_task", None)
+        shutdown_task = getattr(self, "_shutdown_task", None)
         bg_tasks = list(getattr(self, "_bg_tasks", ()) or ())
         mic_stopped = True
         try:
@@ -1323,6 +1770,7 @@ class JarvisLive:
                 and t is not current
                 and t is not summary_task
                 and t is not shutdown_owner
+                and t is not shutdown_task
                 and not t.done()
             ]
             for t in cancel_bg:
@@ -1333,6 +1781,9 @@ class JarvisLive:
             if mic_task is None or mic_task.done():
                 self._mic_task = None
             self._sleep_watch_task = None
+            self._drain_audio_in_queue()
+            self._drain_out_queue(detach=True)
+            self._drain_dashboard_phone_audio()
             if sup is not None and not getattr(sup, "_run_active", False):
                 sup.emergency_close()
             if getattr(self, "_probe_check_registered", False) and (
@@ -1434,6 +1885,7 @@ class JarvisLive:
                 else:
                     if ev is not None:
                         ev.set()
+                    self._keep_task(loop.create_task(self._cleanup_runtime_tasks()))
                     if len(getattr(self, "_session_log", ())) >= 3:
                         self._keep_task(loop.create_task(self._wrap_up()))
             else:
@@ -1460,6 +1912,8 @@ class JarvisLive:
                     self._rlog.exception_safe("Session wrap-up cut short", e, level=logging.WARNING)
         if sup is not None:
             sup.emergency_close()
+            if sup.is_capture_busy() or getattr(sup, "_run_active", False):
+                audio_devices.mark_unreleased_stream()
         if getattr(self, "_probe_check_registered", False) and (
             sup is None or not sup.is_capture_busy()
         ):
@@ -1475,18 +1929,20 @@ class JarvisLive:
     # plugin's speech does.
 
     def _routine_ready(self) -> bool:
+        if getattr(self, "_shutdown_requested", False):
+            return False
         if not getattr(self, "session", None) or not getattr(self, "_loop", None):
             return False
-        if not getattr(self, "_awake", False):
+        if self._is_asleep():
             return False
-        lock = getattr(self, "_speaking_lock", None)
-        if lock is not None:
-            with lock:
-                if self._is_speaking:
-                    return False
+        with self._lock_ctx("_speaking_lock"):
+            if self._is_speaking or getattr(self, "_active_tool_calls", 0) > 0:
+                return False
         return True
 
     def _routine_say(self, text: str) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
         self.plugin_say(
             "[REMINDER — the user asked earlier to be reminded of this now]\n"
             f"{text}\n"
@@ -1494,6 +1950,8 @@ class JarvisLive:
         )
 
     def _routine_builtin(self, name: str, options: dict) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
         loop = getattr(self, "_loop", None)
         if not loop or not self.session:
             raise RuntimeError("the assistant is not connected")
@@ -1734,9 +2192,10 @@ class JarvisLive:
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Jarvis" or the WAKE NOW button.
-        if self._wake_enabled and not self._awake:
+        if self._is_asleep():
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        self._note_user_speech()
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1749,8 +2208,8 @@ class JarvisLive:
         """True while the speakers may still be finishing our last sentence."""
         return time.monotonic() < self._tail_until
 
-    def set_speaking(self, value: bool):
-        with self._speaking_lock:
+    def set_speaking(self, value: bool, *, sync_ui: bool = True):
+        with self._lock_ctx("_speaking_lock"):
             self._is_speaking = value
         if value:
             self._tail_until = 0.0
@@ -1765,121 +2224,210 @@ class JarvisLive:
             # still needs it to recognise our own voice. It is dropped when the
             # tail expires. What the guard learned about the room always stays.
             self._out_level = 0.0
-        if value:
-            self.ui.set_state("SPEAKING")
-        elif not self.ui.muted:
-            def _maybe_set_listening() -> None:
-                with self._wake_lock:
-                    asleep = bool(self._wake_enabled and not self._awake)
-                if not asleep:
-                    self.ui.set_state("LISTENING")
-
-            pub_lock = getattr(self, "_wake_pub_lock", None)
-            if pub_lock is not None:
-                with pub_lock:
-                    _maybe_set_listening()
-            else:
-                _maybe_set_listening()
+        if sync_ui:
+            self._sync_ui_state()
 
     def set_push_to_talk(self, enabled: bool) -> str:
         """Turn hold-to-talk on or off. Returns the scope actually achieved."""
         from core.hotkey import PushToTalk
 
-        self._ptt_enabled = bool(enabled)
-        self._ptt_held = False
-        if not enabled:
-            if self._ptt is not None:
-                self._ptt.stop()
-                self._ptt = None
-            return "off"
-
-        if self._ptt is None:
-            self._ptt = PushToTalk(self._on_ptt)
-        scope = self._ptt.start()
-        # A window-scoped chord is a real limitation, not a detail — say it once
-        # in the log so nobody wonders why it does nothing while another app is
-        # focused. Reporting it must never be able to undo the thing it reports.
-        try:
-            self.ui.write_log(
-                f"SYS: Push-to-talk on — hold {self._ptt.label}"
-                + ("." if scope == "global"
-                   else " (works while this window is focused)."))
-        except Exception:
-            pass
+        enabled = bool(enabled)
+        label = ""
+        with self._lock_ctx("_ptt_lifecycle_lock"):
+            with self._lock_ctx("_ptt_lock"):
+                self._ptt_enabled = enabled
+                self._ptt_held = False
+                self._advance_ptt_generation_locked()
+                if not enabled:
+                    ptt_obj = self._ptt
+                    self._ptt = None
+                else:
+                    if self._ptt is None:
+                        self._ptt = PushToTalk(self._on_ptt)
+                    ptt_obj = self._ptt
+            if not enabled:
+                if ptt_obj is not None:
+                    ptt_obj.stop()
+                scope = "off"
+            else:
+                scope = ptt_obj.start()
+                label = ptt_obj.label
+        eng = getattr(self, "_engine", None)
+        loop = getattr(self, "_loop", None)
+        if eng is not None and loop is not None and not loop.is_closed():
+            set_auto_turn = getattr(eng, "set_auto_turn", None)
+            if callable(set_auto_turn):
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    set_auto_turn(not enabled)
+                else:
+                    try:
+                        loop.call_soon_threadsafe(set_auto_turn, not enabled)
+                    except RuntimeError:
+                        pass
+            else:
+                eng.auto_turn = not enabled
+        if enabled:
+            # A window-scoped chord is a real limitation, not a detail — say it once
+            # in the log so nobody wonders why it does nothing while another app is
+            # focused. Reporting it must never be able to undo the thing it reports.
+            try:
+                self.ui.write_log(
+                    f"SYS: Push-to-talk on — hold {label}"
+                    + ("." if scope == "global"
+                       else " (works while this window is focused)."))
+            except Exception:
+                pass
+        self._sync_ui_state()
         return scope
+
+    def _advance_ptt_generation_locked(self) -> int:
+        """Publish one atomic capture-state snapshot while `_ptt_lock` is held."""
+        generation = int(getattr(self, "_ptt_generation", 0)) + 1
+        self._ptt_generation = generation
+        self._ptt_capture_state = (
+            bool(getattr(self, "_ptt_enabled", False)),
+            bool(getattr(self, "_ptt_held", False)),
+            generation,
+        )
+        return generation
 
     def _on_ptt(self, held: bool) -> None:
         """Chord pressed or released — may arrive on the hotkey thread."""
-        self._ptt_held = held
+        held = bool(held)
+        if getattr(self, "_shutdown_requested", False):
+            return
+        with self._lock_ctx("_ptt_lock"):
+            if (
+                getattr(self, "_shutdown_requested", False)
+                or not getattr(self, "_ptt_enabled", False)
+            ):
+                return
+            self._ptt_held = held
+            self._advance_ptt_generation_locked()
+            self._note_user_speech()
         if held:
+            if getattr(self, "_shutdown_requested", False):
+                return
             # Holding the key is also a way to wake it, so push-to-talk works
             # without having to say the wake word first.
-            woke = False
-            with self._wake_lock:
-                if self._wake_enabled and not self._awake:
-                    self._awake = True
-                    self._last_user_speech = time.monotonic()
-                    woke = True
-            if woke:
-                self._rlog.info("State transition: SLEEPING -> AWAKE (reason=push-to-talk)")
+            self.wake(reason="push-to-talk", require_enabled=True)
         # Releasing the key ends the turn. On Live the server works that out from
         # the audio; a local pipeline has no server, so the release IS the
         # signal — which is also why it is the more reliable of the two ways to
         # talk to one. Scheduled onto the loop because this may arrive on the
         # hotkey thread.
-        if not held and self._engine is not None and self._loop is not None:
+        if (
+            not held
+            and not getattr(self, "_shutdown_requested", False)
+            and self._engine is not None
+            and self._loop is not None
+        ):
+            eng = self._engine
+            loop = self._loop
+
+            async def _flush_ptt_turn() -> None:
+                if getattr(self, "_shutdown_requested", False):
+                    return
+                q = getattr(self, "out_queue", None)
+                sess = getattr(self, "session", None)
+                if q is not None and sess is eng:
+                    while not q.empty():
+                        try:
+                            msg = q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        self._out_queue_bytes = max(
+                            0,
+                            getattr(self, "_out_queue_bytes", 0)
+                            - self._audio_payload_bytes(msg),
+                        )
+                        payload = (
+                            types.Blob(
+                                data=msg["data"],
+                                mime_type=msg.get("mime_type", "audio/pcm"),
+                            )
+                            if types is not None
+                            else msg
+                        )
+                        lock = getattr(self, "_realtime_send_lock", None)
+                        if lock is not None:
+                            async with lock:
+                                if self.session is sess:
+                                    await sess.send_realtime_input(audio=payload)
+                        else:
+                            await sess.send_realtime_input(audio=payload)
+                await eng.flush_microphone(SEND_SAMPLE_RATE)
+
             try:
-                asyncio.run_coroutine_threadsafe(
-                    self._engine.flush_microphone(SEND_SAMPLE_RATE), self._loop)
+                if not getattr(self, "_shutdown_requested", False):
+                    asyncio.run_coroutine_threadsafe(_flush_ptt_turn(), loop)
             except Exception as e:
                 print(f"[JARVIS] PTT flush failed: {e}")
-        try:
-            if held:
-                state = "LISTENING"
-            else:
-                # Releasing the key does NOT mean the assistant went to sleep.
-                #
-                # This used to paint SLEEPING unconditionally, and SLEEPING in
-                # this app means one specific thing — the wake-word gate is
-                # closed, the lids are down, nothing is being listened to at all.
-                # With push-to-talk on, every key release asserted that, so
-                # tapping WAKE NOW appeared to do nothing: the assistant really
-                # did wake, and the next release immediately painted it asleep
-                # again. Two different ideas were sharing one state.
-                state = ("SLEEPING" if (self._wake_enabled and not self._awake)
-                         else "LISTENING")
-            self.ui.set_state(state)
-        except Exception:
-            pass
+        if not getattr(self, "_shutdown_requested", False):
+            self._sync_ui_state()
 
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
-        q = self.audio_in_queue
-        if q:
-            drained = 0
-            while True:
+        # This marks a capture boundary before the voice-loop drain runs, so a
+        # PortAudio callback already scheduled on that loop cannot refill it.
+        with self._lock_ctx("_ptt_lock"):
+            self._advance_ptt_generation_locked()
+
+        def _interrupt_on_loop() -> None:
+            q = getattr(self, "audio_in_queue", None)
+            if q is not None:
+                drained = 0
+                while True:
+                    try:
+                        q.get_nowait()
+                        drained += 1
+                    except Exception:
+                        break
+                if drained:
+                    print(f"[JARVIS] ✋ Interrupted — {drained} audio chunks discarded")
+            # _visemes and _play_cursor are owned by _receive_audio/_play_audio on self._loop.
+            vis = getattr(self, "_visemes", None)
+            if vis is not None:
                 try:
-                    q.get_nowait()
-                    drained += 1
+                    vis.reset()
                 except Exception:
-                    break
-            if drained:
-                print(f"[JARVIS] ✋ Interrupted — {drained} audio chunks discarded")
-        self.set_speaking(False)
-        # The words we were about to mouth are never going to be spoken now.
-        self._visemes.reset()
-        self._play_cursor = 0.0     # next batch starts a fresh timeline
-        if self._turn_done_event:
-            self._turn_done_event.clear()
-        # Draining the queue stops the speakers, but a local engine is still
-        # generating the rest of the answer and would keep filling it back up.
-        # Live has nothing to cancel here — the server stops on its own.
-        if self._engine is not None:
+                    pass
+            self._play_cursor = 0.0     # next batch starts a fresh timeline
+            ev = getattr(self, "_turn_done_event", None)
+            if ev is not None:
+                ev.clear()
+            # Draining the queue stops the speakers, but a local engine is still
+            # generating the rest of the answer and would keep filling it back up.
+            # EnginePipeline.interrupt() cancels self._gen (an asyncio.Task), so it
+            # must run on self._loop. Live has nothing to cancel here — the server
+            # stops on its own.
+            eng = getattr(self, "_engine", None)
+            if eng is not None:
+                try:
+                    eng.interrupt()
+                except Exception:
+                    pass
+
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed():
             try:
-                self._engine.interrupt()
-            except Exception:
-                pass
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _interrupt_on_loop()
+            else:
+                try:
+                    loop.call_soon_threadsafe(_interrupt_on_loop)
+                except RuntimeError:
+                    pass
+
+        self.set_speaking(False)
         self.ui.write_log("SYS: Interrupted — listening...")
 
     def speak(self, text: str):
@@ -2102,9 +2650,19 @@ class JarvisLive:
 
         print(f"[JARVIS] 🔧 {name}  {args}")
         _t_tool = time.monotonic()
-        self.ui.set_state("THINKING")
+        with self._lock_ctx("_speaking_lock"):
+            self._active_tool_calls = getattr(self, "_active_tool_calls", 0) + 1
+        self._sync_ui_state()
+        try:
+            return await self._execute_tool_body(fc, name, args, _t_tool)
+        finally:
+            with self._lock_ctx("_speaking_lock"):
+                self._active_tool_calls = max(0, getattr(self, "_active_tool_calls", 1) - 1)
+            self._sync_ui_state()
 
-
+    async def _execute_tool_body(
+        self, fc, name: str, args: dict[str, Any], _t_tool: float
+    ) -> types.FunctionResponse:
         if name == "save_memory":
             category = args.get("category", "notes")
             key      = args.get("key", "")
@@ -2112,8 +2670,6 @@ class JarvisLive:
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
             return types.FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
@@ -2377,9 +2933,6 @@ class JarvisLive:
             traceback.print_exc()
             self.speak_error(name, e)
 
-        if not self.ui.muted:
-            self.ui.set_state("LISTENING")
-
         # How long the tool itself took. A long silence after a tool call is
         # either this number or the model's own time before and after it — and
         # without it the two look identical from the outside.
@@ -2431,7 +2984,7 @@ class JarvisLive:
             self.ui.write_log(f"SYS: {msg}")
             return False, msg
 
-        if self._wake_enabled and not self._awake:
+        if self._is_asleep():
             msg = "Wake Jarvis first before starting live screen sharing."
             self._set_ui_screen_sharing(False)
             self.ui.write_log(f"SYS: {msg}")
@@ -2447,13 +3000,22 @@ class JarvisLive:
         except Exception:
             pass
 
+        asleep_abort = False
         with self._screen_share_lock:
-            if self._screen_sharing:
+            if self._is_asleep():
+                asleep_abort = True
+            elif self._screen_sharing:
                 return True, "Live screen sharing is already active."
-            self._screen_sharing = True
-            self._screen_share_gen += 1
-            gen = self._screen_share_gen
-            self._last_screen_frame_digest = None
+            else:
+                self._screen_sharing = True
+                self._screen_share_gen += 1
+                gen = self._screen_share_gen
+                self._last_screen_frame_digest = None
+        if asleep_abort:
+            msg = "Wake Jarvis first before starting live screen sharing."
+            self._set_ui_screen_sharing(False)
+            self.ui.write_log(f"SYS: {msg}")
+            return False, msg
 
         try:
             running = asyncio.get_running_loop()
@@ -2566,7 +3128,7 @@ class JarvisLive:
                     )
                 if not active:
                     break
-                if self._wake_enabled and not self._awake:
+                if self._is_asleep():
                     self.stop_screen_sharing(reason="assistant asleep")
                     break
 
@@ -2592,6 +3154,9 @@ class JarvisLive:
                 else:
                     consecutive_errors = 0
                     if stop_event.is_set():
+                        break
+                    if self._is_asleep():
+                        self.stop_screen_sharing(reason="assistant asleep")
                         break
                     digest = hashlib.blake2b(img_b, digest_size=16).digest()
                     if digest != self._last_screen_frame_digest:
@@ -2630,6 +3195,10 @@ class JarvisLive:
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            self._out_queue_bytes = max(
+                0,
+                getattr(self, "_out_queue_bytes", 0) - self._audio_payload_bytes(msg),
+            )
             session = self.session
             if session is None:
                 continue
@@ -2650,27 +3219,87 @@ class JarvisLive:
             else:
                 await session.send_realtime_input(audio=blob)
 
-    def _enqueue_realtime_audio(self, payload: dict) -> None:
-        """Push captured mic PCM onto out_queue without raising QueueFull."""
+    @staticmethod
+    def _audio_payload_bytes(payload: Any) -> int:
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return len(data) if isinstance(data, (bytes, bytearray, memoryview)) else 0
+
+    def _enqueue_realtime_audio(self, payload: dict) -> bool:
+        """Queue one valid PCM frame, evicting oldest frames within count and byte bounds."""
         q = getattr(self, "out_queue", None)
+        if q is None:
+            return False
+        size = self._audio_payload_bytes(payload)
+        if size == 0 or size % 2 or size > RELAY_AUDIO_FRAME_MAX_BYTES:
+            self._out_queue_rejected = getattr(self, "_out_queue_rejected", 0) + 1
+            return False
+        dropped = 0
+        dropped_bytes = 0
+        while q.qsize() >= OUT_QUEUE_MAXSIZE or (
+            getattr(self, "_out_queue_bytes", 0) + size > OUT_QUEUE_MAX_BYTES
+        ):
+            try:
+                evicted = q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            evicted_size = self._audio_payload_bytes(evicted)
+            self._out_queue_bytes = max(0, getattr(self, "_out_queue_bytes", 0) - evicted_size)
+            dropped += 1
+            dropped_bytes += evicted_size
+        try:
+            q.put_nowait(payload)
+            self._out_queue_bytes = getattr(self, "_out_queue_bytes", 0) + size
+        except asyncio.QueueFull:
+            return False
+        if not dropped:
+            return True
+        self._out_queue_drops = getattr(self, "_out_queue_drops", 0) + dropped
+        self._out_queue_dropped_bytes = getattr(self, "_out_queue_dropped_bytes", 0) + dropped_bytes
+        drops = self._out_queue_drops
+        rate_log = getattr(self, "_audio_rate_log", None)
+        if rate_log is not None:
+            rate_log.record(
+                "out_queue_full",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"Audio out_queue full: dropped_total={int(meta.get('total', 0))} "
+                    f"(suppressed={sup})"
+                ),
+                total=drops,
+            )
+        return True
+
+    def _enqueue_audio_in(self, chunk: bytes) -> None:
+        """Push a 50 ms PCM slice onto audio_in_queue, evicting the oldest if full."""
+        q = getattr(self, "audio_in_queue", None)
         if q is None:
             return
         try:
-            q.put_nowait(payload)
+            q.put_nowait(chunk)
+            return
         except asyncio.QueueFull:
-            self._out_queue_drops = getattr(self, "_out_queue_drops", 0) + 1
-            drops = self._out_queue_drops
-            rate_log = getattr(self, "_audio_rate_log", None)
-            if rate_log is not None:
-                rate_log.record(
-                    "out_queue_full",
-                    logging.WARNING,
-                    lambda sup, meta: (
-                        f"Audio out_queue full: dropped_total={int(meta.get('total', 0))} "
-                        f"(suppressed={sup})"
-                    ),
-                    total=drops,
-                )
+            pass
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            q.put_nowait(chunk)
+        except asyncio.QueueFull:
+            return
+        self._audio_in_queue_drops = getattr(self, "_audio_in_queue_drops", 0) + 1
+        drops = self._audio_in_queue_drops
+        rate_log = getattr(self, "_audio_rate_log", None)
+        if rate_log is not None:
+            rate_log.record(
+                "audio_in_queue_full",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"Audio audio_in_queue full: dropped_oldest_total={int(meta.get('total', 0))} "
+                    f"(suppressed={sup})"
+                ),
+                total=drops,
+            )
 
     @staticmethod
     def _enqueue_if_current_queue(
@@ -2678,10 +3307,19 @@ class JarvisLive:
         expected_queue: Any,
         payload: dict,
         enqueue_fn: Any = None,
+        expected_ptt_generation: int | None = None,
     ) -> None:
         """Deliver scheduled audio only while ``expected_queue`` remains attached."""
         if expected_queue is None or getattr(host, "out_queue", None) is not expected_queue:
             return
+        if expected_ptt_generation is not None:
+            state = getattr(host, "_ptt_capture_state", None)
+            if not (
+                isinstance(state, tuple)
+                and len(state) == 3
+                and state[2] == expected_ptt_generation
+            ):
+                return
         if enqueue_fn is None:
             enqueue_fn = getattr(host, "_enqueue_realtime_audio", None) or (
                 lambda item: JarvisLive._enqueue_realtime_audio(host, item)
@@ -2727,7 +3365,18 @@ class JarvisLive:
             if has_hist:
                 echo.reset()
 
-        if host._ptt_enabled and not host._ptt_held:
+        # Read a single immutable snapshot rather than two booleans.  The PTT
+        # thread replaces it under `_ptt_lock`, while this real-time callback
+        # must stay lock-free.  Its generation lets the voice loop reject work
+        # queued before a release, disable, or later press.
+        ptt_state = getattr(host, "_ptt_capture_state", None)
+        if isinstance(ptt_state, tuple) and len(ptt_state) == 3:
+            ptt_enabled, ptt_held, ptt_generation = ptt_state
+        else:
+            ptt_enabled = bool(getattr(host, "_ptt_enabled", False))
+            ptt_held = bool(getattr(host, "_ptt_held", False))
+            ptt_generation = None
+        if ptt_enabled and not ptt_held:
             return
 
         if host.ui.muted or host._phone_active:
@@ -2746,6 +3395,7 @@ class JarvisLive:
                 expected_queue,
                 {"data": data, "mime_type": "audio/pcm"},
                 enqueue_fn,
+                ptt_generation,
             )
         except RuntimeError:
             # Event loop closed concurrently during shutdown.
@@ -2780,6 +3430,7 @@ class JarvisLive:
             probe_guard_getter=lambda: audio_devices.input_probe_guard(),
             on_frame=_on_frame,
             notify=lambda msg: host.ui.write_log(msg),
+            on_unreleased_stream=audio_devices.mark_unreleased_stream,
             audio_log=getattr(host, "_audio_log", None),
             audio_rate_log=getattr(host, "_audio_rate_log", None),
             **overrides,
@@ -2790,6 +3441,10 @@ class JarvisLive:
         sup = getattr(self, "_mic_supervisor", None)
         if sup is None:
             sup = JarvisLive._build_mic_supervisor(self, target=self)
+            self._mic_supervisor = sup
+        if not getattr(self, "_probe_check_registered", False):
+            audio_devices.set_input_active_probe_check(sup.is_capture_busy)
+            self._probe_check_registered = True
         await sup.run()
 
     async def _flush_pending_vision(self) -> bool:
@@ -2873,7 +3528,7 @@ class JarvisLive:
                             _SLICE = 2400
                             if sd is not None and hasattr(sd, "RawOutputStream"):
                                 for _i in range(0, len(_audio_data), _SLICE):
-                                    self.audio_in_queue.put_nowait(_audio_data[_i : _i + _SLICE])
+                                    self._enqueue_audio_in(_audio_data[_i : _i + _SLICE])
 
                     if response.server_content:
                         sc = response.server_content
@@ -2899,7 +3554,7 @@ class JarvisLive:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
-                                self._last_user_speech = time.monotonic()
+                                self._note_user_speech()
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -3026,7 +3681,8 @@ class JarvisLive:
                 if hasattr(st, "start"):
                     st.start()
             except Exception:
-                audio_devices.close_stream_safely(st)
+                if not audio_devices.close_stream_safely(st):
+                    audio_devices.mark_unreleased_stream()
                 raise
             return st
 
@@ -3081,15 +3737,30 @@ class JarvisLive:
                     audio_devices.mark_unreleased_stream()
                 return
 
-            try:
-                closed = await asyncio.wait_for(asyncio.shield(close_fut), timeout=3.0)
+            await_fut = getattr(self, "_await_executor_future", None)
+            if callable(await_fut):
+                completed = await await_fut(close_fut, timeout=3.0)
+            else:
+                completed = await JarvisLive._await_executor_future(close_fut, timeout=3.0)
+            if completed:
+                try:
+                    closed = bool(close_fut.result())
+                except Exception as exc:
+                    self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
+                    closed = False
                 if not closed:
                     audio_devices.mark_unreleased_stream()
-            except asyncio.TimeoutError:
+            else:
                 audio_devices.mark_unreleased_stream()
-            except Exception as exc:
-                self._audio_log.exception_safe("Cancelled speaker stream cleanup failed", exc)
-                audio_devices.mark_unreleased_stream()
+
+                def _on_late_close(done: asyncio.Future[Any]) -> None:
+                    try:
+                        if done.result():
+                            audio_devices.release_unreleased_stream()
+                    except Exception:
+                        pass
+
+                close_fut.add_done_callback(_on_late_close)
 
         def _schedule_stream_close(stream, *, release_unreleased=False):
             """Own a late stream close on a worker, even during executor shutdown."""
@@ -3231,6 +3902,10 @@ class JarvisLive:
                     ):
                         self.set_speaking(False)
                         self._turn_done_event.clear()
+                    continue
+
+                is_asleep_fn = getattr(self, "_is_asleep", None)
+                if is_asleep_fn() if callable(is_asleep_fn) else JarvisLive._is_asleep(self):
                     continue
 
                 self.set_speaking(True)
@@ -3589,12 +4264,16 @@ class JarvisLive:
         while True:
             await asyncio.sleep(10)
             alert = await asyncio.to_thread(self._sys_monitor.check)
-            if not alert or not self.session or not self._awake:
+            if not alert or not self.session or self._is_asleep():
                 continue
             # Don't interrupt an active conversation
-            with self._speaking_lock:
+            with self._lock_ctx("_speaking_lock"):
                 speaking = self._is_speaking
-            if speaking or (time.monotonic() - self._last_user_speech) < 10:
+            with self._lock_ctx("_wake_lock"):
+                last_speech = self._last_user_speech
+            if speaking or (time.monotonic() - last_speech) < 10:
+                continue
+            if self._is_asleep():
                 continue
             try:
                 await self.session.send_client_content(
@@ -3610,11 +4289,13 @@ class JarvisLive:
         """Check user-configured topics once per day; speak alerts when new headlines appear."""
         await asyncio.sleep(300)          # wait 5 min after startup before first check
         while True:
-            if self.session and self._awake:
+            if self.session and not self._is_asleep():
                 # Don't interrupt if user spoke recently or JARVIS is mid-sentence
-                with self._speaking_lock:
+                with self._lock_ctx("_speaking_lock"):
                     speaking = self._is_speaking
-                recent_speech = (time.monotonic() - self._last_user_speech) < 30
+                with self._lock_ctx("_wake_lock"):
+                    last_speech = self._last_user_speech
+                recent_speech = (time.monotonic() - last_speech) < 30
                 if not speaking and not recent_speech:
                     try:
                         alerts = await asyncio.to_thread(monitor_check_all)
@@ -3622,6 +4303,8 @@ class JarvisLive:
                         lang_e = memory.get("identity", {}).get("language", {})
                         lang   = (lang_e.get("value", "") if isinstance(lang_e, dict) else str(lang_e)).strip() or "English"
                         for alert in alerts:
+                            if not self.session or self._is_asleep():
+                                break
                             msg = (
                                 f"{alert}\n\n"
                                 f"Inform the user about this development naturally in {lang}. "
@@ -3648,15 +4331,17 @@ class JarvisLive:
         while True:
             await asyncio.sleep(60)   # evaluate once per minute
 
-            if not self.session or not self._awake:
+            if not self.session or self._is_asleep():
                 continue
 
-            with self._speaking_lock:
+            with self._lock_ctx("_speaking_lock"):
                 speaking = self._is_speaking
             if speaking:
                 continue
 
-            if not self._proactive.should_trigger(self._last_user_speech):
+            with self._lock_ctx("_wake_lock"):
+                last_speech = self._last_user_speech
+            if not self._proactive.should_trigger(last_speech):
                 continue
 
             self._proactive.mark_triggered()
@@ -3664,6 +4349,8 @@ class JarvisLive:
             try:
                 memory       = await asyncio.to_thread(load_memory)
                 monitors     = await asyncio.to_thread(list_monitors)
+                if not self.session or self._is_asleep():
+                    continue
                 recent_turns = self._session_log[-8:] if self._session_log else []
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
@@ -3682,10 +4369,12 @@ class JarvisLive:
 
     async def _relay_phone_audio(self) -> None:
         """Forward phone mic PCM chunks from dashboard queue into the Gemini Live session."""
-        q = self._dashboard._phone_audio_queue
+        dashboard = self._dashboard
+        if dashboard is None:
+            return
         while True:
             try:
-                chunk = await asyncio.wait_for(q.get(), timeout=1.0)
+                chunk = await asyncio.wait_for(dashboard.get_phone_audio(), timeout=1.0)
             except asyncio.TimeoutError:
                 # No audio for 1 s → phone mic inactive, give PC mic back
                 self._phone_active = False
@@ -3694,10 +4383,7 @@ class JarvisLive:
             with self._speaking_lock:
                 speaking = self._is_speaking
             if not speaking and not self.ui.muted:
-                try:
-                    self.out_queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
+                self._enqueue_realtime_audio(chunk)
 
     def _on_phone_connected(self) -> None:
         self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
@@ -3721,8 +4407,9 @@ class JarvisLive:
                 if self.session:
                     # A remote command is deliberate control and the phone user
                     # has no desktop WAKE button — so it wakes JARVIS if asleep.
-                    if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
+                    if self._is_asleep():
+                        self.wake(reason="remote command", require_enabled=True)
+                    self._note_user_speech()
                     await self.session.send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
@@ -3863,7 +4550,9 @@ class JarvisLive:
         # Without push-to-talk nothing else knows when a sentence ended, so the
         # engine finds it in the audio. With push-to-talk the key release is the
         # signal and the detector stays out of the way.
-        engine.auto_turn = not self._ptt_enabled
+        with self._lock_ctx("_ptt_lock"):
+            engine.auto_turn = not self._ptt_enabled
+        engine.on_speech_activity = self._note_user_speech
         self._engine = engine
         try:
             yield engine
@@ -3922,27 +4611,36 @@ class JarvisLive:
         # for host-API enumeration on the Qt thread.
         prefetch_done = audio_devices.prefetch()
 
-        if self._wake_enabled and self._env_diag.get("warning"):
+        wake_enabled_init, _, _ = self._wake_snapshot()
+        if wake_enabled_init and self._env_diag.get("warning"):
             self.ui.write_log(f"SYS: {self._env_diag['warning']}")
 
         # Start wake-word detector BEFORE entering the Gemini session loop so
         # local wake-word detection works even while offline or reconnecting.
-        if self._wake_enabled:
+        if wake_enabled_init:
             wake_ok_init = await asyncio.to_thread(self._ensure_wake_detector)
             if not wake_ok_init:
                 self.ui.write_log(
                     "SYS: Wake word could not start — listening normally instead. "
                     "Turn WAKE WORD off and on in CONTROLS to set it up again.")
-                with self._wake_lock:
+                with self._lock_ctx("_wake_lock"):
                     if not self._awake:
                         self._awake = True
                         self._wake_seq += 1
+                        self._last_user_speech = time.monotonic()
+                self._refresh_wake_ui_buttons()
 
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
             from dashboard.server import DashboardServer
             self._dashboard = DashboardServer()
             self._dashboard.set_connect_callback(self._on_phone_connected)
+            self._dashboard.set_wake_callback(
+                lambda: (
+                    self.wake(reason="remote dashboard", require_enabled=True),
+                    self._note_user_speech(),
+                )
+            )
             self._keep_task(asyncio.create_task(self._dashboard.serve()))
             # Runs for the whole lifetime, not just inside an active session
             self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
@@ -3984,16 +4682,19 @@ class JarvisLive:
                 try:
                     self._ensure_executor()
                     print("[JARVIS] Connecting...")
-                    self.ui.set_state("THINKING")
+                    self._sync_ui_state(force_state="THINKING")
                     # Pick the rung to open the conversation on. A model resting
                     # off a quota limit is skipped; the name is published back to
                     # LIVE_MODEL so plugins follow whatever is actually in use.
                     LIVE_MODEL = _gemini.live_model()
                     live_model = LIVE_MODEL
                     print(f"[JARVIS] Live model: {live_model}")
+                    enabled_snap, awake_snap, _ = self._wake_snapshot()
+                    mode_str = "enabled" if enabled_snap else "disabled"
                     self._gemini_log.info(
-                        f"Connecting session (model={live_model}, resumed={self._resume_handle is not None}, "
-                        f"awake={self._awake}, wake_mode={'enabled' if self._wake_enabled else 'disabled'})"
+                        f"Connecting session (model={live_model}, "
+                        f"resumed={self._resume_handle is not None}, "
+                        f"awake={awake_snap}, wake_mode={mode_str})"
                     )
 
                     _resumed_with = self._resume_handle is not None
@@ -4013,7 +4714,7 @@ class JarvisLive:
                             self.ui.write_log(
                                 "SYS: No Gemini key and no local engine set up yet — open ⚙ → "
                                 "ENGINE & PROVIDERS and choose MY OWN SETUP, or add a Gemini key.")
-                        self.ui.set_state("SLEEPING")
+                        self._sync_ui_state(force_state="SLEEPING")
                         if await self._wait_backoff_or_shutdown(5):
                             break
                         continue
@@ -4045,8 +4746,10 @@ class JarvisLive:
                         session.send_client_content = _send_and_arm
 
                         self.session          = session
-                        self.audio_in_queue   = asyncio.Queue()
-                        self.out_queue        = asyncio.Queue(maxsize=200)
+                        self._connected       = True
+                        self.audio_in_queue   = asyncio.Queue(maxsize=AUDIO_IN_QUEUE_MAXSIZE)
+                        self.out_queue        = asyncio.Queue(maxsize=OUT_QUEUE_MAXSIZE)
+                        self._out_queue_bytes = 0
                         self._turn_done_event = asyncio.Event()
                         self._session_teardown_event = asyncio.Event()
                         self._realtime_send_lock = asyncio.Lock()
@@ -4073,30 +4776,43 @@ class JarvisLive:
                         # Wake word: if enabled, preserve any wake transition that
                         # already occurred while disconnected; sleep only if still asleep.
                         wake_ok = False
-                        if self._wake_enabled:
+                        enabled_conn, _, _ = self._wake_snapshot()
+                        if enabled_conn:
                             # Off the event loop: the first model load takes seconds.
                             wake_ok = await asyncio.to_thread(self._ensure_wake_detector)
                             if not wake_ok:
                                 self.ui.write_log(
                                     "SYS: Wake word could not start — listening normally instead. "
                                     "Turn WAKE WORD off and on in CONTROLS to set it up again.")
-                        with self._wake_lock:
+                        enabled_now, _, _ = self._wake_snapshot()
+                        if enabled_now and not enabled_conn and not wake_ok:
+                            wake_ok = await asyncio.to_thread(self._ensure_wake_detector)
+                            if not wake_ok:
+                                self.ui.write_log(
+                                    "SYS: Wake word could not start — listening normally instead. "
+                                    "Turn WAKE WORD off and on in CONTROLS to set it up again.")
+                        with self._lock_ctx("_wake_lock"):
                             if self._wake_enabled and wake_ok and not self._awake:
                                 awake_now = False
                             else:
                                 if not self._awake:
                                     self._wake_seq += 1
+                                    self._last_user_speech = time.monotonic()
                                 self._awake = True
                                 awake_now = True
                             seq = self._wake_seq
-                        with self._wake_pub_lock:
-                            if self._is_wake_seq_current(seq, awake_now):
-                                if not awake_now:
-                                    self.ui.set_state("SLEEPING")
-                                    self.ui.write_log(f"SYS: {self._asst_name} online — sleeping. Say 'Hey Jarvis' to wake me.")
-                                else:
-                                    self.ui.set_state("LISTENING")
-                                    self.ui.write_log(f"SYS: {self._asst_name} online.")
+                        def _log_online() -> None:
+                            if not awake_now:
+                                self.ui.write_log(f"SYS: {self._asst_name} online — sleeping. Say 'Hey Jarvis' to wake me.")
+                            else:
+                                self.ui.write_log(f"SYS: {self._asst_name} online.")
+
+                        self._sync_ui_state(
+                            expected_seq=seq,
+                            expected_awake=awake_now,
+                            on_published=_log_online,
+                        )
+                        self._refresh_wake_ui_buttons()
 
                         # What this machine will not permit, said once, on screen.
                         #
@@ -4117,7 +4833,10 @@ class JarvisLive:
                                 print(f"[Platform] capability notes unavailable: {_e}")
 
                         if self._dashboard:
-                            await self._dashboard.broadcast({"type": "status", "state": "active"})
+                            await self._dashboard.broadcast({
+                                "type": "status",
+                                "state": "active" if not self._is_asleep() else "sleeping",
+                            })
 
                         self._reconnect_event.clear()  # ignore requests from before this session
                         tg.create_task(self._watch_reconnect())
@@ -4145,9 +4864,10 @@ class JarvisLive:
                         # would mean talking while "asleep".
                         # With routines it is the "Opening briefing" routine, which
                         # keeps the same rules (first connect only, not asleep).
+                        awake_for_startup = not self._is_asleep()
                         if self._routines is not None:
-                            self._routines.session_started(self._awake)
-                        elif not self._briefing_sent and get_brief_enabled() and self._awake:
+                            self._routines.session_started(awake_for_startup)
+                        elif not self._briefing_sent and get_brief_enabled() and awake_for_startup:
                             self._briefing_sent = True
                             tg.create_task(self._send_startup_briefing())
 
@@ -4260,7 +4980,7 @@ class JarvisLive:
                     # Invalid API key — stop hammering the API, prompt re-configuration
                     if "API key not valid" in err_str or "1007" in err_str:
                         self.ui.write_log("ERR: API key invalid — please re-enter your key.")
-                        self.ui.set_state("SLEEPING")
+                        self._sync_ui_state(force_state="SLEEPING")
                         self.ui.prompt_reconfig()
                         while not self.ui._win._ready and not self._shutdown_event.is_set():
                             await self._wait_backoff_or_shutdown(1)
@@ -4286,15 +5006,11 @@ class JarvisLive:
                         self._conn_backoff = 3
                 finally:
                     self.session = None
+                    self._connected = False
                     self._phone_active = False
-                    old_out_q = self.out_queue
-                    self.out_queue = None
-                    if old_out_q is not None:
-                        while True:
-                            try:
-                                old_out_q.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
+                    self._drain_out_queue(detach=True)
+                    self._drain_audio_in_queue()
+                    self._drain_dashboard_phone_audio()
                     self._gemini_log.info(f"Session terminated (model={live_model})")
                     self._realtime_send_lock = None
                     self.stop_screen_sharing(reason="session ended")
@@ -4315,8 +5031,8 @@ class JarvisLive:
                 if self._shutdown_event.is_set():
                     break
 
-                self.set_speaking(False)
-                self.ui.set_state("SLEEPING")
+                self.set_speaking(False, sync_ui=False)
+                self._sync_ui_state(force_state="SLEEPING")
 
                 if self._dashboard:
                     await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
@@ -4345,6 +5061,10 @@ class JarvisLive:
             else:
                 await self._cleanup_runtime_tasks()
 
+_EXIT_LOCK = threading.Lock()
+_EXITING = False
+
+
 def _exit_process(code: int = 0) -> None:
     """End the process on purpose, after the atexit handlers.
 
@@ -4352,6 +5072,11 @@ def _exit_process(code: int = 0) -> None:
     a plugin loop, a long download — so the window could close while the process
     stayed behind. The atexit handlers still run first: plugins hand things back
     there (cloud_agent returns Telegram to the server)."""
+    global _EXITING
+    with _EXIT_LOCK:
+        if _EXITING:
+            return
+        _EXITING = True
     import atexit
     import os as _os
     runtime_log.get_logger("jarvis").info(f"Application exiting (code={code})")
@@ -4386,6 +5111,8 @@ def main():
 
     def runner():
         ui.wait_for_api_key()
+        if getattr(ui, "_is_closing", lambda: False)():
+            return
         jarvis = JarvisLive(ui)
         holder["jarvis"] = jarvis
         try:

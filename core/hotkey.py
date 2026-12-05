@@ -78,21 +78,26 @@ class PushToTalk:
     def __init__(self, on_change: Callable[[bool], None], chord=DEFAULT_CHORD):
         self._on_change = on_change
         self._chord = tuple(chord)
+        self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._held = False
         self._scope = "window"
+        self._gen = 0
 
     # ── state ───────────────────────────────────────────────────────────────
 
     @property
     def held(self) -> bool:
-        return self._held
+        with self._lock:
+            return self._held
 
     @property
     def scope(self) -> str:
         """'global' once a system-wide hook is running, else 'window'."""
-        return self._scope
+        with self._lock:
+            return self._scope
 
     @property
     def label(self) -> str:
@@ -102,23 +107,45 @@ class PushToTalk:
 
     def start(self) -> str:
         """Begin watching. Returns the scope actually achieved."""
-        self.stop()
-        self._stop.clear()
-        if _OS == "Windows" and self._can_poll():
-            self._scope = "global"
-            self._thread = threading.Thread(
-                target=self._poll_loop, name="push-to-talk", daemon=True)
-            self._thread.start()
-        else:
-            self._scope = "window"
-        return self._scope
+        with self._lifecycle_lock:
+            self.stop()
+            with self._lock:
+                self._gen += 1
+                gen = self._gen
+                self._stop.clear()
+                self._held = False
+                if _OS == "Windows" and self._can_poll():
+                    self._scope = "global"
+                    t = threading.Thread(
+                        target=self._poll_loop,
+                        args=(gen,),
+                        name="push-to-talk",
+                        daemon=True,
+                    )
+                    self._thread = t
+                    t.start()
+                else:
+                    self._scope = "window"
+                return self._scope
 
-    def stop(self) -> None:
-        self._stop.set()
-        t, self._thread = self._thread, None
-        if t is not None and t.is_alive():
-            t.join(timeout=1.0)
-        self._set_held(False)
+    def stop(self, notify: bool = True) -> None:
+        notify_release = False
+        with self._lifecycle_lock:
+            with self._lock:
+                self._gen += 1
+                self._stop.set()
+                t, self._thread = self._thread, None
+            if t is not None and t is not threading.current_thread() and t.is_alive():
+                t.join(timeout=1.0)
+            thread_exited = t is None or not t.is_alive()
+            with self._lock:
+                self._scope = "window"
+                if self._held:
+                    self._held = False
+                    if notify and thread_exited:
+                        notify_release = True
+        if notify_release:
+            self._notify(False)
 
     # ── the windowed fallback drives this directly ──────────────────────────
 
@@ -136,23 +163,41 @@ class PushToTalk:
         except Exception:
             return False
 
-    def _set_held(self, held: bool) -> None:
-        if held == self._held:
-            return
-        self._held = held
+    def _notify(self, held: bool) -> None:
         try:
             self._on_change(held)
         except Exception:
             pass          # a listener fault must never kill the watcher
 
-    def _poll_loop(self) -> None:
-        import ctypes
-        user32 = ctypes.windll.user32
-        codes = [_VK[k] for k in self._chord]
+    def _set_held(self, held: bool, *, expected_gen: int | None = None) -> bool:
+        with self._lock:
+            if expected_gen is not None and (
+                self._gen != expected_gen or self._stop.is_set()
+            ):
+                return False
+            if held == self._held:
+                return False
+            self._held = held
+        self._notify(held)
+        return True
+
+    def _poll_loop(self, gen: int) -> None:
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            codes = [_VK[k] for k in self._chord]
+        except Exception:
+            self._finish_poll(gen)
+            return
+
         period = 1.0 / _POLL_HZ
         down_since = 0.0
 
-        while not self._stop.is_set():
+        while True:
+            with self._lock:
+                if self._stop.is_set() or self._gen != gen:
+                    break
             try:
                 # The high bit of the return value is "currently down".
                 down = all(user32.GetAsyncKeyState(c) & 0x8000 for c in codes)
@@ -163,11 +208,23 @@ class PushToTalk:
                 if down_since == 0.0:
                     down_since = now
                 elif now - down_since >= _DEBOUNCE_S:
-                    self._set_held(True)
+                    self._set_held(True, expected_gen=gen)
             else:
                 down_since = 0.0
-                self._set_held(False)
+                self._set_held(False, expected_gen=gen)
             self._stop.wait(period)
 
-        self._set_held(False)
-        self._scope = "window"
+        self._finish_poll(gen)
+
+    def _finish_poll(self, gen: int) -> None:
+        notify_release = False
+        with self._lock:
+            if self._gen == gen:
+                self._scope = "window"
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                if self._held:
+                    self._held = False
+                    notify_release = True
+        if notify_release:
+            self._notify(False)
