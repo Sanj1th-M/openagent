@@ -143,7 +143,12 @@ def disable_portaudio_atexit_if_unreleased() -> bool:
     PaStream can trigger a native access violation on Windows. On clean
     shutdowns (no unreleased or active probe streams), PortAudio terminates normally.
     """
-    if not has_unreleased_streams() and not has_active_probe_streams():
+    # Take one atomic snapshot: the two counters share this lock, so
+    # separate helper calls could observe values from different moments.
+    with _unreleased_lock:
+        has_unreleased = _unreleased_stream_count > 0
+        has_active_probe = _active_probe_streams > 0
+    if not has_unreleased and not has_active_probe:
         return False
     sd_mod = sys.modules.get("sounddevice")
     handler = getattr(sd_mod, "_exit_handler", None) if sd_mod is not None else None
