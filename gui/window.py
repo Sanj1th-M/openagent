@@ -121,6 +121,8 @@ class MainWindow(QMainWindow):
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _screen_share_sig = pyqtSignal(bool)     # live desktop screen sharing active/inactive
+    _mute_sig       = pyqtSignal(bool)       # thread-safe mic mute/unmute
+    _ptt_shortcut_sig = pyqtSignal(bool)     # thread-safe windowed PTT shortcut toggle
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -166,7 +168,12 @@ class MainWindow(QMainWindow):
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
+        self.wake_is_ready     = None   # callable: () -> bool, set by JarvisLive
+        self.on_wake_install   = None   # callable: () -> (ok, msg), set by JarvisLive
         self._muted            = False
+        self._closing          = False
+        self._backend_state    = "INITIALISING"
+        self._ptt_sc_held      = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
@@ -432,6 +439,8 @@ class MainWindow(QMainWindow):
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
         self._screen_share_sig.connect(self._apply_screen_sharing)
+        self._mute_sig.connect(self._set_muted)
+        self._ptt_shortcut_sig.connect(self._apply_ptt_shortcut)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -1218,6 +1227,44 @@ class MainWindow(QMainWindow):
             self._position_ctrl_drawer()
         self._fit_video()
 
+    def closeEvent(self, event):
+        self._closing = True
+        for tmr_attr in ("_clock_tmr", "_metric_tmr", "_ptt_release"):
+            tmr = getattr(self, tmr_attr, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+                if tmr_attr == "_ptt_release":
+                    try:
+                        tmr.deleteLater()
+                    except Exception:
+                        pass
+                    self._ptt_release = None
+        sc = getattr(self, "_ptt_sc", None)
+        if sc is not None:
+            try:
+                sc.setEnabled(False)
+                sc.deleteLater()
+            except Exception:
+                pass
+            self._ptt_sc = None
+        self._ptt_sc_held = False
+        cam_stop = getattr(self, "_cam_stop", None)
+        if cam_stop is not None:
+            try:
+                cam_stop.set()
+            except Exception:
+                pass
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.dataChanged.disconnect(self._on_clipboard_changed)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
     def _update_metrics(self):
         snap = _metrics.snapshot()
 
@@ -1771,11 +1818,14 @@ class MainWindow(QMainWindow):
         ever needed to happen somewhere other than in front of the user.
         """
         def work():
+            if getattr(self, "_closing", False):
+                return
             try:
                 self._wake_state()
             except Exception:
                 pass
-            self._wake_btns_sig.emit()
+            if not getattr(self, "_closing", False):
+                self._wake_btns_sig.emit()
         threading.Thread(target=work, daemon=True, name="wake-state-warm").start()
 
     def _toggle_drawer(self, checked: bool):
@@ -2517,7 +2567,7 @@ class MainWindow(QMainWindow):
             ready, enabled = is_ready(), get_wake_word_enabled()
         except Exception:
             pass
-        return {"ready": ready, "enabled": enabled, "awake": True}
+        return {"ready": ready, "enabled": enabled, "awake": not enabled}
 
     def _refresh_wake_btns(self):
         if not hasattr(self, '_wake_btn'):
@@ -2591,14 +2641,22 @@ class MainWindow(QMainWindow):
         from memory.config_manager import (get_push_to_talk_enabled,
                                            save_push_to_talk_enabled)
         want = not get_push_to_talk_enabled()
-        save_push_to_talk_enabled(want)
+        try:
+            save_push_to_talk_enabled(want)
+        except (OSError, PermissionError) as e:
+            self._log.append_log(f"ERR: Could not save push-to-talk setting — {e}")
+            self._refresh_talk_btns()
+            return
         scope = None
         if self.on_push_to_talk:
             try:
                 scope = self.on_push_to_talk(want)
             except Exception as e:
                 self._log.append_log(f"ERR: Push-to-talk failed — {e}")
-                save_push_to_talk_enabled(False)
+                try:
+                    save_push_to_talk_enabled(False)
+                except (OSError, PermissionError):
+                    pass
                 want = False
         self._apply_ptt_shortcut(want and scope != "global")
         self._refresh_talk_btns()
@@ -2615,24 +2673,49 @@ class MainWindow(QMainWindow):
         from PyQt6.QtGui import QKeySequence, QShortcut
         from core.hotkey import qt_sequence
 
+        def _teardown_timer() -> None:
+            rel = getattr(self, "_ptt_release", None)
+            if rel is not None:
+                rel.stop()
+                rel.deleteLater()
+                self._ptt_release = None
+
         if not needed:
             sc = getattr(self, "_ptt_sc", None)
+            had_shortcut = sc is not None
             if sc is not None:
                 sc.setEnabled(False)
+                sc.deleteLater()
                 self._ptt_sc = None
-            self._ptt_hold(False)
+            _teardown_timer()
+            was_held = bool(getattr(self, "_ptt_sc_held", False))
+            self._ptt_sc_held = False
+            if had_shortcut and was_held:
+                self._ptt_hold(False)
             return
         if getattr(self, "_ptt_sc", None) is not None:
             return
 
+        _teardown_timer()
+        self._ptt_sc_held = False
         self._ptt_release = QTimer(self)
         self._ptt_release.setSingleShot(True)
-        self._ptt_release.setInterval(420)
-        self._ptt_release.timeout.connect(lambda: self._ptt_hold(False))
+        self._ptt_release.setInterval(650)
+
+        def _release():
+            if getattr(self, "_ptt_sc_held", False):
+                self._ptt_sc_held = False
+                self._ptt_hold(False)
+
+        self._ptt_release.timeout.connect(_release)
 
         def _press():
-            self._ptt_hold(True)
-            self._ptt_release.start()
+            if not getattr(self, "_ptt_sc_held", False):
+                self._ptt_sc_held = True
+                self._ptt_hold(True)
+            rel = getattr(self, "_ptt_release", None)
+            if rel is not None:
+                rel.start()
 
         self._ptt_sc = QShortcut(QKeySequence(qt_sequence()), self)
         self._ptt_sc.setAutoRepeat(True)
@@ -2657,15 +2740,22 @@ class MainWindow(QMainWindow):
                 try:
                     from core.wake_word import install_and_download
                     ok, msg = install_and_download(
-                        logger=lambda m: self._log_sig.emit(f"SYS: {m}"))
+                        logger=lambda m: (
+                            None if getattr(self, "_closing", False)
+                            else self._log_sig.emit(f"SYS: {m}")
+                        )
+                    )
                 except Exception as e:
                     ok, msg = False, str(e)
+                if getattr(self, "_closing", False):
+                    return
                 if ok and self.on_wake_toggle:
                     try:
                         self.on_wake_toggle(True)   # auto-enable after a successful download
                     except Exception:
                         pass
-                self._wake_dl_sig.emit(ok, msg)
+                if not getattr(self, "_closing", False):
+                    self._wake_dl_sig.emit(ok, msg)
             threading.Thread(target=_work, daemon=True).start()
             return
         # Already downloaded → just flip enabled/disabled through JarvisLive.
@@ -2980,7 +3070,10 @@ class MainWindow(QMainWindow):
             self._apply_state("MUTED")
             self._log.append_log("SYS: Microphone muted." + (f" {note}" if note else ""))
         else:
-            self._apply_state("LISTENING")
+            restore = getattr(self, "_backend_state", "LISTENING")
+            if not restore or restore in ("MUTED", "INITIALISING"):
+                restore = "LISTENING"
+            self._apply_state(restore)
             self._log.append_log("SYS: Microphone active." + (f" {note}" if note else ""))
 
     def _style_mute_btn(self):
@@ -3009,10 +3102,18 @@ class MainWindow(QMainWindow):
         if seq < self._state_applied_seq:
             return
         self._state_applied_seq = seq
-        self.hud.state    = state
-        self.hud.speaking = (state == "SPEAKING")
+        normalized = str(state or "").upper() or "INITIALISING"
+        if normalized != "MUTED":
+            self._backend_state = normalized
+        shown = (
+            "MUTED"
+            if getattr(self, "_muted", False)
+            else ("MUTED" if normalized == "MUTED" else getattr(self, "_backend_state", normalized))
+        )
+        self.hud.state    = shown
+        self.hud.speaking = (shown == "SPEAKING")
         if hasattr(self, "_state_chip"):
-            self._state_chip.set_state(state)
+            self._state_chip.set_state(shown)
 
     def _apply_state(self, state: str):
         with self._state_seq_lock:
@@ -3063,7 +3164,10 @@ class MainWindow(QMainWindow):
         if self._overlay:
             self._overlay.hide()
             self._overlay = None
-        self._apply_state("LISTENING")
+        if not getattr(self, "_muted", False):
+            self._apply_state("LISTENING")
+        else:
+            self._backend_state = "LISTENING"
         self._assistant_name = _read_full_config().get("assistant_name", "Jarvis") or "Jarvis"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
 

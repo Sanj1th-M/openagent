@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import re
 import secrets
 import socket
@@ -60,6 +61,12 @@ STATIC_DIR  = Path(__file__).parent / "static"
 PORT        = 8000      # HTTP, redirects to SECURE_PORT
 SECURE_PORT = 8001      # HTTPS, the dashboard itself
 MAX_UPLOAD_MB = 500
+# AudioWorklet sends 1,024 PCM16 samples (2,048 B); the browser's
+# ScriptProcessor fallback sends 4,096 samples (8,192 B).  The queue retains
+# at most 30 s of 16 kHz mono PCM16 (960,000 B), irrespective of frame count.
+PHONE_AUDIO_QUEUE_MAXSIZE = 200
+PHONE_AUDIO_FRAME_MAX_BYTES = 8_192
+PHONE_AUDIO_QUEUE_MAX_BYTES = 16_000 * 30 * 2
 
 
 def _make_uploads_dir() -> Path:
@@ -763,7 +770,19 @@ class DashboardServer:
         self._pending_keys: dict[str, float] = {}
         self._throttle                    = _Throttle()
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
-        self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
+        self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=PHONE_AUDIO_QUEUE_MAXSIZE)
+        self._phone_audio_drops: int              = 0
+        self._phone_audio_dropped_bytes: int      = 0
+        self._phone_audio_rejected: int           = 0
+        self._phone_audio_bytes: int              = 0
+        try:
+            from core import runtime_log
+            self._phone_audio_rate_log = runtime_log.RateLimitedLogger(
+                runtime_log.get_logger("dashboard"),
+                interval_s=5.0,
+            )
+        except Exception:
+            self._phone_audio_rate_log = None
         self._uploads_dir                 = UPLOADS_DIR
         # Set by serve() when the port could not be taken, so the UI can say
         # why the QR code leads nowhere instead of showing it regardless.
@@ -857,6 +876,94 @@ class DashboardServer:
 
     def set_connect_callback(self, fn) -> None:
         self._connect_callback = fn
+
+    def enqueue_phone_audio(self, data: bytes) -> bool:
+        """Queue one valid phone PCM frame within fixed item and byte budgets."""
+        if (
+            not isinstance(data, bytes)
+            or not data
+            or len(data) % 2
+            or len(data) > PHONE_AUDIO_FRAME_MAX_BYTES
+        ):
+            self._phone_audio_rejected = getattr(self, "_phone_audio_rejected", 0) + 1
+            return False
+        q = getattr(self, "_phone_audio_queue", None)
+        if q is None:
+            return False
+        payload = {"data": data, "mime_type": "audio/pcm"}
+        dropped = 0
+        dropped_bytes = 0
+        while q.qsize() >= PHONE_AUDIO_QUEUE_MAXSIZE or (
+            getattr(self, "_phone_audio_bytes", 0) + len(data) > PHONE_AUDIO_QUEUE_MAX_BYTES
+        ):
+            try:
+                evicted = q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            evicted_data = evicted.get("data") if isinstance(evicted, dict) else b""
+            evicted_size = len(evicted_data) if isinstance(evicted_data, bytes) else 0
+            self._phone_audio_bytes = max(
+                0, getattr(self, "_phone_audio_bytes", 0) - evicted_size
+            )
+            dropped += 1
+            dropped_bytes += evicted_size
+        try:
+            q.put_nowait(payload)
+            self._phone_audio_bytes = getattr(self, "_phone_audio_bytes", 0) + len(data)
+        except asyncio.QueueFull:
+            return False
+        if not dropped:
+            return True
+        self._phone_audio_drops = getattr(self, "_phone_audio_drops", 0) + dropped
+        self._phone_audio_dropped_bytes = (
+            getattr(self, "_phone_audio_dropped_bytes", 0) + dropped_bytes
+        )
+        drops = self._phone_audio_drops
+        rate_log = getattr(self, "_phone_audio_rate_log", None)
+        if rate_log is not None:
+            rate_log.record(
+                "phone_audio_queue_full",
+                logging.WARNING,
+                lambda sup, meta: (
+                    f"Phone audio queue full: dropped_oldest_total={int(meta.get('total', 0))} "
+                    f"(suppressed={sup})"
+                ),
+                total=drops,
+            )
+        return True
+
+    def drain_phone_audio(self) -> int:
+        """Discard any buffered phone audio chunks without blocking."""
+        q = getattr(self, "_phone_audio_queue", None)
+        if q is None:
+            return 0
+        drained = 0
+        while True:
+            try:
+                item = q.get_nowait()
+                # All queue items originate in enqueue_phone_audio(), but stay
+                # defensive for direct test or legacy producers.
+                data = item.get("data") if isinstance(item, dict) else b""
+                size = len(data) if isinstance(data, bytes) else 0
+                self._phone_audio_bytes = max(
+                    0, getattr(self, "_phone_audio_bytes", 0) - size
+                )
+                drained += 1
+            except asyncio.QueueEmpty:
+                break
+        return drained
+
+    async def get_phone_audio(self) -> dict:
+        """Return one queued phone frame and account for its removal.
+
+        Dashboard WebSocket handlers and the relay run on the application's one
+        asyncio loop, so this has no cross-thread queue access.
+        """
+        item = await self._phone_audio_queue.get()
+        data = item.get("data") if isinstance(item, dict) else b""
+        size = len(data) if isinstance(data, bytes) else 0
+        self._phone_audio_bytes = max(0, self._phone_audio_bytes - size)
+        return item
 
     # ── broadcast ────────────────────────────────────────────────────────
 
@@ -1084,15 +1191,11 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_bytes()
-                    try:
-                        self._phone_audio_queue.put_nowait(
-                            {"data": data, "mime_type": "audio/pcm"}
-                        )
-                    except asyncio.QueueFull:
-                        pass  # drop frame rather than block
+                    self.enqueue_phone_audio(data)
             except WebSocketDisconnect:
                 pass
             finally:
+                self.drain_phone_audio()
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
@@ -1321,50 +1424,59 @@ class DashboardServer:
         # loud, repeated warning when it cannot. The page keeps working either
         # way; without a secure context it simply cannot encrypt, and it says
         # so on screen rather than pretending.
-        if use_ssl:
-            asyncio.create_task(self._serve_redirector())
-        else:
-            print("[Dashboard] Plain HTTP on your local network. Commands are "
-                  "not encrypted; the pairing key still gates access.")
-            print('[Dashboard] For HTTPS set "dashboard_https": true in '
-                  'config/api_keys.json (your phone will ask you to trust the '
-                  'certificate once).')
-
-        cfg = uvicorn.Config(
-            self.app, host="0.0.0.0",
-            port=SECURE_PORT if use_ssl else PORT, log_level="warning",
-            **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
-               if use_ssl else {}),
-        )
-
-        # CAN THIS PORT ACTUALLY BE TAKEN?
-        #
-        # uvicorn raises when the port is busy, and under pythonw.exe there is
-        # no console for that to be seen in — so a second JARVIS, or anything
-        # else already on 8000, produced a dashboard that was silently dead
-        # while the HUD went on showing a QR code pointing at it. The phone
-        # then reports ERR_CONNECTION_REFUSED, which is true and impossible to
-        # act on.
-        #
-        # Asking first costs a millisecond and turns that into a sentence.
-        import socket as _socket
-        # No SO_REUSEADDR. On Windows that option lets a second socket bind a
-        # port another socket already holds — which is exactly the condition
-        # being tested for, so setting it made the probe always succeed.
-        _probe = _socket.socket()
+        redirector_task: asyncio.Task | None = None
         try:
-            _probe.bind(("0.0.0.0", SECURE_PORT if use_ssl else PORT))
-        except OSError as exc:
-            _probe.close()
-            self._bind_error = (
-                f"port {SECURE_PORT if use_ssl else PORT} is already in use — "
-                f"another copy of JARVIS is probably running. Close it and "
-                f"restart, or the phone dashboard will stay unreachable "
-                f"({exc.__class__.__name__})")
-            print(f"[Dashboard] {self._bind_error}")
-            return
-        _probe.close()
+            if use_ssl:
+                redirector_task = asyncio.create_task(self._serve_redirector())
+            else:
+                print("[Dashboard] Plain HTTP on your local network. Commands are "
+                      "not encrypted; the pairing key still gates access.")
+                print('[Dashboard] For HTTPS set "dashboard_https": true in '
+                      'config/api_keys.json (your phone will ask you to trust the '
+                      'certificate once).')
 
-        print(f"[Dashboard] {self.get_url()}")
-        print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
-        await uvicorn.Server(cfg).serve()
+            cfg = uvicorn.Config(
+                self.app, host="0.0.0.0",
+                port=SECURE_PORT if use_ssl else PORT, log_level="warning",
+                ws_max_size=PHONE_AUDIO_FRAME_MAX_BYTES,
+                **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
+                   if use_ssl else {}),
+            )
+
+            # CAN THIS PORT ACTUALLY BE TAKEN?
+            #
+            # uvicorn raises when the port is busy, and under pythonw.exe there is
+            # no console for that to be seen in — so a second JARVIS, or anything
+            # else already on 8000, produced a dashboard that was silently dead
+            # while the HUD went on showing a QR code pointing at it. The phone
+            # then reports ERR_CONNECTION_REFUSED, which is true and impossible to
+            # act on.
+            #
+            # Asking first costs a millisecond and turns that into a sentence.
+            import socket as _socket
+            # No SO_REUSEADDR. On Windows that option lets a second socket bind a
+            # port another socket already holds — which is exactly the condition
+            # being tested for, so setting it made the probe always succeed.
+            _probe = _socket.socket()
+            try:
+                _probe.bind(("0.0.0.0", SECURE_PORT if use_ssl else PORT))
+            except OSError as exc:
+                _probe.close()
+                self._bind_error = (
+                    f"port {SECURE_PORT if use_ssl else PORT} is already in use — "
+                    f"another copy of JARVIS is probably running. Close it and "
+                    f"restart, or the phone dashboard will stay unreachable "
+                    f"({exc.__class__.__name__})")
+                print(f"[Dashboard] {self._bind_error}")
+                return
+            _probe.close()
+
+            print(f"[Dashboard] {self.get_url()}")
+            print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
+            await uvicorn.Server(cfg).serve()
+        finally:
+            self.drain_phone_audio()
+            if redirector_task is not None:
+                if not redirector_task.done():
+                    redirector_task.cancel()
+                await asyncio.gather(redirector_task, return_exceptions=True)

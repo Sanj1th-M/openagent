@@ -359,14 +359,19 @@ def test_wake_queue_overflow_and_audio_out_queue_diagnostics(tmp_path: Path) -> 
     import main as app_main
 
     dummy: Any = SimpleNamespace(
-        out_queue=asyncio.Queue(maxsize=2),
+        out_queue=asyncio.Queue(maxsize=app_main.OUT_QUEUE_MAXSIZE),
         _out_queue_drops=0,
+        _out_queue_dropped_bytes=0,
+        _out_queue_rejected=0,
+        _out_queue_bytes=0,
         _audio_log=runtime_log.get_logger("audio"),
     )
     dummy._audio_rate_log = runtime_log.RateLimitedLogger(dummy._audio_log, interval_s=5.0)
-    app_main.JarvisLive._enqueue_realtime_audio(dummy, {"data": b"1", "mime_type": "audio/pcm"})
-    app_main.JarvisLive._enqueue_realtime_audio(dummy, {"data": b"2", "mime_type": "audio/pcm"})
-    app_main.JarvisLive._enqueue_realtime_audio(dummy, {"data": b"3", "mime_type": "audio/pcm"})
+    dummy._audio_payload_bytes = app_main.JarvisLive._audio_payload_bytes
+    for i in range(app_main.OUT_QUEUE_MAXSIZE + 1):
+        app_main.JarvisLive._enqueue_realtime_audio(
+            dummy, {"data": i.to_bytes(2, "little"), "mime_type": "audio/pcm"}
+        )
     assert dummy._out_queue_drops == 1
 
     runtime_log.shutdown_logging()

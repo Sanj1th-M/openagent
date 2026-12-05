@@ -368,31 +368,51 @@ class KokoroTTSEngine:
         # the last chunk (typically 1-3 s on multi-sentence responses).
         audio_q: "_queue.Queue[np.ndarray | None]" = _queue.Queue(maxsize=4)
         synth_error: list[Exception] = []
+        stop_event = threading.Event()
 
-        def _synth():
+        def _put_or_stop(item: "np.ndarray | None") -> bool:
+            while not stop_event.is_set():
+                try:
+                    audio_q.put(item, timeout=0.05)
+                    return True
+                except _queue.Full:
+                    continue
+            return False
+
+        def _synth() -> None:
             try:
                 for _, _, audio in self._pipeline(text, voice=self.voice, speed=self.speed):
+                    if stop_event.is_set():
+                        break
                     if audio is not None:
                         arr = _to_numpy(audio)
                         arr = _compress_silence(arr)
-                        if arr.size > 0:
-                            audio_q.put(arr)          # blocks if player is slow (backpressure)
+                        if arr.size > 0 and not _put_or_stop(arr):
+                            break
             except Exception as exc:
                 synth_error.append(exc)
             finally:
-                audio_q.put(None)                     # sentinel → player exits
+                if not stop_event.is_set():
+                    _put_or_stop(None)                # sentinel → player exits
 
         synth_thread = threading.Thread(target=_synth, daemon=True)
         synth_thread.start()
 
         # Player runs in this thread so sd.wait() doesn't block the synth thread.
-        while True:
-            arr = audio_q.get()
-            if arr is None:
-                break
-            _play_np(arr, 24000)
-
-        synth_thread.join()
+        try:
+            while True:
+                arr = audio_q.get()
+                if arr is None:
+                    break
+                _play_np(arr, 24000)
+        finally:
+            stop_event.set()
+            while True:
+                try:
+                    audio_q.get_nowait()
+                except _queue.Empty:
+                    break
+            synth_thread.join(timeout=2.0)
 
         if synth_error:
             raise synth_error[0]
