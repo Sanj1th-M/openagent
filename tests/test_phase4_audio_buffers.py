@@ -175,17 +175,23 @@ def test_audio_in_queue_concurrent_producer_consumer_and_shutdown_drain() -> Non
             _audio_rate_log=None,
         )
         received: list[bytes] = []
+        consumer_done = asyncio.Event()
 
         async def _producer() -> None:
-            for i in range(20):
+            i = 0
+            while i < 20 or not consumer_done.is_set():
                 app_main.JarvisLive._enqueue_audio_in(host, f"p-{i}".encode())
+                i += 1
                 await asyncio.sleep(0)
 
         async def _consumer() -> None:
-            for _ in range(10):
-                item = await asyncio.wait_for(host.audio_in_queue.get(), timeout=1.0)
-                received.append(item)
-                await asyncio.sleep(0)
+            try:
+                for _ in range(10):
+                    item = await asyncio.wait_for(host.audio_in_queue.get(), timeout=1.0)
+                    received.append(item)
+                    await asyncio.sleep(0)
+            finally:
+                consumer_done.set()
 
         await asyncio.gather(_producer(), _consumer())
         assert host.audio_in_queue.qsize() <= 4

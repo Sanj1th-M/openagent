@@ -643,6 +643,11 @@ class WakeWordDetector:
                                 self._running = False
                                 self._ready = False
                         break
+        except Exception as e:
+            err_msg = runtime_log.format_exception(e)
+            self._logger(f"Wake word: loop failed — {err_msg}")
+            self._notify("Wake word unavailable — use the WAKE NOW button.")
+            self._log.exception_safe("Wake-word loop failed", e)
         finally:
             try:
                 self._flush_feed_diagnostics()

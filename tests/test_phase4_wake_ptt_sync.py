@@ -474,7 +474,7 @@ def test_ptt_release_rejects_callback_scheduled_before_release() -> None:
         jarvis._realtime_send_lock = asyncio.Lock()
         engine = _Engine()
         jarvis.session = engine
-        jarvis._engine = engine
+        jarvis._engine = engine  # type: ignore[assignment]
         callback_loop = _QueuedLoop()
 
         with patch("core.hotkey.PushToTalk.start", return_value="window"):
