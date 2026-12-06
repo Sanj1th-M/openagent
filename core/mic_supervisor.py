@@ -99,14 +99,10 @@ def _format_status_mask(mask: int) -> str:
 
 
 def _close_stream_object(stream: Any, used_context_manager: bool) -> bool:
-    """Best-effort teardown that surfaces native sounddevice close failures."""
+    """Best-effort close for either context-manager or stop/close streams."""
     if stream is None:
         return True
-
-    # sounddevice's context manager suppresses PortAudio errors by passing
-    # ignore_errors=True. Use explicit stop/close calls for native streams.
-    is_sounddevice_stream = type(stream).__module__.split(".", 1)[0] == "sounddevice"
-    if used_context_manager and hasattr(stream, "__exit__") and not is_sounddevice_stream:
+    if used_context_manager and hasattr(stream, "__exit__"):
         try:
             stream.__exit__(None, None, None)
             return True
@@ -114,17 +110,12 @@ def _close_stream_object(stream: Any, used_context_manager: bool) -> bool:
             succeeded = False
     else:
         succeeded = True
-
     for method_name in ("stop", "close"):
         fn = getattr(stream, method_name, None)
         if callable(fn):
             try:
-                if is_sounddevice_stream:
-                    fn(ignore_errors=False)
-                else:
-                    fn()
+                fn()
             except Exception:
-                # Do not skip close when stop reports an error.
                 succeeded = False
     return succeeded
 
