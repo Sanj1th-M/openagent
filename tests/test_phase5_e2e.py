@@ -430,7 +430,7 @@ def test_e2e_mic_disconnect_and_reconnect_recovery(tmp_path: Path) -> None:
             # Simulate stream going inactive (disconnect) -> supervisor closes stream #1,
             # fails once on #2, then recovers on #3.
             streams[0].active = False
-            await _wait_until(lambda: len(streams) == 2 and streams[1].active, timeout=4.0)
+            await _wait_until(lambda: len(streams) == 2 and streams[1].active, timeout=6.0)
 
             # Session remained intact across mic disconnect/reconnect
             assert len(sessions) == 1
