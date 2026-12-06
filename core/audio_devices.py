@@ -166,10 +166,14 @@ def disable_portaudio_atexit_if_unreleased() -> bool:
 
 
 def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool:
-    """Best-effort stream cleanup; return whether every teardown step succeeded."""
+    """Best-effort teardown, reporting native sounddevice stop/close errors."""
     if stream is None:
         return True
-    if used_context_manager and hasattr(stream, "__exit__"):
+
+    # sounddevice's __exit__ calls stop()/close() with ignore_errors=True.
+    # Bypass it so PortAudio failures reach the unreleased-stream tracker.
+    is_sounddevice_stream = type(stream).__module__.split(".", 1)[0] == "sounddevice"
+    if used_context_manager and hasattr(stream, "__exit__") and not is_sounddevice_stream:
         try:
             stream.__exit__(None, None, None)
             return True
@@ -178,12 +182,17 @@ def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool
             succeeded = False
     else:
         succeeded = True
+
     for method_name in ("stop", "close"):
         fn = getattr(stream, method_name, None)
         if callable(fn):
             try:
-                fn()
+                if is_sounddevice_stream:
+                    fn(ignore_errors=False)
+                else:
+                    fn()
             except Exception:
+                # Keep trying close even when stop fails.
                 succeeded = False
     return succeeded
 
