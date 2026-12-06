@@ -43,12 +43,14 @@ NO LANGUAGE LOGIC ANYWHERE IN THIS FILE
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import re
 import sys
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
+from . import audio as _a
 from . import schema
 from .base import DEFAULT_CAPS, FunctionCall, Msg
 
@@ -84,6 +86,174 @@ _VAD_FLOOR_MARGIN = 3.5    # speech is this many times the measured noise floor
 _VAD_ABSOLUTE_MIN = 0.006  # ...and never below this, so a silent room's own
                            # floor of near-zero cannot make hiss into speech
 
+# ── Push-to-talk microphone buffer limit ─────────────────────────────────────
+# When `auto_turn` is False (push-to-talk), `_watch_for_turn_end()` does not run,
+# so `_mic` otherwise grows until `flush_microphone()`. Derive a hard upper
+# bound from the actual input format (16 kHz mono 16-bit PCM = 32,000 B/s;
+# 2,048 B per 1,024-sample PortAudio chunk = 64 ms/frame):
+# 120 s = 4x `_VAD_MAX_TURN_S`, ~3.66 MiB (1,875 frames), well under Whisper's
+# 25 MB API upload cap while bounding runaway/stuck-key memory use.
+MAX_MIC_SECONDS = 120.0
+MAX_MIC_BYTES = int(_a.MIC_RATE * MAX_MIC_SECONDS) * _a.SAMPLE_WIDTH * _a.CHANNELS
+_MIC_OVERFLOW_LOG_INTERVAL_S = 10.0
+
+# ── Mixed output event queue audio limit ─────────────────────────────────────
+# `_queue` carries both disposable TTS audio (`Msg.audio`) and non-disposable
+# control/transcript/lifecycle events (`said`, `heard`, `calls`, `turn_end`,
+# `None` sentinel) in strict FIFO order.
+# 24 kHz mono 16-bit PCM in 50 ms slices = 2,400 B/chunk; 600 items = 30.0 s
+# (1,440,000 B, ~1.37 MiB), matching `main.AUDIO_IN_QUEUE_MAXSIZE`.
+MAX_OUTPUT_AUDIO_QUEUE = 600
+MAX_OUTPUT_AUDIO_BYTES = (
+    int(_a.SPEAKER_RATE * 30.0) * _a.SAMPLE_WIDTH * _a.CHANNELS
+)
+_QUEUE_OVERFLOW_LOG_INTERVAL_S = 10.0
+
+
+def _is_audio_msg(msg: Optional[Msg]) -> bool:
+    """Return True only for pure disposable TTS audio events."""
+    return (
+        msg is not None
+        and bool(msg.data)
+        and msg.server_content is None
+        and msg.tool_call is None
+        and getattr(msg, "session_resumption_update", None) is None
+    )
+
+
+class _MixedEventQueue:
+    """Single FIFO queue that bounds disposable audio without dropping or blocking control events."""
+
+    def __init__(
+        self,
+        max_audio_items: int = MAX_OUTPUT_AUDIO_QUEUE,
+        max_audio_bytes: int = MAX_OUTPUT_AUDIO_BYTES,
+        on_audio_drop: Callable[[int, int], None] | None = None,
+    ) -> None:
+        if max_audio_items < 1:
+            raise ValueError("max_audio_items must be >= 1")
+        if max_audio_bytes < _a.SAMPLE_WIDTH:
+            raise ValueError("max_audio_bytes must be >= one PCM sample")
+        self._items: collections.deque[Optional[Msg]] = collections.deque()
+        self._waiters: collections.deque[asyncio.Future[None]] = collections.deque()
+        self._max_audio_items = int(max_audio_items)
+        self._max_audio_bytes = int(max_audio_bytes)
+        self._audio_count = 0
+        self._audio_bytes = 0
+        self.audio_drops = 0
+        self.audio_dropped_bytes = 0
+        self.audio_rejected = 0
+        self._on_audio_drop = on_audio_drop
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return not self._items
+
+    @property
+    def audio_count(self) -> int:
+        return self._audio_count
+
+    @property
+    def audio_bytes(self) -> int:
+        return self._audio_bytes
+
+    def _wakeup_next(self) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+
+    def _evict_oldest_audio(self) -> bool:
+        for idx, item in enumerate(self._items):
+            if _is_audio_msg(item):
+                del self._items[idx]
+                sz = len(item.data or b"") if item is not None else 0
+                self._audio_count -= 1
+                self._audio_bytes -= sz
+                self.audio_drops += 1
+                self.audio_dropped_bytes += sz
+                return True
+        return False
+
+    def put_nowait(self, msg: Optional[Msg]) -> None:
+        if _is_audio_msg(msg) and msg is not None and msg.data is not None:
+            sz = len(msg.data)
+            # An individual frame larger than the complete budget cannot be
+            # retained without violating the queue's documented invariant.
+            # Reject it before evicting retained audio or waking a consumer.
+            if sz > self._max_audio_bytes:
+                self.audio_drops += 1
+                self.audio_dropped_bytes += sz
+                self.audio_rejected += 1
+                if self._on_audio_drop is not None:
+                    self._on_audio_drop(self.audio_drops, self.audio_dropped_bytes)
+                return
+            dropped = 0
+            while self._audio_count > 0 and (
+                self._audio_count >= self._max_audio_items
+                or self._audio_bytes + sz > self._max_audio_bytes
+            ):
+                if not self._evict_oldest_audio():
+                    break
+                dropped += 1
+            self._items.append(msg)
+            self._audio_count += 1
+            self._audio_bytes += sz
+            if dropped and self._on_audio_drop is not None:
+                self._on_audio_drop(self.audio_drops, self.audio_dropped_bytes)
+        else:
+            self._items.append(msg)
+        self._wakeup_next()
+
+    async def put(self, msg: Optional[Msg]) -> None:
+        self.put_nowait(msg)
+
+    def get_nowait(self) -> Optional[Msg]:
+        if not self._items:
+            raise asyncio.QueueEmpty
+        item = self._items.popleft()
+        if _is_audio_msg(item) and item is not None and item.data is not None:
+            self._audio_count -= 1
+            self._audio_bytes -= len(item.data)
+        return item
+
+    async def get(self) -> Optional[Msg]:
+        while not self._items:
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                waiter.cancel()
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+                if self._items and not waiter.cancelled():
+                    self._wakeup_next()
+                raise
+        return self.get_nowait()
+
+    def discard_audio(self) -> int:
+        """Drop all pending disposable audio frames while keeping control events intact."""
+        if self._audio_count == 0:
+            return 0
+        kept: collections.deque[Optional[Msg]] = collections.deque()
+        removed = 0
+        for item in self._items:
+            if _is_audio_msg(item):
+                removed += 1
+            else:
+                kept.append(item)
+        self._items = kept
+        self._audio_count = 0
+        self._audio_bytes = 0
+        return removed
+
 # ── Stopping a model that will not stop ──────────────────────────────────────
 # Gemini Live ends a turn itself. A chat API does not: every tool result is a
 # fresh request, and if the model answers it with the same tool call again, the
@@ -107,12 +277,18 @@ class PipelineEngine:
     """STT -> LLM -> TTS, wearing the Live session's interface."""
 
     def __init__(self, llm, stt=None, tts=None, *, config=None,
-                 log=None, history_chars: int = _DEFAULT_HISTORY_CHARS):
+                 log=None, history_chars: int = _DEFAULT_HISTORY_CHARS,
+                 max_mic_bytes: int = MAX_MIC_BYTES,
+                 max_output_audio_items: int = MAX_OUTPUT_AUDIO_QUEUE,
+                 max_output_audio_bytes: int = MAX_OUTPUT_AUDIO_BYTES):
+        if max_mic_bytes < _a.SAMPLE_WIDTH:
+            raise ValueError("max_mic_bytes must be at least one PCM sample")
         self._llm = llm
         self._stt = stt
         self._tts = tts
         self._log = log or (lambda m: None)
         self._history_chars = history_chars
+        self._max_mic_bytes = int(max_mic_bytes)
 
         self.caps = dict(DEFAULT_CAPS)
         llm_caps = getattr(llm, "caps", {}) or {}
@@ -141,7 +317,12 @@ class PipelineEngine:
             self._read_config(config)
 
         self._history: list[dict] = []
-        self._queue: asyncio.Queue = asyncio.Queue()
+        self._queue_overflow_log_at = 0.0
+        self._queue: _MixedEventQueue = _MixedEventQueue(
+            max_audio_items=max_output_audio_items,
+            max_audio_bytes=max_output_audio_bytes,
+            on_audio_drop=self._on_output_audio_drop,
+        )
         self._gen: Optional[asyncio.Task] = None
         self._closed = False
         # Tool calls handed out and not yet answered. A model that emits two
@@ -159,9 +340,13 @@ class PipelineEngine:
         self._followup = False
         self._mic: list[bytes] = []
         self._mic_bytes = 0
+        self._mic_overflow_drops = 0
+        self._mic_overflow_bytes = 0
+        self._mic_overflow_log_at = 0.0
         # Turn detection state. `auto_turn` is off unless something switches it
         # on, so push-to-talk keeps behaving exactly as it does today.
         self.auto_turn = False
+        self.on_speech_activity: Callable[[], None] | None = None
         self._on_turn_end = None          # set by main.py: what to do on a flush
         self._vad_floor = _VAD_ABSOLUTE_MIN
         self._vad_speech_ms = 0.0
@@ -241,6 +426,54 @@ class PipelineEngine:
             cut += 1
         return self._history[cut:]
 
+    def _append_mic_chunk(self, data: bytes) -> None:
+        """Append PCM chunk to `_mic` while enforcing `self._max_mic_bytes`.
+
+        Overflow policy: drop-oldest whole chunks from the front (rolling window
+        of the most recent audio). If a single chunk exceeds `self._max_mic_bytes`,
+        keep only its trailing sample-aligned bytes so memory stays strictly bounded
+        without splitting 16-bit PCM samples.
+        """
+        max_bytes = getattr(self, "_max_mic_bytes", MAX_MIC_BYTES)
+        dropped_chunks = 0
+        dropped_bytes = 0
+
+        if len(data) > max_bytes:
+            aligned_cap = max_bytes - (max_bytes % _a.SAMPLE_WIDTH)
+            dropped_chunks += len(self._mic) + 1
+            dropped_bytes += self._mic_bytes + max(0, len(data) - aligned_cap)
+            if aligned_cap > 0:
+                tail = data[-aligned_cap:]
+                self._mic = [tail]
+                self._mic_bytes = len(tail)
+            else:
+                self._mic = []
+                self._mic_bytes = 0
+        else:
+            self._mic.append(data)
+            self._mic_bytes += len(data)
+            while self._mic_bytes > max_bytes and self._mic:
+                evicted = self._mic.pop(0)
+                self._mic_bytes -= len(evicted)
+                dropped_chunks += 1
+                dropped_bytes += len(evicted)
+
+        if dropped_chunks:
+            self._mic_overflow_drops = getattr(self, "_mic_overflow_drops", 0) + dropped_chunks
+            self._mic_overflow_bytes = getattr(self, "_mic_overflow_bytes", 0) + dropped_bytes
+            now = time.monotonic()
+            last_at = getattr(self, "_mic_overflow_log_at", 0.0)
+            if last_at <= 0.0 or (now - last_at) >= _MIC_OVERFLOW_LOG_INTERVAL_S:
+                self._mic_overflow_log_at = now
+                max_s = max_bytes / float(_a.MIC_RATE * _a.SAMPLE_WIDTH * _a.CHANNELS)
+                msg = (
+                    f"Microphone buffer reached {max_s:.1f}s limit ({max_bytes} B); "
+                    f"dropped oldest chunks (total_chunks={self._mic_overflow_drops}, "
+                    f"total_bytes={self._mic_overflow_bytes})."
+                )
+                self._log(f"SYS: {msg}")
+                _console(f"[Pipeline] {msg}")
+
     # ── the four methods main.py calls ───────────────────────────────────────
     async def send_realtime_input(self, *, audio) -> None:
         """Microphone PCM. Buffered until the turn ends; recognised then.
@@ -254,8 +487,7 @@ class PipelineEngine:
         data = _pcm_of(audio)
         if not data:
             return
-        self._mic.append(data)
-        self._mic_bytes += len(data)
+        self._append_mic_chunk(data)
         if self.auto_turn:
             await self._watch_for_turn_end(data)
 
@@ -284,6 +516,7 @@ class PipelineEngine:
         if rms >= threshold:
             self._vad_speech_ms += ms
             self._vad_quiet_ms = 0.0
+            self._notify_speech_activity()
             if self._vad_speech_ms >= _VAD_MIN_SPEECH_MS:
                 self._vad_started = True
             return
@@ -308,6 +541,27 @@ class PipelineEngine:
         self._vad_speech_ms = 0.0
         self._vad_quiet_ms = 0.0
         self._vad_started = False
+
+    def _notify_speech_activity(self) -> None:
+        cb = getattr(self, "on_speech_activity", None)
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def set_auto_turn(self, enabled: bool) -> None:
+        """Enable or disable automatic VAD turn detection."""
+        self.auto_turn = bool(enabled)
+        if not self.auto_turn:
+            self._reset_vad()
+
+    def reset_input_buffer(self) -> None:
+        """Discard buffered microphone PCM and reset VAD state."""
+        self._mic = []
+        self._mic_bytes = 0
+        self._mic_overflow_log_at = 0.0
+        self._reset_vad()
 
     async def send_client_content(self, *, turns, turn_complete: bool = True) -> None:
         """A user turn: text, an image, or both. Starts a generation."""
@@ -376,10 +630,25 @@ class PipelineEngine:
                 return
             yield msg
 
+    def _on_output_audio_drop(self, total_drops: int, total_bytes: int) -> None:
+        now = time.monotonic()
+        last_at = getattr(self, "_queue_overflow_log_at", 0.0)
+        if last_at <= 0.0 or (now - last_at) >= _QUEUE_OVERFLOW_LOG_INTERVAL_S:
+            self._queue_overflow_log_at = now
+            msg = (
+                f"Pipeline output audio queue full; dropped oldest audio "
+                f"(total_chunks={total_drops}, total_bytes={total_bytes})."
+            )
+            self._log(f"SYS: {msg}")
+            _console(f"[Pipeline] {msg}")
+
     async def close(self) -> None:
         self._closed = True
         if self._gen and not self._gen.done():
             self._gen.cancel()
+        self.reset_input_buffer()
+        self._queue.discard_audio()
+        self._queue_overflow_log_at = 0.0
         await self._queue.put(None)
 
     async def warmup(self) -> None:
@@ -404,14 +673,18 @@ class PipelineEngine:
 
     # ── interruption ─────────────────────────────────────────────────────────
     def interrupt(self) -> None:
-        """Stop the current generation. Called when the user talks over it.
+        """Stop the current generation and clear buffered mic audio.
 
-        The generation is cancelled but the history is left as it is: whatever
-        was already said was heard, and deleting it would make the assistant
-        deny having said something the user is replying to.
+        The generation is cancelled and any un-flushed microphone buffer is
+        discarded so stale audio cannot leak into the next turn, while the
+        conversation history is left intact: whatever was already said was
+        heard, and deleting it would make the assistant deny having said
+        something the user is replying to.
         """
         if self._gen and not self._gen.done():
             self._gen.cancel()
+        self.reset_input_buffer()
+        self._queue.discard_audio()
 
     # ── generation ───────────────────────────────────────────────────────────
     def _queue_generation(self) -> None:
@@ -759,9 +1032,17 @@ class PipelineEngine:
         the engine should not be the thing guessing when someone stopped
         talking.
         """
-        if self._stt is None or not self._mic:
+        if self._closed or self._stt is None:
+            if self._mic:
+                self.reset_input_buffer()
+            return ""
+        if not self._mic:
+            self._mic_bytes = 0
             return ""
         pcm, self._mic, self._mic_bytes = b"".join(self._mic), [], 0
+        self._mic_overflow_log_at = 0.0
+        self._reset_vad()
+        self._notify_speech_activity()
         from . import audio as _a
 
         self._timing = {"heard_s": _a.duration_s(pcm, sample_rate)}
@@ -770,6 +1051,8 @@ class PipelineEngine:
             text = (await self._stt.transcribe(pcm, sample_rate)).strip()
         except Exception as e:
             self._report("speech recognition", self._stt, e)
+            return ""
+        if self._closed:
             return ""
         self._timing["stt"] = time.monotonic() - t0
         if text:
@@ -780,6 +1063,7 @@ class PipelineEngine:
             #
             # It also clears main.py's stall watchdog immediately, so a local
             # model taking its time never looks like a dead connection.
+            self._notify_speech_activity()
             await self._emit(Msg.heard(text))
             await self.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]})

@@ -98,23 +98,11 @@ def _format_status_mask(mask: int) -> str:
     return ", ".join(labels) if labels else "none"
 
 
-def _close_stream_object(stream: Any, used_context_manager: bool) -> None:
+def _close_stream_object(stream: Any, used_context_manager: bool) -> bool:
     """Best-effort close for either context-manager or stop/close streams."""
-    if stream is None:
-        return
-    if used_context_manager and hasattr(stream, "__exit__"):
-        try:
-            stream.__exit__(None, None, None)
-            return
-        except Exception:
-            pass
-    for method_name in ("stop", "close"):
-        fn = getattr(stream, method_name, None)
-        if callable(fn):
-            try:
-                fn()
-            except Exception:
-                pass
+    from core import audio_devices
+
+    return audio_devices.close_stream_safely(stream, used_context_manager=used_context_manager)
 
 
 class MicrophoneSupervisor:
@@ -140,6 +128,7 @@ class MicrophoneSupervisor:
         probe_guard_getter: Callable[[], Any] | None = None,
         on_frame: Callable[[Any, asyncio.AbstractEventLoop | None], None],
         notify: Callable[[str], None] | None = None,
+        on_unreleased_stream: Callable[[], None] | None = None,
         audio_log: runtime_log.ComponentLogger | None = None,
         audio_rate_log: runtime_log.RateLimitedLogger | None = None,
         poll_interval_s: float = 0.1,
@@ -162,6 +151,7 @@ class MicrophoneSupervisor:
         self._probe_guard_getter = probe_guard_getter
         self._on_frame = on_frame
         self._notify = notify or (lambda _msg: None)
+        self._on_unreleased_stream = on_unreleased_stream
         self._audio_log = audio_log or runtime_log.get_logger("audio")
         self._audio_rate_log = audio_rate_log or runtime_log.RateLimitedLogger(
             self._audio_log, interval_s=5.0
@@ -278,8 +268,23 @@ class MicrophoneSupervisor:
         self.emergency_close()
         return True
 
+    def _mark_unreleased_stream(self) -> None:
+        cb = self._on_unreleased_stream
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
     def emergency_close(self) -> None:
         """Synchronized, idempotent fallback close used only when run() is inactive."""
+        guard_ctx: Any = None
+        if self._probe_guard_getter is not None:
+            try:
+                guard_ctx = self._probe_guard_getter()
+            except Exception:
+                guard_ctx = None
         with self._stream_lock:
             if (
                 self._run_active
@@ -302,9 +307,21 @@ class MicrophoneSupervisor:
             if stream is not None:
                 self._closing_in_progress = True
         if stream is not None:
+            closed = False
             try:
-                _close_stream_object(stream, used_ctx)
-                self._audio_log.info("Mic stream closed via emergency fallback")
+                if guard_ctx is not None:
+                    with guard_ctx:
+                        closed = _close_stream_object(stream, used_ctx)
+                else:
+                    closed = _close_stream_object(stream, used_ctx)
+                if closed:
+                    self._audio_log.info("Mic stream closed via emergency fallback")
+                else:
+                    self._mark_unreleased_stream()
+                    self._audio_log.warning("Mic stream emergency close did not complete cleanly")
+            except Exception as exc:
+                self._mark_unreleased_stream()
+                self._audio_log.exception_safe("Mic stream emergency close failed", exc)
             finally:
                 with self._stream_lock:
                     self._closing_in_progress = False
@@ -421,7 +438,8 @@ class MicrophoneSupervisor:
                         raw_stream.start()
                     return raw_stream, False
                 except Exception:
-                    _close_stream_object(raw_stream, used_context_manager=False)
+                    if not _close_stream_object(raw_stream, used_context_manager=False):
+                        self._mark_unreleased_stream()
                     raise
 
             callback = self._make_callback(telemetry)
@@ -523,9 +541,11 @@ class MicrophoneSupervisor:
             if stale_stream is not None:
                 if guard_ctx is not None:
                     with guard_ctx:
-                        _close_stream_object(stale_stream, used_ctx)
+                        stale_closed = _close_stream_object(stale_stream, used_ctx)
                 else:
-                    _close_stream_object(stale_stream, used_ctx)
+                    stale_closed = _close_stream_object(stale_stream, used_ctx)
+                if not stale_closed:
+                    self._mark_unreleased_stream()
                 return False, None, None
 
             print("[JARVIS] 🎤 Mic stream open")
@@ -555,12 +575,13 @@ class MicrophoneSupervisor:
             if stream is not None:
                 self._closing_in_progress = True
         if stream is not None:
+            closed = False
             try:
                 if guard_ctx is not None:
                     with guard_ctx:
-                        _close_stream_object(stream, used_ctx)
+                        closed = _close_stream_object(stream, used_ctx)
                 else:
-                    _close_stream_object(stream, used_ctx)
+                    closed = _close_stream_object(stream, used_ctx)
                 if telemetry is not None:
                     self._audio_log.info(
                         f"Mic stream closing (overflow={telemetry.overflow}, "
@@ -569,6 +590,12 @@ class MicrophoneSupervisor:
                     )
                 else:
                     self._audio_log.info("Mic stream closing")
+                if not closed:
+                    self._mark_unreleased_stream()
+                    self._audio_log.warning("Mic stream cleanup did not complete cleanly")
+            except Exception as exc:
+                self._mark_unreleased_stream()
+                self._audio_log.exception_safe("Mic stream close failed", exc)
             finally:
                 with self._stream_lock:
                     self._closing_in_progress = False
@@ -741,12 +768,23 @@ class MicrophoneSupervisor:
             # The worker wrapper sets this in its finally block. A completed
             # executor future should imply idle, but retain this guard so that
             # shutdown never reports completion based on a stale future state.
-            if not self._worker_idle.is_set():
-                try:
-                    await asyncio.to_thread(self._worker_idle.wait)
-                except asyncio.CancelledError:
-                    cancellation_pending = True
-                    continue
+            while not self._worker_idle.is_set():
+                wait_fut = asyncio.ensure_future(asyncio.to_thread(self._worker_idle.wait, 0.25))
+                failed = False
+                while not wait_fut.done():
+                    try:
+                        await asyncio.shield(wait_fut)
+                    except asyncio.CancelledError:
+                        cancellation_pending = True
+                        continue
+                    except Exception:
+                        failed = True
+                        break
+                if failed and not self._worker_idle.is_set():
+                    try:
+                        await asyncio.sleep(0.05)
+                    except asyncio.CancelledError:
+                        cancellation_pending = True
 
             with self._stream_lock:
                 has_stream = self._stream is not None

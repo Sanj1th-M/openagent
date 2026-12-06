@@ -124,14 +124,19 @@ class JarvisUI:
         self._win.raise_()
         self._win.activateWindow()
 
+    def _is_closing(self) -> bool:
+        win = getattr(self, "_win", None)
+        return bool(win is None or getattr(win, "_closing", False))
+
     @property
     def muted(self) -> bool:
         return self._win._muted
 
     @muted.setter
     def muted(self, v: bool):
-        if v != self._win._muted:
-            self._win._toggle_mute()
+        if self._is_closing():
+            return
+        self._win._mute_sig.emit(bool(v))
 
     @property
     def current_file(self) -> str | None:
@@ -187,15 +192,21 @@ class JarvisUI:
 
     def set_screen_sharing(self, active: bool) -> None:
         """Thread-safe: update the visible live screen-sharing indicator."""
+        if self._is_closing():
+            return
         self._win._screen_share_sig.emit(bool(active))
 
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
+        if self._is_closing():
+            return
         self._win._confirm_sig.emit(str(title)[:120], str(detail)[:300])
 
     def hide_confirm(self) -> None:
         """Thread-safe: take the gate down."""
+        if self._is_closing():
+            return
         self._win._confirm_hide_sig.emit()
 
     @property
@@ -238,10 +249,34 @@ class JarvisUI:
     def wake_get_state(self, cb):
         self._win.wake_get_state = cb
 
+    @property
+    def wake_is_ready(self):
+        return getattr(self._win, "wake_is_ready", None)
+
+    @wake_is_ready.setter
+    def wake_is_ready(self, cb):
+        self._win.wake_is_ready = cb
+
+    @property
+    def on_wake_install(self):
+        return getattr(self._win, "on_wake_install", None)
+
+    @on_wake_install.setter
+    def on_wake_install(self, cb):
+        self._win.on_wake_install = cb
+
+    def refresh_wake_buttons(self) -> None:
+        """Thread-safe: ask the Controls drawer to refresh wake-word buttons."""
+        if self._is_closing():
+            return
+        self._win._wake_btns_sig.emit()
+
     def set_audio_level(self, level: float) -> None:
         """Thread-safe: feed a 0.0–1.0 live audio level to the HUD waveform.
         Called from the audio threads; a plain float store is atomic under the
         GIL, so no signal/lock is needed for this cosmetic value."""
+        if self._is_closing():
+            return
         try:
             self._win.hud.set_audio_level(level)
         except Exception:
@@ -249,6 +284,8 @@ class JarvisUI:
 
     def glance(self, dx: float, dy: float, hold: float = 1.1) -> None:
         """Ask the avatar to look somewhere for a moment (see HoloAvatar.glance)."""
+        if self._is_closing():
+            return
         try:
             self._win.hud.glance(dx, dy, hold)
         except Exception:
@@ -270,30 +307,46 @@ class JarvisUI:
     def on_push_to_talk(self, cb):
         self._win.on_push_to_talk = cb
 
+    def set_ptt_shortcut(self, needed: bool) -> None:
+        """Thread-safe: bind or unbind the window-scoped push-to-talk shortcut."""
+        if self._is_closing():
+            return
+        self._win._ptt_shortcut_sig.emit(bool(needed))
+
     def push_visemes(self, frames, hop: float, at: float) -> None:
         """Thread-safe: post a schedule of (level, openness, width) mouth frames
         for JARVIS's own speech. `at` is the wall-clock time the batch begins to
         sound, not the time of the call. See HudCanvas.push_visemes()."""
+        if self._is_closing():
+            return
         try:
             self._win.hud.push_visemes(frames, hop, at)
         except Exception:
             pass
 
     def notify_phone_connected(self) -> None:
+        if self._is_closing():
+            return
         self._win.notify_phone_connected()
 
     def set_state(self, state: str):
+        if self._is_closing():
+            return
         self._win.emit_state(state)
 
     def write_log(self, text: str):
+        if self._is_closing():
+            return
         self._win._log_sig.emit(text)
 
     def wait_for_api_key(self):
-        while not self._win._ready:
+        while not self._win._ready and not self._is_closing():
             time.sleep(0.1)
 
     def show_content(self, title: str, text: str):
         """Thread-safe: display content in the panel below the HUD."""
+        if self._is_closing():
+            return
         self._win._content_sig.emit(title[:48], text[:4000])
 
     def show_code_job(self, job: dict) -> None:
