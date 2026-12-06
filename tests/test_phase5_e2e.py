@@ -265,6 +265,7 @@ def test_e2e_wake_word_to_conversation_and_sleep_lifecycle(tmp_path: Path) -> No
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),
@@ -404,6 +405,7 @@ def test_e2e_mic_disconnect_and_reconnect_recovery(tmp_path: Path) -> None:
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),
@@ -477,6 +479,7 @@ def test_e2e_sleep_and_wake_recovery_with_ptt_isolation() -> None:
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),
@@ -500,7 +503,10 @@ def test_e2e_sleep_and_wake_recovery_with_ptt_isolation() -> None:
             gen_before = jarvis._ptt_generation
             assert jarvis.sleep("timeout") is True
             assert jarvis._ptt_generation > gen_before
+            assert jarvis._ptt_valid_min_gen == jarvis._ptt_generation
             assert not jarvis._awake
+            assert jarvis._wake_detector is not None
+            assert jarvis._wake_detector._reset_gen >= 1
 
             # Wake again via wake word and verify recovery
             streams[0].push_pcm(0, frames=1280)
@@ -537,12 +543,19 @@ def test_e2e_unexpected_shutdown_and_recovery() -> None:
     )
 
     async def scenario() -> None:
-        # Run 1: crashes mid-session, then finish() is called
+        # Run 1: crashes mid-session, enters recovery backoff, then finish() is called
         jarvis1 = _make_jarvis(_HeadlessUI(), wake_enabled=False)
+        backoff_entered = asyncio.Event()
+
+        async def _fast_backoff_fn(delay: float) -> bool:
+            backoff_entered.set()
+            return await _fast_backoff(jarvis1, delay)
+
         with (
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),
@@ -559,11 +572,12 @@ def test_e2e_unexpected_shutdown_and_recovery() -> None:
             patch.object(
                 jarvis1,
                 "_wait_backoff_or_shutdown",
-                side_effect=lambda d: _fast_backoff(jarvis1, d),
+                side_effect=_fast_backoff_fn,
             ),
         ):
             run1 = asyncio.create_task(jarvis1.run())
             await _wait_until(lambda: len(streams) >= 1 and streams[0].active)
+            await asyncio.wait_for(backoff_entered.wait(), timeout=3.0)
             await _finish_and_await(jarvis1, run1)
 
         # Run 2: fresh instance recovers cleanly after prior unexpected shutdown
@@ -572,6 +586,7 @@ def test_e2e_unexpected_shutdown_and_recovery() -> None:
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),
@@ -623,6 +638,7 @@ def test_e2e_audio_thread_and_asyncio_resource_cleanup() -> None:
             patch.object(app_main, "sd", fake_sd),
             patch.object(app_main, "get_input_device", return_value=""),
             patch.object(app_main.audio_devices, "resolve", return_value=None),
+            patch.object(app_main.audio_devices, "list_devices", return_value=[]),
             patch.object(app_main.audio_devices, "configure"),
             patch.object(app_main.audio_devices, "prefetch"),
             patch.object(app_main, "_gemini_usable", return_value=True),

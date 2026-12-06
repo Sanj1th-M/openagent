@@ -11,9 +11,9 @@
 Runtime logging is implemented in [`core/runtime_log.py`](../core/runtime_log.py) with the following design controls:
 
 - **Persistent Rotating Storage:** Uses `_SafeRotatingFileHandler` (subclass of `logging.handlers.RotatingFileHandler`) writing `openagent.log` with `DEFAULT_MAX_BYTES = 2 MiB` and `DEFAULT_BACKUP_COUNT = 5`.
-- **Safe Directory Resolution & Symlink Defense:** `get_log_dir()` probes OS-appropriate user-writable locations (`%LOCALAPPDATA%/OpenAgent/logs` on Windows, `~/Library/Application Support/OpenAgent/logs` on macOS, `$XDG_STATE_HOME`/`~/.local/state/openagent/logs` on Linux), falling back to a private temp directory (`tempfile.mkdtemp(prefix="openagent-logs-")`). `_is_safe_owned_dir()` and `_probe_writable_dir()` reject symlinks, verify directory ownership on POSIX (`st_uid == os.getuid()`), and open files with `os.O_NOFOLLOW` and `0o600` permissions.
+- **Safe Directory Resolution & Symlink Defense:** `get_log_dir()` checks `OPENAGENT_LOG_DIR` first, then probes OS-appropriate user-writable locations (`%LOCALAPPDATA%/OpenAgent/logs` on Windows, `~/Library/Application Support/OpenAgent/logs` on macOS, `$XDG_STATE_HOME` first and `$XDG_DATA_HOME` second or `~/.local/state/openagent/logs` on Linux), falling back to a private temp directory (`tempfile.mkdtemp(prefix="openagent-logs-")`). `_is_safe_owned_dir()` and `_probe_writable_dir()` reject symlinks, verify directory ownership on POSIX (`st_uid == os.getuid()`), and open files with `os.O_NOFOLLOW` and `0o600` permissions.
 - **Structured Format:** `%(asctime)s.%(msecs)03d %(levelname)s [%(component)s] [%(threadName)s] %(message)s` (`%Y-%m-%d %H:%M:%S`).
-- **Secret & Credential Redaction:** `_RedactingFilter` and `sanitize_text()` scrub registered runtime secrets (`register_secret()`), known secret environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`), Google/OpenAI/Anthropic key patterns, Bearer/Basic headers, URL query parameters, and quoted/unquoted credential fields before truncation (`MAX_LOG_LINE_LEN = 2000`).
+- **Secret & Credential Redaction:** `_RedactingFilter` and `sanitize_text()` scrub registered runtime secrets (`register_secret()`, minimum length 8 characters) and known secret environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, also minimum length 8 characters for exact-value matching via `_known_secrets()`), plus Google/OpenAI/Anthropic key patterns, Bearer/Basic headers, URL query parameters, and quoted/unquoted credential fields before truncation (`MAX_LOG_LINE_LEN = 2000`).
 - **Non-Crashing & Low-Overhead Helpers:** `ComponentLogger` (`get_logger(component)`) and `exception_safe()` catch all logging/formatting errors so logging never crashes the caller. `RateLimitedLogger` aggregates high-frequency events (e.g., dropped audio frames, threshold misses) by key and `interval_s`.
 
 ---
@@ -27,7 +27,7 @@ Verified integration of `core.runtime_log` across runtime modules:
 | Application & Voice Session | `main.py` | `JarvisLive` init, interpreter/venv diagnostics, `SLEEPING <-> AWAKE` state transitions, Gemini session connect/error/terminate/reconnect, shutdown requested/complete |
 | Microphone Supervision | `core/mic_supervisor.py` | Stream initialization, stream open, disconnect/inactive detection, exponential backoff recovery, PortAudio status/callback errors, stream closing |
 | Wake-Word Detection | `core/wake_word.py` | Detector init, worker thread start/stop, threshold/score diagnostics, feed error/dropped-frame counters |
-| Audio Devices, TTS & Installer | `core/audio_devices.py`, `core/tts.py`, `core/installer.py` | Device resolution/probe diagnostics, TTS failures, environment/dependency checks |
+| Audio Devices, TTS & Installer | `core/audio_devices.py`, `core/tts.py`, `core/installer.py` | Device resolution/probe diagnostics, Kokoro/playback error logging (note: `TTSPlayer.speak()` still prints synthesis errors to stdout rather than `runtime_log`), environment/dependency checks |
 
 ---
 
@@ -40,7 +40,7 @@ Phase 5 verification spans three dedicated test suites alongside the existing Ph
   1. `test_e2e_wake_word_to_conversation_and_sleep_lifecycle` — `SLEEPING` → wake-word trigger → `AWAKE` → PCM audio forwarded to session → `sleep()` → clean shutdown.
   2. `test_e2e_repeated_start_stop_cycles` — 3 sequential `JarvisLive.run()` / `finish()` cycles with queue, detector, and stream verification.
   3. `test_e2e_mic_disconnect_and_reconnect_recovery` — simulated stream disconnect + transient open failure + automatic recovery without dropping the voice session.
-  4. `test_e2e_sleep_and_wake_recovery_with_ptt_isolation` — `sleep()` advances `_ptt_generation` and resets detector before subsequent wake recovery.
+  4. `test_e2e_sleep_and_wake_recovery_with_ptt_isolation` — `sleep()` advances `_ptt_generation`, enforces `_ptt_valid_min_gen`, and resets the wake detector before subsequent wake recovery.
   5. `test_e2e_unexpected_shutdown_and_recovery` — mid-session exception + `finish()` followed by clean fresh `JarvisLive` startup.
   6. `test_e2e_audio_thread_and_asyncio_resource_cleanup` — baseline vs post-teardown thread, `asyncio.all_tasks()`, queue, detector, and stream balance checks.
 - **Long-Running Reliability (`tests/test_phase5_reliability.py`, 6 tests):**
