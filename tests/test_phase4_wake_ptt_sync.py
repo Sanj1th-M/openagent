@@ -814,3 +814,155 @@ def test_dashboard_wake_callback_wiring() -> None:
     assert len(bound_callbacks) == 1
     bound_callbacks[0]()
     assert jarvis2._awake is True
+
+
+def test_ptt_release_preserves_inflight_frame_and_isolates_next_press() -> None:
+    """Release keeps already-captured frames for that turn without draining the next press."""
+    ui = _HeadlessUI()
+    jarvis = _make_jarvis(ui, wake_enabled=False, ptt_enabled=False)
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.received: list[bytes] = []
+            self.flushes: list[list[bytes]] = []
+            self.flush_count = 0
+            self.flush_done = asyncio.Event()
+
+        async def send_realtime_input(self, *, audio: Any) -> None:
+            self.received.append(bytes(getattr(audio, "data", b"")))
+
+        async def flush_microphone(self, _sample_rate: int) -> str:
+            self.flushes.append(list(self.received))
+            self.received.clear()
+            self.flush_count += 1
+            if self.flush_count >= 2:
+                self.flush_done.set()
+            return ""
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        jarvis._loop = loop
+        jarvis.out_queue = asyncio.Queue(maxsize=10)
+        jarvis._realtime_send_lock = asyncio.Lock()
+        engine = _Engine()
+        jarvis.session = engine
+        jarvis._engine = engine  # type: ignore[assignment]
+
+        with patch("core.hotkey.PushToTalk.start", return_value="window"):
+            jarvis.set_push_to_talk(True)
+
+        # Turn 1: frame scheduled on the real loop before release must be preserved.
+        jarvis._on_ptt(True)
+        jarvis._tail_until = 0.0
+        frame1 = np.array([11, 12], dtype=np.int16)
+        app_main.JarvisLive._handle_mic_frame(jarvis, frame1, loop)
+        jarvis._on_ptt(False)
+
+        # Turn 2 begins before Turn 1's _flush_ptt_turn coroutine runs.
+        jarvis._on_ptt(True)
+        frame2 = np.array([21, 22], dtype=np.int16)
+        app_main.JarvisLive._handle_mic_frame(jarvis, frame2, loop)
+        jarvis._on_ptt(False)
+
+        await asyncio.wait_for(engine.flush_done.wait(), timeout=2.0)
+        assert engine.flushes == [[frame1.tobytes()], [frame2.tobytes()]]
+
+    asyncio.run(scenario())
+
+
+def test_ptt_ignores_retired_watcher_callback() -> None:
+    """An exiting retired PushToTalk watcher must not release a newer watcher hold."""
+    ui = _HeadlessUI()
+    jarvis = _make_jarvis(ui, wake_enabled=False, ptt_enabled=False)
+    callbacks: list[Any] = []
+
+    class _FakePTT:
+        label = "Ctrl+Space"
+
+        def __init__(self, on_change: Any) -> None:
+            callbacks.append(on_change)
+
+        def start(self) -> str:
+            return "global"
+
+        def stop(self) -> None:
+            pass
+
+    with patch("core.hotkey.PushToTalk", _FakePTT):
+        jarvis.set_push_to_talk(True)
+        jarvis.set_push_to_talk(False)
+        jarvis.set_push_to_talk(True)
+
+    assert len(callbacks) == 2
+    old_cb, new_cb = callbacks
+    new_cb(True)
+    assert jarvis._ptt_held is True
+    old_cb(False)
+    assert jarvis._ptt_held is True
+    new_cb(False)
+    assert jarvis._ptt_held is False
+
+
+def test_routine_engine_shutdown_does_not_block_on_save_lock(tmp_path: Path) -> None:
+    """RoutineEngine.shutdown() must not block on _lock held during disk _save()."""
+    from core.routines.engine import RoutineEngine
+
+    eng = RoutineEngine(tmp_path / "routines.json", host=None, autostart=False)
+    eng.start()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with eng._lock:
+            entered.set()
+            release.wait(timeout=2.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert entered.wait(timeout=1.0) is True
+    try:
+        t0 = time.monotonic()
+        eng.shutdown(wait=0.05)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+    finally:
+        release.set()
+        holder.join(timeout=1.0)
+
+
+def test_wake_detector_discards_pre_reset_frame_and_triggers_on_error() -> None:
+    """Frames captured before reset() are discarded, and error limit invokes on_error."""
+    predictions: list[int] = []
+    detections: list[int] = []
+    error_fired = threading.Event()
+
+    class _Model:
+        def predict(self, frame: Any) -> dict[str, float]:
+            val = int(frame[0])
+            predictions.append(val)
+            if val < 0:
+                raise RuntimeError("boom")
+            return {"hey_jarvis": 0.99}
+
+        def reset(self) -> None:
+            pass
+
+    fake_oww = SimpleNamespace(Model=lambda **_kw: _Model())
+    with patch.dict(
+        sys.modules, {"openwakeword": SimpleNamespace(), "openwakeword.model": fake_oww}
+    ):
+        det = WakeWordDetector(
+            on_detect=lambda: detections.append(1),
+            on_error=error_fired.set,
+        )
+        assert det.start() is True
+        # Enqueue a pre-reset frame and immediately reset before worker processes it.
+        det.feed(np.array([777], dtype=np.int16))
+        det.reset()
+        # Trigger the inference error limit.
+        for _ in range(10):
+            det.feed(np.array([-1], dtype=np.int16))
+        assert error_fired.wait(timeout=3.0) is True
+        assert detections == []
+        assert 777 not in predictions
+        det.stop()

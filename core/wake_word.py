@@ -295,8 +295,10 @@ class WakeWordDetector:
                  threshold: float = DEFAULT_THRESHOLD,
                  logger: Callable[[str], None] = print,
                  notify: Callable[[str], None] | None = None,
-                 models_dir: str | Path | None = None):
+                 models_dir: str | Path | None = None,
+                 on_error: Callable[[], None] | None = None):
         self._on_detect = on_detect
+        self._on_error = on_error
         self._threshold = threshold
         self._logger    = logger
         # See PluginRegistry: `logger` is the console and gets everything,
@@ -518,7 +520,8 @@ class WakeWordDetector:
         try:
             # frame_int16 is a numpy int16 array (possibly 2-D mono) — flatten to 1-D
             data = frame_int16[:, 0].copy() if getattr(frame_int16, "ndim", 1) > 1 else frame_int16.copy()
-            self._queue.put_nowait(data)
+            reset_gen = self._reset_gen
+            self._queue.put_nowait((reset_gen, data))
         except queue.Full:
             self._dropped_frames += 1
         except Exception:
@@ -526,13 +529,18 @@ class WakeWordDetector:
 
     def _loop(self, worker_gen: int = 0) -> None:
         consecutive_errors = 0
+        notify_error = False
         try:
             import numpy as np
 
             while self._running and self._worker_gen == worker_gen:
                 try:
-                    frame = self._queue.get()
+                    item = self._queue.get()
                     self._flush_feed_diagnostics()
+                    if isinstance(item, tuple) and len(item) == 2:
+                        frame_reset_gen, frame = item
+                    else:
+                        frame_reset_gen, frame = None, item
                     with self._state_lock:
                         model = self._model
                         worker_alive = (
@@ -547,6 +555,8 @@ class WakeWordDetector:
                         break
                     if should_reset:
                         self._reset_model(model)
+                    if frame_reset_gen is not None and frame_reset_gen != reset_gen:
+                        continue
                     scores = model.predict(np.asarray(frame, dtype=np.int16))
                     consecutive_errors = 0
                     score = 0.0
@@ -642,12 +652,14 @@ class WakeWordDetector:
                             if self._worker_gen == worker_gen:
                                 self._running = False
                                 self._ready = False
+                        notify_error = True
                         break
         except Exception as e:
             err_msg = runtime_log.format_exception(e)
             self._logger(f"Wake word: loop failed — {err_msg}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
             self._log.exception_safe("Wake-word loop failed", e)
+            notify_error = True
         finally:
             try:
                 self._flush_feed_diagnostics()
@@ -668,6 +680,11 @@ class WakeWordDetector:
                 self._log.error("Detector thread exited unexpectedly while _running=True")
             else:
                 self._log.info("Detector thread exited cleanly")
+            if notify_error and is_owner and self._on_error is not None:
+                try:
+                    self._on_error()
+                except Exception as e:
+                    self._log.exception_safe("Wake on_error callback error", e)
 
     def _drain(self) -> None:
         try:

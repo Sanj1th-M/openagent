@@ -221,10 +221,11 @@ class PushToTalk:
         with self._lock:
             if self._gen == gen:
                 self._scope = "window"
-                if self._thread is threading.current_thread():
-                    self._thread = None
                 if self._held:
                     self._held = False
                     notify_release = True
         if notify_release:
             self._notify(False)
+        with self._lock:
+            if self._gen == gen and self._thread is threading.current_thread():
+                self._thread = None

@@ -26,6 +26,7 @@ WHY THIS IS CACHED
 from __future__ import annotations
 
 import atexit
+import inspect
 import sys
 import threading
 import time
@@ -165,11 +166,30 @@ def disable_portaudio_atexit_if_unreleased() -> bool:
     return False
 
 
+def _accepts_ignore_errors(fn: Any) -> bool:
+    """Return True if *fn* accepts an ``ignore_errors`` keyword argument."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "ignore_errors" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool:
     """Best-effort stream cleanup; return whether every teardown step succeeded."""
     if stream is None:
         return True
-    if used_context_manager and hasattr(stream, "__exit__"):
+    stop_fn = getattr(stream, "stop", None)
+    close_fn = getattr(stream, "close", None)
+    # sounddevice 0.5.x Stream.__exit__/stop/close default to ignore_errors=True,
+    # which silently swallows native Pa_StopStream/Pa_CloseStream failures.
+    explicit_error_teardown = (
+        (callable(stop_fn) and _accepts_ignore_errors(stop_fn))
+        or (callable(close_fn) and _accepts_ignore_errors(close_fn))
+    )
+    if used_context_manager and hasattr(stream, "__exit__") and not explicit_error_teardown:
         try:
             stream.__exit__(None, None, None)
             return True
@@ -178,11 +198,13 @@ def close_stream_safely(stream: Any, used_context_manager: bool = False) -> bool
             succeeded = False
     else:
         succeeded = True
-    for method_name in ("stop", "close"):
-        fn = getattr(stream, method_name, None)
+    for fn in (stop_fn, close_fn):
         if callable(fn):
             try:
-                fn()
+                if _accepts_ignore_errors(fn):
+                    fn(ignore_errors=False)
+                else:
+                    fn()
             except Exception:
                 succeeded = False
     return succeeded

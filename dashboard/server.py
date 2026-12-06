@@ -1454,22 +1454,24 @@ class DashboardServer:
             #
             # Asking first costs a millisecond and turns that into a sentence.
             import socket as _socket
-            # No SO_REUSEADDR. On Windows that option lets a second socket bind a
-            # port another socket already holds — which is exactly the condition
-            # being tested for, so setting it made the probe always succeed.
+
+            target_port = SECURE_PORT if use_ssl else PORT
             _probe = _socket.socket()
+            _probe.settimeout(0.2)
             try:
-                _probe.bind(("0.0.0.0", SECURE_PORT if use_ssl else PORT))
-            except OSError as exc:
+                in_use = _probe.connect_ex(("127.0.0.1", target_port)) == 0
+            except OSError:
+                in_use = False
+            finally:
                 _probe.close()
+            if in_use:
                 self._bind_error = (
-                    f"port {SECURE_PORT if use_ssl else PORT} is already in use — "
+                    f"port {target_port} is already in use — "
                     f"another copy of JARVIS is probably running. Close it and "
-                    f"restart, or the phone dashboard will stay unreachable "
-                    f"({exc.__class__.__name__})")
+                    f"restart, or the phone dashboard will stay unreachable"
+                )
                 print(f"[Dashboard] {self._bind_error}")
                 return
-            _probe.close()
 
             print(f"[Dashboard] {self.get_url()}")
             print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")

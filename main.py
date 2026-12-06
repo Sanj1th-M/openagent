@@ -765,6 +765,8 @@ class JarvisLive:
         # then the voice loop verifies its generation before accepting a queued
         # frame.  Replacing the tuple is atomic while Python holds the GIL.
         self._ptt_generation        = 0
+        self._ptt_valid_min_gen     = 0
+        self._ptt_flushed_turn      = 0
         self._ptt_capture_state     = (False, False, 0)  # enabled, held, generation
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
@@ -896,6 +898,8 @@ class JarvisLive:
         self._wake_pub_lock    = threading.Lock()
         self._wake_toggle_lock = threading.Lock()
         self._wake_detector_lock = threading.Lock()
+        self._wake_recovery_attempts = 0
+        self._wake_recovery_active = False
         self._wake_start_lock  = threading.Lock()
         self._wake_workers_lock = threading.Lock()
         self._wake_seq         = 0
@@ -1104,11 +1108,14 @@ class JarvisLive:
                         on_detect=self._on_wake_detected,
                         logger=lambda m: print(f"[Wake] {m}"),
                         notify=lambda m: self.ui.write_log(f"SYS: {m}"),
+                        on_error=self._on_wake_detector_failed,
                     )
                 det = self._wake_detector
                 if det.ready:
                     return True
             ok = det.start()
+            if ok:
+                self._wake_recovery_attempts = 0
             self._rlog.info(f"_ensure_wake_detector start -> {ok}")
             if ok and getattr(self, "_shutdown_requested", False):
                 try:
@@ -1131,6 +1138,61 @@ class JarvisLive:
             f"thread={threading.current_thread().name})"
         )
         self.wake(reason="wake word", require_enabled=True)
+
+    def _on_wake_detector_failed(self) -> None:
+        """Recover at runtime when the wake-word detector hits its error limit."""
+        with self._lock_ctx("_wake_lock"):
+            if (
+                getattr(self, "_shutdown_requested", False)
+                or not getattr(self, "_wake_enabled", False)
+                or getattr(self, "_wake_recovery_active", False)
+            ):
+                return
+            token = getattr(self, "_wake_toggle_token", 0)
+            self._wake_recovery_active = True
+
+        def _recover() -> None:
+            backoffs = (1.0, 2.0, 4.0)
+            try:
+                for delay in backoffs:
+                    deadline = time.monotonic() + delay
+                    while time.monotonic() < deadline:
+                        if getattr(self, "_shutdown_requested", False):
+                            return
+                        with self._lock_ctx("_wake_lock"):
+                            if (
+                                not self._wake_enabled
+                                or getattr(self, "_wake_toggle_token", 0) != token
+                            ):
+                                return
+                        time.sleep(0.1)
+                    with self._lock_ctx("_wake_lock"):
+                        if (
+                            getattr(self, "_shutdown_requested", False)
+                            or not self._wake_enabled
+                            or getattr(self, "_wake_toggle_token", 0) != token
+                        ):
+                            return
+                    if self._ensure_wake_detector():
+                        self._rlog.info("Wake-word detector recovered after restart")
+                        return
+                with self._lock_ctx("_wake_lock"):
+                    should_wake = (
+                        not getattr(self, "_shutdown_requested", False)
+                        and self._wake_enabled
+                        and getattr(self, "_wake_toggle_token", 0) == token
+                        and not self._awake
+                    )
+                if should_wake:
+                    self._rlog.warning(
+                        "Wake-word recovery exhausted retries; exiting sleep mode"
+                    )
+                    self.wake(reason="wake word recovery", require_enabled=True)
+            finally:
+                with self._lock_ctx("_wake_lock"):
+                    self._wake_recovery_active = False
+
+        threading.Thread(target=_recover, daemon=True, name="wake-recovery").start()
 
     def _is_wake_seq_current(self, seq: int, expected_awake: bool) -> bool:
         with self._lock_ctx("_wake_lock"):
@@ -2243,7 +2305,12 @@ class JarvisLive:
                     self._ptt = None
                 else:
                     if self._ptt is None:
-                        self._ptt = PushToTalk(self._on_ptt)
+                        watcher_box: list[Any] = []
+                        ptt_obj = PushToTalk(
+                            lambda held, box=watcher_box: self._on_ptt(held, source=box[0])
+                        )
+                        watcher_box.append(ptt_obj)
+                        self._ptt = ptt_obj
                     ptt_obj = self._ptt
             if not enabled:
                 if ptt_obj is not None:
@@ -2284,10 +2351,12 @@ class JarvisLive:
         self._sync_ui_state()
         return scope
 
-    def _advance_ptt_generation_locked(self) -> int:
+    def _advance_ptt_generation_locked(self, *, invalidate_prior: bool = True) -> int:
         """Publish one atomic capture-state snapshot while `_ptt_lock` is held."""
         generation = int(getattr(self, "_ptt_generation", 0)) + 1
         self._ptt_generation = generation
+        if invalidate_prior:
+            self._ptt_valid_min_gen = generation
         self._ptt_capture_state = (
             bool(getattr(self, "_ptt_enabled", False)),
             bool(getattr(self, "_ptt_held", False)),
@@ -2295,7 +2364,7 @@ class JarvisLive:
         )
         return generation
 
-    def _on_ptt(self, held: bool) -> None:
+    def _on_ptt(self, held: bool, source: Any = None) -> None:
         """Chord pressed or released — may arrive on the hotkey thread."""
         held = bool(held)
         if getattr(self, "_shutdown_requested", False):
@@ -2306,8 +2375,25 @@ class JarvisLive:
                 or not getattr(self, "_ptt_enabled", False)
             ):
                 return
+            if source is not None and source is not getattr(self, "_ptt", None):
+                return
             self._ptt_held = held
-            self._advance_ptt_generation_locked()
+            has_flush_target = self._engine is not None and self._loop is not None
+            if held or not has_flush_target:
+                # A new press starts a new turn without invalidating frames
+                # already captured for the prior turn before its flush runs.
+                release_turn = self._advance_ptt_generation_locked(
+                    invalidate_prior=not has_flush_target
+                )
+            else:
+                # On release, close capture immediately while keeping the turn's
+                # generation active so already-captured frames reach _flush_ptt_turn.
+                release_turn = int(getattr(self, "_ptt_generation", 0))
+                self._ptt_capture_state = (
+                    bool(getattr(self, "_ptt_enabled", False)),
+                    False,
+                    release_turn,
+                )
             self._note_user_speech()
         if held:
             if getattr(self, "_shutdown_requested", False):
@@ -2329,22 +2415,43 @@ class JarvisLive:
             eng = self._engine
             loop = self._loop
 
-            async def _flush_ptt_turn() -> None:
+            async def _flush_ptt_turn(turn_id: int = release_turn) -> None:
                 if getattr(self, "_shutdown_requested", False):
                     return
+                self._ptt_flushed_turn = max(
+                    int(getattr(self, "_ptt_flushed_turn", 0)),
+                    turn_id,
+                )
                 q = getattr(self, "out_queue", None)
                 sess = getattr(self, "session", None)
                 if q is not None and sess is eng:
+                    to_send: list[dict[str, Any]] = []
+                    deferred: list[dict[str, Any]] = []
                     while not q.empty():
                         try:
                             msg = q.get_nowait()
                         except asyncio.QueueEmpty:
                             break
-                        self._out_queue_bytes = max(
-                            0,
-                            getattr(self, "_out_queue_bytes", 0)
-                            - self._audio_payload_bytes(msg),
-                        )
+                        msg_turn = msg.get("ptt_turn") if isinstance(msg, dict) else None
+                        if msg_turn is not None and int(msg_turn) > turn_id:
+                            deferred.append(msg)
+                        else:
+                            to_send.append(msg)
+                            self._out_queue_bytes = max(
+                                0,
+                                getattr(self, "_out_queue_bytes", 0)
+                                - self._audio_payload_bytes(msg),
+                            )
+                    for item in deferred:
+                        try:
+                            q.put_nowait(item)
+                        except asyncio.QueueFull:
+                            self._out_queue_bytes = max(
+                                0,
+                                getattr(self, "_out_queue_bytes", 0)
+                                - self._audio_payload_bytes(item),
+                            )
+                    for msg in to_send:
                         payload = (
                             types.Blob(
                                 data=msg["data"],
@@ -3317,9 +3424,14 @@ class JarvisLive:
             if not (
                 isinstance(state, tuple)
                 and len(state) == 3
-                and state[2] == expected_ptt_generation
+                and expected_ptt_generation >= int(getattr(host, "_ptt_valid_min_gen", 0))
             ):
                 return
+            if state[0]:
+                if expected_ptt_generation <= int(getattr(host, "_ptt_flushed_turn", 0)):
+                    return
+                payload = dict(payload)
+                payload["ptt_turn"] = expected_ptt_generation
         if enqueue_fn is None:
             enqueue_fn = getattr(host, "_enqueue_realtime_audio", None) or (
                 lambda item: JarvisLive._enqueue_realtime_audio(host, item)

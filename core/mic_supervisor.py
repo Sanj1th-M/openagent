@@ -100,24 +100,9 @@ def _format_status_mask(mask: int) -> str:
 
 def _close_stream_object(stream: Any, used_context_manager: bool) -> bool:
     """Best-effort close for either context-manager or stop/close streams."""
-    if stream is None:
-        return True
-    if used_context_manager and hasattr(stream, "__exit__"):
-        try:
-            stream.__exit__(None, None, None)
-            return True
-        except Exception:
-            succeeded = False
-    else:
-        succeeded = True
-    for method_name in ("stop", "close"):
-        fn = getattr(stream, method_name, None)
-        if callable(fn):
-            try:
-                fn()
-            except Exception:
-                succeeded = False
-    return succeeded
+    from core import audio_devices
+
+    return audio_devices.close_stream_safely(stream, used_context_manager=used_context_manager)
 
 
 class MicrophoneSupervisor:

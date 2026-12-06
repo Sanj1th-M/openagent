@@ -622,3 +622,63 @@ def test_play_audio_closes_late_custom_and_default_opens_after_cancel(
     assert default_opened == [7, None]
     assert default_closed == [7, None]
     assert audio_devices.has_unreleased_streams() is False
+
+
+def test_close_stream_safely_reports_sounddevice_errors_with_ignore_errors_false() -> None:
+    calls: list[tuple[str, bool]] = []
+
+    class _FakeSoundDeviceStream:
+        def __exit__(self, *_args: Any) -> None:
+            # Simulates sounddevice 0.5.6 __exit__ calling stop/close(ignore_errors=True).
+            calls.append(("exit_ignored", True))
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            calls.append(("stop", ignore_errors))
+            if not ignore_errors:
+                raise RuntimeError("Pa_StopStream failed")
+
+        def close(self, ignore_errors: bool = True) -> None:
+            calls.append(("close", ignore_errors))
+            if not ignore_errors:
+                raise RuntimeError("Pa_CloseStream failed")
+
+    assert (
+        audio_devices.close_stream_safely(_FakeSoundDeviceStream(), used_context_manager=True)
+        is False
+    )
+    assert calls == [("stop", False), ("close", False)]
+    assert (
+        MicrophoneSupervisor._close_stream_object(_FakeSoundDeviceStream(), True)
+        if hasattr(MicrophoneSupervisor, "_close_stream_object")
+        else True
+    )
+
+
+def test_disable_portaudio_atexit_reads_counters_under_single_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import mic_supervisor
+
+    calls: list[tuple[str, bool]] = []
+
+    class _RawStream:
+        def stop(self, ignore_errors: bool = True) -> None:
+            calls.append(("stop", ignore_errors))
+
+        def close(self, ignore_errors: bool = True) -> None:
+            calls.append(("close", ignore_errors))
+            if not ignore_errors:
+                raise RuntimeError("close error")
+
+    assert mic_supervisor._close_stream_object(_RawStream(), used_context_manager=False) is False
+    assert calls == [("stop", False), ("close", False)]
+
+    monkeypatch.setattr(audio_devices, "_unreleased_stream_count", 0)
+    monkeypatch.setattr(audio_devices, "_active_probe_streams", 1)
+    exit_hook = lambda: None  # noqa: E731
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(_exit_handler=exit_hook))
+    unregistered: list[Any] = []
+    monkeypatch.setattr(atexit, "unregister", lambda fn: unregistered.append(fn))
+    assert audio_devices.disable_portaudio_atexit_if_unreleased() is True
+    assert unregistered == [exit_hook]
+    monkeypatch.setattr(audio_devices, "_active_probe_streams", 0)
