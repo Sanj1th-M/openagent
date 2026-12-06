@@ -76,9 +76,6 @@ class RoutineEngine:
         self._firing = threading.local()
         self._clock, self._mono, self._tick, self._log = clock, mono, tick, log
         self._lock = threading.RLock()
-        # Thread lifecycle must not contend with _lock, which also protects
-        # routine state and may be held across slow persistence operations.
-        self._thread_lock = threading.Lock()
         self._doc = self._load()
         self._session_at: float | None = None
         self._startup_awake = False
@@ -138,7 +135,7 @@ class RoutineEngine:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
-        with self._thread_lock:
+        with self._lock:
             if self._thread is None or not self._thread.is_alive():
                 self._stop.clear()
                 self._wake.clear()
@@ -149,13 +146,11 @@ class RoutineEngine:
     def shutdown(self, wait: float = 2.0) -> None:
         self._stop.set()
         self._wake.set()
-        # Snapshot under the lifecycle lock only; never wait for routine state
-        # persistence or join a worker while holding either lock.
-        with self._thread_lock:
+        with self._lock:
             th = self._thread
         if th is not None and th is not threading.current_thread() and th.is_alive():
             th.join(timeout=max(0.0, float(wait)))
-        with self._thread_lock:
+        with self._lock:
             if self._thread is th and (th is None or not th.is_alive()):
                 self._thread = None
 
@@ -185,7 +180,7 @@ class RoutineEngine:
                 self._wake.wait(self._tick)
                 self._wake.clear()
         finally:
-            with self._thread_lock:
+            with self._lock:
                 if self._thread is threading.current_thread():
                     self._thread = None
 
