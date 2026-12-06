@@ -296,9 +296,11 @@ class WakeWordDetector:
                  logger: Callable[[str], None] = print,
                  notify: Callable[[str], None] | None = None,
                  models_dir: str | Path | None = None,
-                 on_error: Callable[[], None] | None = None):
+                 on_error: Callable[[], None] | None = None,
+                 on_healthy: Callable[[], None] | None = None):
         self._on_detect = on_detect
         self._on_error = on_error
+        self._on_healthy = on_healthy
         self._threshold = threshold
         self._logger    = logger
         # See PluginRegistry: `logger` is the console and gets everything,
@@ -530,6 +532,7 @@ class WakeWordDetector:
     def _loop(self, worker_gen: int = 0) -> None:
         consecutive_errors = 0
         notify_error = False
+        healthy_notified = False
         try:
             import numpy as np
 
@@ -559,6 +562,13 @@ class WakeWordDetector:
                         continue
                     scores = model.predict(np.asarray(frame, dtype=np.int16))
                     consecutive_errors = 0
+                    if not healthy_notified:
+                        healthy_notified = True
+                        if self._on_healthy is not None:
+                            try:
+                                self._on_healthy()
+                            except Exception:
+                                pass
                     score = 0.0
                     if isinstance(scores, dict):
                         # match the jarvis model regardless of exact key suffix

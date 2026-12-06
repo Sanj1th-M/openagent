@@ -767,6 +767,7 @@ class JarvisLive:
         self._ptt_generation        = 0
         self._ptt_valid_min_gen     = 0
         self._ptt_flushed_turn      = 0
+        self._ptt_pending_frames: dict[int, list[dict[str, Any]]] = {}
         self._ptt_capture_state     = (False, False, 0)  # enabled, held, generation
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
@@ -900,6 +901,8 @@ class JarvisLive:
         self._wake_detector_lock = threading.Lock()
         self._wake_recovery_attempts = 0
         self._wake_recovery_active = False
+        self._wake_recovery_owner_token: int | None = None
+        self._wake_recovery_pending_token: int | None = None
         self._wake_start_lock  = threading.Lock()
         self._wake_workers_lock = threading.Lock()
         self._wake_seq         = 0
@@ -1109,13 +1112,12 @@ class JarvisLive:
                         logger=lambda m: print(f"[Wake] {m}"),
                         notify=lambda m: self.ui.write_log(f"SYS: {m}"),
                         on_error=self._on_wake_detector_failed,
+                        on_healthy=self._on_wake_detector_healthy,
                     )
                 det = self._wake_detector
                 if det.ready:
                     return True
             ok = det.start()
-            if ok:
-                self._wake_recovery_attempts = 0
             self._rlog.info(f"_ensure_wake_detector start -> {ok}")
             if ok and getattr(self, "_shutdown_requested", False):
                 try:
@@ -1139,60 +1141,105 @@ class JarvisLive:
         )
         self.wake(reason="wake word", require_enabled=True)
 
+    def _on_wake_detector_healthy(self) -> None:
+        """Reset wake-recovery retry budget once a detector completes inference."""
+        with self._lock_ctx("_wake_lock"):
+            self._wake_recovery_attempts = 0
+
     def _on_wake_detector_failed(self) -> None:
         """Recover at runtime when the wake-word detector hits its error limit."""
         with self._lock_ctx("_wake_lock"):
-            if (
-                getattr(self, "_shutdown_requested", False)
-                or not getattr(self, "_wake_enabled", False)
-                or getattr(self, "_wake_recovery_active", False)
+            if getattr(self, "_shutdown_requested", False) or not getattr(
+                self, "_wake_enabled", False
             ):
                 return
             token = getattr(self, "_wake_toggle_token", 0)
+            if getattr(self, "_wake_recovery_active", False):
+                self._wake_recovery_pending_token = token
+                return
             self._wake_recovery_active = True
+            self._wake_recovery_owner_token = token
+            self._wake_recovery_pending_token = None
 
-        def _recover() -> None:
-            backoffs = (1.0, 2.0, 4.0)
-            try:
-                for delay in backoffs:
-                    deadline = time.monotonic() + delay
-                    while time.monotonic() < deadline:
-                        if getattr(self, "_shutdown_requested", False):
-                            return
+        def _spawn_recovery(owner_token: int) -> None:
+            def _recover() -> None:
+                backoffs = (1.0, 2.0, 4.0)
+                handoff_token: int | None = None
+                try:
+                    while True:
                         with self._lock_ctx("_wake_lock"):
                             if (
-                                not self._wake_enabled
-                                or getattr(self, "_wake_toggle_token", 0) != token
+                                getattr(self, "_shutdown_requested", False)
+                                or not self._wake_enabled
+                                or getattr(self, "_wake_toggle_token", 0) != owner_token
                             ):
                                 return
-                        time.sleep(0.1)
-                    with self._lock_ctx("_wake_lock"):
-                        if (
-                            getattr(self, "_shutdown_requested", False)
-                            or not self._wake_enabled
-                            or getattr(self, "_wake_toggle_token", 0) != token
-                        ):
+                            attempt = int(getattr(self, "_wake_recovery_attempts", 0))
+                            if attempt >= len(backoffs):
+                                break
+                            delay = backoffs[attempt]
+                            self._wake_recovery_attempts = attempt + 1
+                        deadline = time.monotonic() + delay
+                        while time.monotonic() < deadline:
+                            if getattr(self, "_shutdown_requested", False):
+                                return
+                            with self._lock_ctx("_wake_lock"):
+                                if (
+                                    not self._wake_enabled
+                                    or getattr(self, "_wake_toggle_token", 0) != owner_token
+                                ):
+                                    return
+                            time.sleep(0.1)
+                        with self._lock_ctx("_wake_lock"):
+                            if (
+                                getattr(self, "_shutdown_requested", False)
+                                or not self._wake_enabled
+                                or getattr(self, "_wake_toggle_token", 0) != owner_token
+                            ):
+                                return
+                        if self._ensure_wake_detector():
+                            self._rlog.info("Wake-word detector recovered after restart")
                             return
-                    if self._ensure_wake_detector():
-                        self._rlog.info("Wake-word detector recovered after restart")
-                        return
-                with self._lock_ctx("_wake_lock"):
-                    should_wake = (
-                        not getattr(self, "_shutdown_requested", False)
-                        and self._wake_enabled
-                        and getattr(self, "_wake_toggle_token", 0) == token
-                        and not self._awake
-                    )
-                if should_wake:
-                    self._rlog.warning(
-                        "Wake-word recovery exhausted retries; exiting sleep mode"
-                    )
-                    self.wake(reason="wake word recovery", require_enabled=True)
-            finally:
-                with self._lock_ctx("_wake_lock"):
-                    self._wake_recovery_active = False
+                    with self._lock_ctx("_wake_lock"):
+                        should_wake = (
+                            not getattr(self, "_shutdown_requested", False)
+                            and self._wake_enabled
+                            and getattr(self, "_wake_toggle_token", 0) == owner_token
+                            and not self._awake
+                        )
+                    if should_wake:
+                        self._rlog.warning(
+                            "Wake-word recovery exhausted retries; exiting sleep mode"
+                        )
+                        self.wake(
+                            reason="wake word recovery",
+                            token=owner_token,
+                            require_enabled=True,
+                        )
+                finally:
+                    with self._lock_ctx("_wake_lock"):
+                        pending = getattr(self, "_wake_recovery_pending_token", None)
+                        current_token = getattr(self, "_wake_toggle_token", 0)
+                        if (
+                            pending is not None
+                            and pending == current_token
+                            and self._wake_enabled
+                            and not getattr(self, "_shutdown_requested", False)
+                        ):
+                            self._wake_recovery_pending_token = None
+                            self._wake_recovery_owner_token = pending
+                            handoff_token = pending
+                        else:
+                            if pending != current_token:
+                                self._wake_recovery_pending_token = None
+                            self._wake_recovery_active = False
+                            self._wake_recovery_owner_token = None
+                    if handoff_token is not None:
+                        _spawn_recovery(handoff_token)
 
-        threading.Thread(target=_recover, daemon=True, name="wake-recovery").start()
+            threading.Thread(target=_recover, daemon=True, name="wake-recovery").start()
+
+        _spawn_recovery(token)
 
     def _is_wake_seq_current(self, seq: int, expected_awake: bool) -> bool:
         with self._lock_ctx("_wake_lock"):
@@ -1306,10 +1353,18 @@ class JarvisLive:
         else:
             _do_cleanup()
 
-    def wake(self, reason: str = "wake word", *, require_enabled: bool = False) -> bool:
+    def wake(
+        self,
+        reason: str = "wake word",
+        token: int | None = None,
+        *,
+        require_enabled: bool = False,
+    ) -> bool:
         with self._lock_ctx("_wake_lock"):
             if require_enabled and not self._wake_enabled:
                 self._rlog.debug(f"wake() ignored — wake word disabled (reason={reason})")
+                return False
+            if token is not None and getattr(self, "_wake_toggle_token", 0) != token:
                 return False
             if self._awake:
                 self._rlog.debug(f"wake() ignored — already awake (reason={reason})")
@@ -1703,6 +1758,9 @@ class JarvisLive:
         q = getattr(self, "out_queue", None)
         if detach:
             self.out_queue = None
+        pending = getattr(self, "_ptt_pending_frames", None)
+        if isinstance(pending, dict):
+            pending.clear()
         if q is not None:
             while True:
                 try:
@@ -2425,7 +2483,12 @@ class JarvisLive:
                 q = getattr(self, "out_queue", None)
                 sess = getattr(self, "session", None)
                 if q is not None and sess is eng:
-                    to_send: list[dict[str, Any]] = []
+                    pending_map = getattr(self, "_ptt_pending_frames", None)
+                    to_send: list[dict[str, Any]] = (
+                        pending_map.pop(turn_id, [])
+                        if isinstance(pending_map, dict)
+                        else []
+                    )
                     deferred: list[dict[str, Any]] = []
                     while not q.empty():
                         try:
@@ -3309,6 +3372,16 @@ class JarvisLive:
             session = self.session
             if session is None:
                 continue
+            msg_turn = msg.get("ptt_turn") if isinstance(msg, dict) else None
+            if msg_turn is not None:
+                # Hold tagged PTT frames per turn so _send_realtime() cannot mix
+                # two consecutive presses in the engine buffer before flush.
+                pending = getattr(self, "_ptt_pending_frames", None)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    self._ptt_pending_frames = pending
+                pending.setdefault(int(msg_turn), []).append(msg)
+                continue
             # Gemini 3.x Live rejects the old realtime_input.media_chunks field
             # (what `media=...` maps to) and closes the socket with a 1007. Send
             # mic / phone PCM through the new `audio` field instead. Queue items
@@ -3428,6 +3501,9 @@ class JarvisLive:
             ):
                 return
             if state[0]:
+                # Once _flush_ptt_turn(turn) has submitted this turn to STT, late
+                # callbacks from that turn cannot be appended retroactively and must
+                # not leak into the next turn.
                 if expected_ptt_generation <= int(getattr(host, "_ptt_flushed_turn", 0)):
                     return
                 payload = dict(payload)

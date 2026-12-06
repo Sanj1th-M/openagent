@@ -21,6 +21,7 @@ import string
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 _DEPS_OK = False
 try:
@@ -877,7 +878,7 @@ class DashboardServer:
     def set_connect_callback(self, fn) -> None:
         self._connect_callback = fn
 
-    def enqueue_phone_audio(self, data: bytes) -> bool:
+    def enqueue_phone_audio(self, data: bytes, owner: Any = None) -> bool:
         """Queue one valid phone PCM frame within fixed item and byte budgets."""
         if (
             not isinstance(data, bytes)
@@ -890,7 +891,9 @@ class DashboardServer:
         q = getattr(self, "_phone_audio_queue", None)
         if q is None:
             return False
-        payload = {"data": data, "mime_type": "audio/pcm"}
+        payload: dict[str, Any] = {"data": data, "mime_type": "audio/pcm"}
+        if owner is not None:
+            payload["_owner"] = owner
         dropped = 0
         dropped_bytes = 0
         while q.qsize() >= PHONE_AUDIO_QUEUE_MAXSIZE or (
@@ -932,25 +935,39 @@ class DashboardServer:
             )
         return True
 
-    def drain_phone_audio(self) -> int:
-        """Discard any buffered phone audio chunks without blocking."""
+    def drain_phone_audio(self, owner: Any = None) -> int:
+        """Discard buffered phone audio chunks (optionally scoped to one connection)."""
         q = getattr(self, "_phone_audio_queue", None)
         if q is None:
             return 0
         drained = 0
+        kept: list[Any] = []
         while True:
             try:
                 item = q.get_nowait()
-                # All queue items originate in enqueue_phone_audio(), but stay
-                # defensive for direct test or legacy producers.
+            except asyncio.QueueEmpty:
+                break
+            item_owner = item.get("_owner") if isinstance(item, dict) else None
+            if owner is not None and item_owner is not None and item_owner is not owner:
+                kept.append(item)
+                continue
+            # All queue items originate in enqueue_phone_audio(), but stay
+            # defensive for direct test or legacy producers.
+            data = item.get("data") if isinstance(item, dict) else b""
+            size = len(data) if isinstance(data, bytes) else 0
+            self._phone_audio_bytes = max(
+                0, getattr(self, "_phone_audio_bytes", 0) - size
+            )
+            drained += 1
+        for item in kept:
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
                 data = item.get("data") if isinstance(item, dict) else b""
                 size = len(data) if isinstance(data, bytes) else 0
                 self._phone_audio_bytes = max(
                     0, getattr(self, "_phone_audio_bytes", 0) - size
                 )
-                drained += 1
-            except asyncio.QueueEmpty:
-                break
         return drained
 
     async def get_phone_audio(self) -> dict:
@@ -960,6 +977,8 @@ class DashboardServer:
         asyncio loop, so this has no cross-thread queue access.
         """
         item = await self._phone_audio_queue.get()
+        if isinstance(item, dict) and "_owner" in item:
+            item = {k: v for k, v in item.items() if k != "_owner"}
         data = item.get("data") if isinstance(item, dict) else b""
         size = len(data) if isinstance(data, bytes) else 0
         self._phone_audio_bytes = max(0, self._phone_audio_bytes - size)
@@ -1185,17 +1204,18 @@ class DashboardServer:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
+            conn_owner = object()
             asyncio.create_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
             try:
                 while True:
                     data = await websocket.receive_bytes()
-                    self.enqueue_phone_audio(data)
+                    self.enqueue_phone_audio(data, owner=conn_owner)
             except WebSocketDisconnect:
                 pass
             finally:
-                self.drain_phone_audio()
+                self.drain_phone_audio(owner=conn_owner)
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
@@ -1438,7 +1458,6 @@ class DashboardServer:
             cfg = uvicorn.Config(
                 self.app, host="0.0.0.0",
                 port=SECURE_PORT if use_ssl else PORT, log_level="warning",
-                ws_max_size=PHONE_AUDIO_FRAME_MAX_BYTES,
                 **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
                    if use_ssl else {}),
             )

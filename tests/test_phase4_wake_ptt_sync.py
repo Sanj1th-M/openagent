@@ -935,10 +935,16 @@ def test_wake_detector_discards_pre_reset_frame_and_triggers_on_error() -> None:
     predictions: list[int] = []
     detections: list[int] = []
     error_fired = threading.Event()
+    gate_entered = threading.Event()
+    release_gate = threading.Event()
 
     class _Model:
         def predict(self, frame: Any) -> dict[str, float]:
             val = int(frame[0])
+            if val == 0:
+                gate_entered.set()
+                release_gate.wait(timeout=3.0)
+                return {"hey_jarvis": 0.0}
             predictions.append(val)
             if val < 0:
                 raise RuntimeError("boom")
@@ -956,13 +962,97 @@ def test_wake_detector_discards_pre_reset_frame_and_triggers_on_error() -> None:
             on_error=error_fired.set,
         )
         assert det.start() is True
-        # Enqueue a pre-reset frame and immediately reset before worker processes it.
-        det.feed(np.array([777], dtype=np.int16))
-        det.reset()
-        # Trigger the inference error limit.
-        for _ in range(10):
-            det.feed(np.array([-1], dtype=np.int16))
-        assert error_fired.wait(timeout=3.0) is True
-        assert detections == []
-        assert 777 not in predictions
-        det.stop()
+        try:
+            # Hold the worker inside predict(0) so 777 is guaranteed in the queue when reset() runs.
+            det.feed(np.array([0], dtype=np.int16))
+            assert gate_entered.wait(timeout=2.0) is True
+            det.feed(np.array([777], dtype=np.int16))
+            det.reset()
+            release_gate.set()
+            # Trigger the inference error limit.
+            for _ in range(10):
+                det.feed(np.array([-1], dtype=np.int16))
+            assert error_fired.wait(timeout=3.0) is True
+            assert detections == []
+            assert 777 not in predictions
+        finally:
+            release_gate.set()
+            det.stop()
+
+
+def test_ptt_send_realtime_does_not_mix_two_turns_before_first_flush() -> None:
+    """Running _send_realtime() concurrently must not mix Turn 1 and Turn 2 before flush."""
+    ui = _HeadlessUI()
+    jarvis = _make_jarvis(ui, wake_enabled=False, ptt_enabled=False)
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.received: list[bytes] = []
+            self.flushes: list[list[bytes]] = []
+            self.flush_count = 0
+            self.flush_done = asyncio.Event()
+
+        async def send_realtime_input(self, *, audio: Any) -> None:
+            self.received.append(bytes(getattr(audio, "data", b"")))
+
+        async def flush_microphone(self, _sample_rate: int) -> str:
+            self.flushes.append(list(self.received))
+            self.received.clear()
+            self.flush_count += 1
+            if self.flush_count >= 2:
+                self.flush_done.set()
+            return ""
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        jarvis._loop = loop
+        jarvis.out_queue = asyncio.Queue(maxsize=10)
+        jarvis._realtime_send_lock = asyncio.Lock()
+        engine = _Engine()
+        jarvis.session = engine
+        jarvis._engine = engine  # type: ignore[assignment]
+
+        sender = asyncio.create_task(jarvis._send_realtime())
+        try:
+            with patch("core.hotkey.PushToTalk.start", return_value="window"):
+                jarvis.set_push_to_talk(True)
+
+            jarvis._on_ptt(True)
+            jarvis._tail_until = 0.0
+            frame1 = np.array([31, 32], dtype=np.int16)
+            app_main.JarvisLive._handle_mic_frame(jarvis, frame1, loop)
+            jarvis._on_ptt(False)
+
+            jarvis._on_ptt(True)
+            frame2 = np.array([41, 42], dtype=np.int16)
+            app_main.JarvisLive._handle_mic_frame(jarvis, frame2, loop)
+            # Let _send_realtime() process queued items before Turn 1 flush finishes.
+            await asyncio.sleep(0.05)
+            jarvis._on_ptt(False)
+
+            await asyncio.wait_for(engine.flush_done.wait(), timeout=2.0)
+            assert engine.flushes == [[frame1.tobytes()], [frame2.tobytes()]]
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_phone_audio_disconnect_only_drains_own_frames() -> None:
+    """Disconnecting one phone-audio socket must not discard another phone's frames."""
+    srv = DashboardServer()
+    owner_a = object()
+    owner_b = object()
+    assert srv.enqueue_phone_audio(b"\x01\x00", owner=owner_a) is True
+    assert srv.enqueue_phone_audio(b"\x02\x00", owner=owner_b) is True
+
+    assert srv.drain_phone_audio(owner=owner_a) == 1
+    assert srv._phone_audio_bytes == 2
+
+    async def _pop() -> dict[str, Any]:
+        return await srv.get_phone_audio()
+
+    item = asyncio.run(_pop())
+    assert item == {"data": b"\x02\x00", "mime_type": "audio/pcm"}
+    assert srv._phone_audio_bytes == 0

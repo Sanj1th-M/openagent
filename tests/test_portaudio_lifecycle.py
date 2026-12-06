@@ -647,11 +647,11 @@ def test_close_stream_safely_reports_sounddevice_errors_with_ignore_errors_false
         is False
     )
     assert calls == [("stop", False), ("close", False)]
-    assert (
-        MicrophoneSupervisor._close_stream_object(_FakeSoundDeviceStream(), True)
-        if hasattr(MicrophoneSupervisor, "_close_stream_object")
-        else True
-    )
+    from core import mic_supervisor
+
+    calls.clear()
+    assert mic_supervisor._close_stream_object(_FakeSoundDeviceStream(), True) is False
+    assert calls == [("stop", False), ("close", False)]
 
 
 def test_disable_portaudio_atexit_reads_counters_under_single_lock(
