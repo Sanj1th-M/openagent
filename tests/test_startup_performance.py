@@ -4,6 +4,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -70,3 +71,31 @@ def test_main_lazy_dependencies_resolve() -> None:
     _ = app_main.sd
     _ = app_main.genai
     _ = app_main.types
+
+
+def test_sync_ui_state_publishes_sleeping_before_gemini_connects() -> None:
+    import main as app_main
+
+    states: list[str] = []
+    ui = SimpleNamespace(
+        muted=False,
+        set_state=lambda s: states.append(s),
+        write_log=lambda _m: None,
+        set_ptt_shortcut=lambda _v: None,
+    )
+    jarvis = app_main.JarvisLive.__new__(app_main.JarvisLive)
+    jarvis.ui = cast(Any, ui)
+    jarvis._shutdown_requested = False
+    jarvis._wake_enabled = True
+    jarvis._awake = False
+    jarvis._wake_seq = 1
+    jarvis._is_speaking = False
+    jarvis._active_tool_calls = 0
+
+    assert jarvis._sync_ui_state() is True
+    assert states == ["SLEEPING"]
+
+    # Even if _connect loop calls _sync_ui_state(force_state="THINKING"),
+    # asleep wake-word mode keeps the HUD on SLEEPING.
+    assert jarvis._sync_ui_state(force_state="THINKING") is True
+    assert states == ["SLEEPING", "SLEEPING"]
