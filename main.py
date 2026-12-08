@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import platform as _platform
 import subprocess as _subprocess
 
@@ -95,11 +97,26 @@ if __name__ == "__main__":
 # ── HTTPS trusts the system's roots AND certifi's ────────────────────────────
 # A Windows store that never fetched a root failed every urllib call to that
 # site with an "SSL problem" (CERTIFICATE_VERIFY_FAILED). core/tls.py.
-try:
-    from core import tls as _tls
-    _tls.install()
-except Exception as _e:
-    print(f"[tls] not installed: {type(_e).__name__}")
+# Deferred out of top-level import so the GUI window appears immediately.
+_tls_installed = False
+_tls_lock = None
+
+
+def _ensure_tls() -> None:
+    global _tls_installed, _tls_lock
+    if _tls_installed:
+        return
+    if _tls_lock is None:
+        _tls_lock = _lazy_import_lock
+    with _tls_lock:
+        if _tls_installed:
+            return
+        try:
+            from core import tls as _tls
+            _tls.install()
+        except Exception as _e:
+            print(f"[tls] not installed: {type(_e).__name__}")
+        _tls_installed = True
 
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -115,21 +132,67 @@ import traceback
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-try:
+if TYPE_CHECKING:
+    import numpy as np
     import sounddevice as sd
-except Exception:
-    sd = None
-
-import numpy as np
-
-try:
     from google import genai
     from google.genai import types
-except Exception:
-    genai = None
-    types = None
+
+_lazy_import_lock = threading.RLock()
+
+
+def _load_lazy_dep(name: str):
+    if name in globals():
+        return globals()[name]
+    with _lazy_import_lock:
+        if name in globals():
+            return globals()[name]
+        if name == "sd":
+            try:
+                import sounddevice as _sd_mod
+                globals()["sd"] = _sd_mod
+            except Exception:
+                globals()["sd"] = None
+        elif name == "np":
+            import numpy as _np_mod
+            globals()["np"] = _np_mod
+        elif name in ("genai", "types"):
+            _ensure_tls()
+            try:
+                from google import genai as _genai_mod
+                from google.genai import types as _types_mod
+                globals()["genai"] = _genai_mod
+                globals()["types"] = _types_mod
+            except Exception:
+                globals()["genai"] = None
+                globals()["types"] = None
+        else:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        return globals()[name]
+
+
+def _np():
+    return globals()["np"] if "np" in globals() else _load_lazy_dep("np")
+
+
+def _sd():
+    return globals()["sd"] if "sd" in globals() else _load_lazy_dep("sd")
+
+
+def _genai():
+    return globals()["genai"] if "genai" in globals() else _load_lazy_dep("genai")
+
+
+def _types():
+    return globals()["types"] if "types" in globals() else _load_lazy_dep("types")
+
+
+def __getattr__(name: str):
+    if name in ("sd", "np", "genai", "types"):
+        return _load_lazy_dep(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from ui import JarvisUI
 from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
@@ -218,10 +281,11 @@ def _pcm_level(samples) -> float:
     """Map a block of int16 PCM samples to a 0.0–1.0 loudness level for the HUD
     waveform. Returns 0.0 on empty/invalid input so it can never raise."""
     try:
-        x = np.asarray(samples, dtype=np.float32)
+        np_mod = _np()
+        x = np_mod.asarray(samples, dtype=np_mod.float32)
         if x.size == 0:
             return 0.0
-        rms = float(np.sqrt(np.mean(x * x)))
+        rms = float(np_mod.sqrt(np_mod.mean(x * x)))
     except Exception:
         return 0.0
     if rms <= _LEVEL_FLOOR:
@@ -288,11 +352,12 @@ def _pcm_visemes(samples, sr: int = 24000):
     articulation rather than the caller having to handle an error.
     """
     try:
-        x = np.asarray(samples, dtype=np.float32)
+        np_mod = _np()
+        x = np_mod.asarray(samples, dtype=np_mod.float32)
         if x.size < _VIS_WIN:
             return []
-        win = np.hanning(_VIS_WIN).astype(np.float32)
-        freqs = np.fft.rfftfreq(_VIS_WIN, 1.0 / sr)
+        win = np_mod.hanning(_VIS_WIN).astype(np_mod.float32)
+        freqs = np_mod.fft.rfftfreq(_VIS_WIN, 1.0 / sr)
         b_f1_lo = (freqs >= 150) & (freqs < 450)     # F1 of close vowels
         b_f1_hi = (freqs >= 450) & (freqs < 1100)    # F1 of open vowels
         b_f2_bk = (freqs >= 600) & (freqs < 1300)    # F2 of rounded vowels
@@ -313,12 +378,12 @@ def _pcm_visemes(samples, sr: int = 24000):
             level = _pcm_level(x[start:start + _VIS_HOP])
             seg = x[start:start + _VIS_WIN]
             if seg.size < _VIS_WIN:
-                seg = np.concatenate([seg, np.zeros(_VIS_WIN - seg.size,
-                                                    dtype=np.float32)])
+                seg = np_mod.concatenate([seg, np_mod.zeros(_VIS_WIN - seg.size,
+                                                    dtype=np_mod.float32)])
             if level <= 0.0:
                 out.append((0.0, 0.0, 0.0))
                 continue
-            mag = np.abs(np.fft.rfft((seg - seg.mean()) * win))
+            mag = np_mod.abs(np_mod.fft.rfft((seg - seg.mean()) * win))
             f1l, f1h = float(mag[b_f1_lo].sum()), float(mag[b_f1_hi].sum())
             f2b, f2f = float(mag[b_f2_bk].sum()), float(mag[b_f2_fr].sum())
             hiss = float(mag[b_hiss].sum())
@@ -708,7 +773,7 @@ def _contains_cancelled(exc: BaseException) -> bool:
 
 
 class JarvisLive:
-    def __init__(self, ui: JarvisUI):
+    def __init__(self, ui: JarvisUI, *, prewarmed_actions=None):
         # Platform limits are announced once per run, not once per
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
@@ -826,11 +891,14 @@ class JarvisLive:
         # File-backed tools: every actions/*.py with a TOOL dict, discovered the
         # same way plugins are. Reserved names = the inline tools above, so an
         # action can never shadow one.
-        self._action_registry = discover_actions(
-            actions_dir=_base_dir / "actions",
-            reserved_names=_inline_names,
-            logger=lambda msg: print(f"[Actions] {msg}"),
-        )
+        if prewarmed_actions is not None:
+            self._action_registry = prewarmed_actions
+        else:
+            self._action_registry = discover_actions(
+                actions_dir=_base_dir / "actions",
+                reserved_names=_inline_names,
+                logger=lambda msg: print(f"[Actions] {msg}"),
+            )
 
         # Plugins must not collide with either an inline tool or a discovered action.
         _core_names = _inline_names | self._action_registry.names()
@@ -2514,13 +2582,14 @@ class JarvisLive:
                                 getattr(self, "_out_queue_bytes", 0)
                                 - self._audio_payload_bytes(item),
                             )
+                    types_mod = _types()
                     for msg in to_send:
                         payload = (
-                            types.Blob(
+                            types_mod.Blob(
                                 data=msg["data"],
                                 mime_type=msg.get("mime_type", "audio/pcm"),
                             )
-                            if types is not None
+                            if types_mod is not None
                             else msg
                         )
                         lock = getattr(self, "_realtime_send_lock", None)
@@ -2710,6 +2779,7 @@ class JarvisLive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        types_mod = _types()
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
@@ -2730,17 +2800,17 @@ class JarvisLive:
             # Hand back the handle captured from the last session_resumption
             # update. `handle=None` is exactly the old behaviour (ask for
             # handles, start fresh), so the first connect of a run is unchanged.
-            session_resumption=types.SessionResumptionConfig(
+            session_resumption=types_mod.SessionResumptionConfig(
                 handle=self._resume_handle
             ),
             # Sliding-window compression: session never dies from a full context
             # window — JARVIS can stay in one conversation for hours
-            context_window_compression=types.ContextWindowCompressionConfig(
-                sliding_window=types.SlidingWindow(),
+            context_window_compression=types_mod.ContextWindowCompressionConfig(
+                sliding_window=types_mod.SlidingWindow(),
             ),
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+            speech_config=types_mod.SpeechConfig(
+                voice_config=types_mod.VoiceConfig(
+                    prebuilt_voice_config=types_mod.PrebuiltVoiceConfig(
                         voice_name=get_voice()
                     )
                 )
@@ -2754,12 +2824,12 @@ class JarvisLive:
             #  To restore it on a 2.5 native-audio model, add back:
             #  cfg["enable_affective_dialog"] = True )
             if get_proactive_audio_enabled():
-                cfg["proactivity"] = types.ProactivityConfig(proactive_audio=True)
+                cfg["proactivity"] = types_mod.ProactivityConfig(proactive_audio=True)
 
         if self._tuned_live:
             cfg.update(self._tuning_config())
 
-        return types.LiveConnectConfig(**cfg)
+        return types_mod.LiveConnectConfig(**cfg)
 
     def _tuning_config(self) -> dict:
         """The optional knobs, kept apart so one bad field can be dropped wholesale.
@@ -2769,6 +2839,7 @@ class JarvisLive:
         loop turns `_tuned_live` off and reconnects on the plain config rather
         than leaving the user with an assistant that will not start.
         """
+        types_mod = _types()
         out: dict = {}
 
         # How long the server waits through a pause before deciding your turn is
@@ -2777,19 +2848,19 @@ class JarvisLive:
         # it is necessarily cautious.
         turn = get_turn_tuning()
         if turn.get("enabled", True):
-            detect = types.AutomaticActivityDetection(
+            detect = types_mod.AutomaticActivityDetection(
                 silence_duration_ms=turn["silence_ms"],
                 prefix_padding_ms=turn["prefix_ms"],
             )
             if turn["end_sensitivity"] == "high":
-                detect.end_of_speech_sensitivity = types.EndSensitivity.END_SENSITIVITY_HIGH
+                detect.end_of_speech_sensitivity = types_mod.EndSensitivity.END_SENSITIVITY_HIGH
             elif turn["end_sensitivity"] == "low":
-                detect.end_of_speech_sensitivity = types.EndSensitivity.END_SENSITIVITY_LOW
+                detect.end_of_speech_sensitivity = types_mod.EndSensitivity.END_SENSITIVITY_LOW
             if turn["start_sensitivity"] == "high":
-                detect.start_of_speech_sensitivity = types.StartSensitivity.START_SENSITIVITY_HIGH
+                detect.start_of_speech_sensitivity = types_mod.StartSensitivity.START_SENSITIVITY_HIGH
             elif turn["start_sensitivity"] == "low":
-                detect.start_of_speech_sensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
-            out["realtime_input_config"] = types.RealtimeInputConfig(
+                detect.start_of_speech_sensitivity = types_mod.StartSensitivity.START_SENSITIVITY_LOW
+            out["realtime_input_config"] = types_mod.RealtimeInputConfig(
                 automatic_activity_detection=detect)
 
         # Screenshots and camera frames are tokenised at this resolution and then
@@ -2798,9 +2869,9 @@ class JarvisLive:
         res = get_media_resolution()
         if res != "default":
             out["media_resolution"] = {
-                "low":    types.MediaResolution.MEDIA_RESOLUTION_LOW,
-                "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
-                "high":   types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+                "low":    types_mod.MediaResolution.MEDIA_RESOLUTION_LOW,
+                "medium": types_mod.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+                "high":   types_mod.MediaResolution.MEDIA_RESOLUTION_HIGH,
             }[res]
 
         # Thinking is left at the server default deliberately. Forcing the budget
@@ -2810,7 +2881,7 @@ class JarvisLive:
         # way for a future release to behave differently. Set "thinking_enabled"
         # in config/api_keys.json to true to let it reason instead.
         if get_thinking_enabled():
-            out["thinking_config"] = types.ThinkingConfig(thinking_budget=-1)
+            out["thinking_config"] = types_mod.ThinkingConfig(thinking_budget=-1)
 
         return out
 
@@ -2840,7 +2911,7 @@ class JarvisLive:
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
-            return types.FunctionResponse(
+            return _types().FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
             )
@@ -3118,7 +3189,7 @@ class JarvisLive:
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
         _extra = {"scheduling": _sched} if _sched else {}
-        return types.FunctionResponse(
+        return _types().FunctionResponse(
             id=fc.id, name=name,
             response={"result": result},
             **_extra
@@ -3278,7 +3349,7 @@ class JarvisLive:
                 ):
                     return False
             await session.send_realtime_input(
-                video=types.Blob(data=img_bytes, mime_type=mime_type)
+                video=_types().Blob(data=img_bytes, mime_type=mime_type)
             )
             return True
 
@@ -3387,7 +3458,7 @@ class JarvisLive:
             # mic / phone PCM through the new `audio` field instead. Queue items
             # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
             # the phone relay.
-            blob = types.Blob(
+            blob = _types().Blob(
                 data=msg["data"],
                 mime_type=msg.get("mime_type", "audio/pcm"),
             )
@@ -3609,7 +3680,7 @@ class JarvisLive:
             sample_rate=SEND_SAMPLE_RATE,
             channels=CHANNELS,
             blocksize=CHUNK_SIZE,
-            sd_getter=lambda: sd,
+            sd_getter=lambda: _sd(),
             input_device_getter=lambda: get_input_device(),
             device_resolver=lambda name, kind: audio_devices.resolve(name, kind),
             device_refresher=lambda kind: audio_devices.list_devices(kind, refresh=True),
@@ -3714,7 +3785,8 @@ class JarvisLive:
                             # (24000 Hz × 2 bytes/sample × 0.05 s = 2400 bytes per slice)
                             _audio_data = response.data
                             _SLICE = 2400
-                            if sd is not None and hasattr(sd, "RawOutputStream"):
+                            sd_mod = _sd()
+                            if sd_mod is not None and hasattr(sd_mod, "RawOutputStream"):
                                 for _i in range(0, len(_audio_data), _SLICE):
                                     self._enqueue_audio_in(_audio_data[_i : _i + _SLICE])
 
@@ -3843,7 +3915,8 @@ class JarvisLive:
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play started")
 
-        if sd is None or not hasattr(sd, "RawOutputStream"):
+        sd_mod = _sd()
+        if sd_mod is None or not hasattr(sd_mod, "RawOutputStream"):
             self._audio_log.warning("sounddevice unavailable; speaker output disabled")
             return
 
@@ -3858,7 +3931,7 @@ class JarvisLive:
             print(f"[JARVIS] 🔊 Output device: {_spk_name}")
 
         def _open_spk(dev):
-            st = sd.RawOutputStream(
+            st = sd_mod.RawOutputStream(
                 samplerate=RECEIVE_SAMPLE_RATE,
                 channels=CHANNELS,
                 dtype="int16",
@@ -4113,7 +4186,8 @@ class JarvisLive:
                 # *schedule* of 20 ms viseme frames instead of a single averaged
                 # level and let the HUD play it out in step with the audio.
                 try:
-                    pcm = np.frombuffer(bytes(batch), dtype=np.int16)
+                    np_mod = _np()
+                    pcm = np_mod.frombuffer(bytes(batch), dtype=np_mod.int16)
                     hop = _VIS_HOP / RECEIVE_SAMPLE_RATE
                     frames = _pcm_visemes(pcm, sr=RECEIVE_SAMPLE_RATE)
                     # When does this batch become audible? The stream was
@@ -4703,7 +4777,7 @@ class JarvisLive:
                 f"Opening Gemini Live session (model={live_model}, api_version={api_ver}, "
                 f"resumed={self._resume_handle is not None})"
             )
-            client = genai.Client(
+            client = _genai().Client(
                 api_key=api_key,
                 http_options={"api_version": api_ver},
             )
@@ -5294,6 +5368,26 @@ def main():
         f"python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}, "
         f"exe={sys.executable}, log_file={log_path})"
     )
+    prewarm_holder: dict[str, Any] = {}
+
+    def _prewarm_backend() -> None:
+        _ensure_tls()
+        _load_lazy_dep("np")
+        _load_lazy_dep("sd")
+        _load_lazy_dep("genai")
+        try:
+            _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
+            prewarm_holder["actions"] = discover_actions(
+                actions_dir=BASE_DIR / "actions",
+                reserved_names=_inline_names,
+                logger=lambda msg: print(f"[Actions] {msg}"),
+            )
+        except Exception as exc:
+            rlog.warning(f"Prewarm action discovery failed: {type(exc).__name__}")
+
+    prewarm_thread = threading.Thread(target=_prewarm_backend, daemon=True, name="startup-prewarm")
+    prewarm_thread.start()
+
     ui = JarvisUI("face.png")
     holder: dict = {}
 
@@ -5301,7 +5395,8 @@ def main():
         ui.wait_for_api_key()
         if getattr(ui, "_is_closing", lambda: False)():
             return
-        jarvis = JarvisLive(ui)
+        prewarm_thread.join()
+        jarvis = JarvisLive(ui, prewarmed_actions=prewarm_holder.get("actions"))
         holder["jarvis"] = jarvis
         try:
             asyncio.run(jarvis.run())

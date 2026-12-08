@@ -1368,6 +1368,14 @@ class DashboardServer:
 
     # ── serve ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _uvicorn_log_kwargs() -> dict:
+        """Disable uvicorn's default TTY log formatter when stdout/stderr is None (pythonw.exe)."""
+        import sys
+        if sys.stdout is None or sys.stderr is None or not hasattr(sys.stderr, "isatty"):
+            return {"log_config": None}
+        return {}
+
     async def _serve_redirector(self) -> None:
         """A plain-HTTP listener whose only job is to send people to HTTPS.
 
@@ -1399,7 +1407,7 @@ class DashboardServer:
                 status_code=307)
 
         cfg = uvicorn.Config(bounce, host="0.0.0.0", port=PORT,
-                             log_level="warning")
+                             log_level="warning", **self._uvicorn_log_kwargs())
         print(f"[Dashboard] Type by hand:  {self._ip}:{PORT}  "
               f"(sends you to the secure page)")
         await uvicorn.Server(cfg).serve()
@@ -1458,6 +1466,7 @@ class DashboardServer:
             cfg = uvicorn.Config(
                 self.app, host="0.0.0.0",
                 port=SECURE_PORT if use_ssl else PORT, log_level="warning",
+                **self._uvicorn_log_kwargs(),
                 **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
                    if use_ssl else {}),
             )

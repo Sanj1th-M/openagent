@@ -74,11 +74,20 @@ def _candidate_model_dirs(
 
     dirs: list[Path] = []
     try:
-        import openwakeword
+        import sys
 
-        pkg_file = getattr(openwakeword, "__file__", None)
+        oww_mod = sys.modules.get("openwakeword")
+        pkg_file = getattr(oww_mod, "__file__", None) if oww_mod is not None else None
         if pkg_file:
             dirs.append(Path(pkg_file).resolve().parent / "resources" / "models")
+        else:
+            spec = importlib.util.find_spec("openwakeword")
+            origin = getattr(spec, "origin", None) if spec is not None else None
+            if origin and origin != "namespace":
+                dirs.append(Path(origin).resolve().parent / "resources" / "models")
+            elif spec is not None and getattr(spec, "submodule_search_locations", None):
+                for loc in spec.submodule_search_locations:
+                    dirs.append(Path(loc).resolve() / "resources" / "models")
     except Exception:
         pass
 
