@@ -1208,7 +1208,59 @@ class JarvisLive:
             f"Wake-word activation callback (was_awake={was_awake}, "
             f"thread={threading.current_thread().name})"
         )
-        self.wake(reason="wake word", require_enabled=True)
+        woke = self.wake(reason="wake word", require_enabled=True)
+        if woke:
+            self._speak_wake_greeting()
+
+    def _speak_wake_greeting(self) -> None:
+        """Prompt the active voice session to reply when woken by the wake word."""
+        session = getattr(self, "session", None)
+        loop = getattr(self, "_loop", None)
+        if session is None or not getattr(self, "_connected", False) or loop is None or loop.is_closed():
+            self._pending_wake_greeting = True
+            return
+        self._pending_wake_greeting = False
+        send_fn = getattr(session, "send_client_content", None)
+        if send_fn is None:
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                send_fn(
+                    turns={
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": (
+                                    "The user just said the wake word 'Hey Jarvis'. "
+                                    "Reply briefly with: 'Hi sir, what can I help you with?'"
+                                )
+                            }
+                        ],
+                    },
+                    turn_complete=True,
+                ),
+                loop,
+            )
+
+            def _on_done(done_fut):
+                try:
+                    exc = done_fut.exception()
+                except Exception:
+                    return
+                if exc is not None:
+                    self._rlog.exception_safe(
+                        "Wake-word greeting send failed",
+                        exc,
+                        level=logging.WARNING,
+                    )
+
+            fut.add_done_callback(_on_done)
+        except Exception as e:
+            self._rlog.exception_safe(
+                "Failed to schedule wake-word greeting",
+                e,
+                level=logging.WARNING,
+            )
 
     def _on_wake_detector_healthy(self) -> None:
         """Reset wake-recovery retry budget once a detector completes inference."""
@@ -5030,6 +5082,9 @@ class JarvisLive:
 
                         self.session          = session
                         self._connected       = True
+                        if getattr(self, "_pending_wake_greeting", False):
+                            self._pending_wake_greeting = False
+                            self._speak_wake_greeting()
                         self.audio_in_queue   = asyncio.Queue(maxsize=AUDIO_IN_QUEUE_MAXSIZE)
                         self.out_queue        = asyncio.Queue(maxsize=OUT_QUEUE_MAXSIZE)
                         self._out_queue_bytes = 0
