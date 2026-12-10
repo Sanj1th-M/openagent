@@ -157,6 +157,7 @@ def test_dashboard_tasks_and_routines_lifecycle(
             [],
             notify=lambda *a: None,
             max_parallel=1,
+            autostart=False,
         )
         monkeypatch.setattr("core.tasks.desktop.engine", lambda: t_eng)
 
