@@ -2072,8 +2072,7 @@ class JarvisLive:
         if run_task is not None and not run_task.done():
             run_task.cancel()
             await asyncio.gather(run_task, return_exceptions=True)
-        else:
-            await self._cleanup_runtime_tasks(skip_task=asyncio.current_task())
+        await self._cleanup_runtime_tasks(skip_task=asyncio.current_task())
         late_task = getattr(self, "_summary_task", None)
         if (
             (late_task is not None and not late_task.done())
