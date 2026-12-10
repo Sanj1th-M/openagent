@@ -31,7 +31,7 @@ from core import runtime_log
 # Pretrained openwakeword model that listens for "Hey Jarvis".
 WAKE_MODEL = "hey_jarvis"
 # Score in [0,1]; above this counts as a detection. Tunable per environment.
-DEFAULT_THRESHOLD = 0.5
+DEFAULT_THRESHOLD = 0.3
 # Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
 SAMPLE_RATE = 16000
 # Environment variable for overriding the wake-word model directory.
@@ -74,11 +74,20 @@ def _candidate_model_dirs(
 
     dirs: list[Path] = []
     try:
-        import openwakeword
+        import sys
 
-        pkg_file = getattr(openwakeword, "__file__", None)
+        oww_mod = sys.modules.get("openwakeword")
+        pkg_file = getattr(oww_mod, "__file__", None) if oww_mod is not None else None
         if pkg_file:
             dirs.append(Path(pkg_file).resolve().parent / "resources" / "models")
+        else:
+            spec = importlib.util.find_spec("openwakeword")
+            origin = getattr(spec, "origin", None) if spec is not None else None
+            if origin and origin != "namespace":
+                dirs.append(Path(origin).resolve().parent / "resources" / "models")
+            elif spec is not None and getattr(spec, "submodule_search_locations", None):
+                for loc in spec.submodule_search_locations:
+                    dirs.append(Path(loc).resolve() / "resources" / "models")
     except Exception:
         pass
 
@@ -350,8 +359,21 @@ class WakeWordDetector:
 
             self._log.info(f"Starting wake-word detector (model={WAKE_MODEL})")
             try:
-                import openwakeword
-                from openwakeword.model import Model
+                import sys as _sys
+                import types as _types
+
+                _cvm_key = "openwakeword.custom_verifier_model"
+                _cvm_stub = None
+                if "openwakeword" not in _sys.modules and _cvm_key not in _sys.modules:
+                    _cvm_stub = _types.ModuleType(_cvm_key)
+                    setattr(_cvm_stub, "train_custom_verifier", None)
+                    _sys.modules[_cvm_key] = _cvm_stub
+                try:
+                    import openwakeword
+                    from openwakeword.model import Model
+                finally:
+                    if _cvm_stub is not None and _sys.modules.get(_cvm_key) is _cvm_stub:
+                        _sys.modules.pop(_cvm_key, None)
 
                 explicit_dir = (
                     self._models_dir is not None

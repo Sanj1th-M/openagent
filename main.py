@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import platform as _platform
 import subprocess as _subprocess
 
@@ -95,11 +97,26 @@ if __name__ == "__main__":
 # ── HTTPS trusts the system's roots AND certifi's ────────────────────────────
 # A Windows store that never fetched a root failed every urllib call to that
 # site with an "SSL problem" (CERTIFICATE_VERIFY_FAILED). core/tls.py.
-try:
-    from core import tls as _tls
-    _tls.install()
-except Exception as _e:
-    print(f"[tls] not installed: {type(_e).__name__}")
+# Deferred out of top-level import so the GUI window appears immediately.
+_tls_installed = False
+_tls_lock = None
+
+
+def _ensure_tls() -> None:
+    global _tls_installed, _tls_lock
+    if _tls_installed:
+        return
+    if _tls_lock is None:
+        _tls_lock = _lazy_import_lock
+    with _tls_lock:
+        if _tls_installed:
+            return
+        try:
+            from core import tls as _tls
+            _tls.install()
+        except Exception as _e:
+            print(f"[tls] not installed: {type(_e).__name__}")
+        _tls_installed = True
 
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -115,21 +132,67 @@ import traceback
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-try:
+if TYPE_CHECKING:
+    import numpy as np
     import sounddevice as sd
-except Exception:
-    sd = None
-
-import numpy as np
-
-try:
     from google import genai
     from google.genai import types
-except Exception:
-    genai = None
-    types = None
+
+_lazy_import_lock = threading.RLock()
+
+
+def _load_lazy_dep(name: str):
+    if name in globals():
+        return globals()[name]
+    with _lazy_import_lock:
+        if name in globals():
+            return globals()[name]
+        if name == "sd":
+            try:
+                import sounddevice as _sd_mod
+                globals()["sd"] = _sd_mod
+            except Exception:
+                globals()["sd"] = None
+        elif name == "np":
+            import numpy as _np_mod
+            globals()["np"] = _np_mod
+        elif name in ("genai", "types"):
+            _ensure_tls()
+            try:
+                from google import genai as _genai_mod
+                from google.genai import types as _types_mod
+                globals()["genai"] = _genai_mod
+                globals()["types"] = _types_mod
+            except Exception:
+                globals()["genai"] = None
+                globals()["types"] = None
+        else:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        return globals()[name]
+
+
+def _np():
+    return globals()["np"] if "np" in globals() else _load_lazy_dep("np")
+
+
+def _sd():
+    return globals()["sd"] if "sd" in globals() else _load_lazy_dep("sd")
+
+
+def _genai():
+    return globals()["genai"] if "genai" in globals() else _load_lazy_dep("genai")
+
+
+def _types():
+    return globals()["types"] if "types" in globals() else _load_lazy_dep("types")
+
+
+def __getattr__(name: str):
+    if name in ("sd", "np", "genai", "types"):
+        return _load_lazy_dep(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from ui import JarvisUI
 from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
@@ -218,10 +281,11 @@ def _pcm_level(samples) -> float:
     """Map a block of int16 PCM samples to a 0.0–1.0 loudness level for the HUD
     waveform. Returns 0.0 on empty/invalid input so it can never raise."""
     try:
-        x = np.asarray(samples, dtype=np.float32)
+        np_mod = _np()
+        x = np_mod.asarray(samples, dtype=np_mod.float32)
         if x.size == 0:
             return 0.0
-        rms = float(np.sqrt(np.mean(x * x)))
+        rms = float(np_mod.sqrt(np_mod.mean(x * x)))
     except Exception:
         return 0.0
     if rms <= _LEVEL_FLOOR:
@@ -288,11 +352,12 @@ def _pcm_visemes(samples, sr: int = 24000):
     articulation rather than the caller having to handle an error.
     """
     try:
-        x = np.asarray(samples, dtype=np.float32)
+        np_mod = _np()
+        x = np_mod.asarray(samples, dtype=np_mod.float32)
         if x.size < _VIS_WIN:
             return []
-        win = np.hanning(_VIS_WIN).astype(np.float32)
-        freqs = np.fft.rfftfreq(_VIS_WIN, 1.0 / sr)
+        win = np_mod.hanning(_VIS_WIN).astype(np_mod.float32)
+        freqs = np_mod.fft.rfftfreq(_VIS_WIN, 1.0 / sr)
         b_f1_lo = (freqs >= 150) & (freqs < 450)     # F1 of close vowels
         b_f1_hi = (freqs >= 450) & (freqs < 1100)    # F1 of open vowels
         b_f2_bk = (freqs >= 600) & (freqs < 1300)    # F2 of rounded vowels
@@ -313,12 +378,12 @@ def _pcm_visemes(samples, sr: int = 24000):
             level = _pcm_level(x[start:start + _VIS_HOP])
             seg = x[start:start + _VIS_WIN]
             if seg.size < _VIS_WIN:
-                seg = np.concatenate([seg, np.zeros(_VIS_WIN - seg.size,
-                                                    dtype=np.float32)])
+                seg = np_mod.concatenate([seg, np_mod.zeros(_VIS_WIN - seg.size,
+                                                    dtype=np_mod.float32)])
             if level <= 0.0:
                 out.append((0.0, 0.0, 0.0))
                 continue
-            mag = np.abs(np.fft.rfft((seg - seg.mean()) * win))
+            mag = np_mod.abs(np_mod.fft.rfft((seg - seg.mean()) * win))
             f1l, f1h = float(mag[b_f1_lo].sum()), float(mag[b_f1_hi].sum())
             f2b, f2f = float(mag[b_f2_bk].sum()), float(mag[b_f2_fr].sum())
             hiss = float(mag[b_hiss].sum())
@@ -708,7 +773,8 @@ def _contains_cancelled(exc: BaseException) -> bool:
 
 
 class JarvisLive:
-    def __init__(self, ui: JarvisUI):
+    def __init__(self, ui: JarvisUI, *, prewarmed_actions=None, prewarmed_prefetch=None):
+        self._prewarmed_prefetch = prewarmed_prefetch
         # Platform limits are announced once per run, not once per
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
@@ -826,11 +892,14 @@ class JarvisLive:
         # File-backed tools: every actions/*.py with a TOOL dict, discovered the
         # same way plugins are. Reserved names = the inline tools above, so an
         # action can never shadow one.
-        self._action_registry = discover_actions(
-            actions_dir=_base_dir / "actions",
-            reserved_names=_inline_names,
-            logger=lambda msg: print(f"[Actions] {msg}"),
-        )
+        if prewarmed_actions is not None:
+            self._action_registry = prewarmed_actions
+        else:
+            self._action_registry = discover_actions(
+                actions_dir=_base_dir / "actions",
+                reserved_names=_inline_names,
+                logger=lambda msg: print(f"[Actions] {msg}"),
+            )
 
         # Plugins must not collide with either an inline tool or a discovered action.
         _core_names = _inline_names | self._action_registry.names()
@@ -1139,7 +1208,77 @@ class JarvisLive:
             f"Wake-word activation callback (was_awake={was_awake}, "
             f"thread={threading.current_thread().name})"
         )
-        self.wake(reason="wake word", require_enabled=True)
+        woke = self.wake(reason="wake word", require_enabled=True)
+        if woke:
+            self._speak_wake_greeting()
+
+    def _speak_wake_greeting(self) -> None:
+        """Prompt the active voice session to reply when woken by the wake word."""
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            self._pending_wake_greeting = True
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._speak_wake_greeting_on_loop()
+            return
+        try:
+            loop.call_soon_threadsafe(self._speak_wake_greeting_on_loop)
+        except RuntimeError:
+            self._pending_wake_greeting = True
+
+    def _speak_wake_greeting_on_loop(self) -> None:
+        """Check connection state and send or defer the wake greeting on the voice loop."""
+        session = getattr(self, "session", None)
+        loop = getattr(self, "_loop", None)
+        if session is None or not getattr(self, "_connected", False) or loop is None or loop.is_closed():
+            self._pending_wake_greeting = True
+            return
+        self._pending_wake_greeting = False
+        send_fn = getattr(session, "send_client_content", None)
+        if send_fn is None:
+            return
+        try:
+            task = loop.create_task(
+                send_fn(
+                    turns={
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": (
+                                    "The user just said the wake word 'Hey Jarvis'. "
+                                    "Reply briefly with: 'Hi sir, what can I help you with?'"
+                                )
+                            }
+                        ],
+                    },
+                    turn_complete=True,
+                ),
+                name="wake-greeting",
+            )
+
+            def _on_done(done_task):
+                try:
+                    exc = done_task.exception()
+                except Exception:
+                    return
+                if exc is not None:
+                    self._rlog.exception_safe(
+                        "Wake-word greeting send failed",
+                        exc,
+                        level=logging.WARNING,
+                    )
+
+            task.add_done_callback(_on_done)
+        except Exception as e:
+            self._rlog.exception_safe(
+                "Failed to schedule wake-word greeting",
+                e,
+                level=logging.WARNING,
+            )
 
     def _on_wake_detector_healthy(self) -> None:
         """Reset wake-recovery retry budget once a detector completes inference."""
@@ -1951,8 +2090,7 @@ class JarvisLive:
         if run_task is not None and not run_task.done():
             run_task.cancel()
             await asyncio.gather(run_task, return_exceptions=True)
-        else:
-            await self._cleanup_runtime_tasks(skip_task=asyncio.current_task())
+        await self._cleanup_runtime_tasks(skip_task=asyncio.current_task())
         late_task = getattr(self, "_summary_task", None)
         if (
             (late_task is not None and not late_task.done())
@@ -2514,13 +2652,14 @@ class JarvisLive:
                                 getattr(self, "_out_queue_bytes", 0)
                                 - self._audio_payload_bytes(item),
                             )
+                    types_mod = _types()
                     for msg in to_send:
                         payload = (
-                            types.Blob(
+                            types_mod.Blob(
                                 data=msg["data"],
                                 mime_type=msg.get("mime_type", "audio/pcm"),
                             )
-                            if types is not None
+                            if types_mod is not None
                             else msg
                         )
                         lock = getattr(self, "_realtime_send_lock", None)
@@ -2710,6 +2849,7 @@ class JarvisLive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        types_mod = _types()
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
@@ -2730,17 +2870,17 @@ class JarvisLive:
             # Hand back the handle captured from the last session_resumption
             # update. `handle=None` is exactly the old behaviour (ask for
             # handles, start fresh), so the first connect of a run is unchanged.
-            session_resumption=types.SessionResumptionConfig(
+            session_resumption=types_mod.SessionResumptionConfig(
                 handle=self._resume_handle
             ),
             # Sliding-window compression: session never dies from a full context
             # window — JARVIS can stay in one conversation for hours
-            context_window_compression=types.ContextWindowCompressionConfig(
-                sliding_window=types.SlidingWindow(),
+            context_window_compression=types_mod.ContextWindowCompressionConfig(
+                sliding_window=types_mod.SlidingWindow(),
             ),
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+            speech_config=types_mod.SpeechConfig(
+                voice_config=types_mod.VoiceConfig(
+                    prebuilt_voice_config=types_mod.PrebuiltVoiceConfig(
                         voice_name=get_voice()
                     )
                 )
@@ -2754,12 +2894,12 @@ class JarvisLive:
             #  To restore it on a 2.5 native-audio model, add back:
             #  cfg["enable_affective_dialog"] = True )
             if get_proactive_audio_enabled():
-                cfg["proactivity"] = types.ProactivityConfig(proactive_audio=True)
+                cfg["proactivity"] = types_mod.ProactivityConfig(proactive_audio=True)
 
         if self._tuned_live:
             cfg.update(self._tuning_config())
 
-        return types.LiveConnectConfig(**cfg)
+        return types_mod.LiveConnectConfig(**cfg)
 
     def _tuning_config(self) -> dict:
         """The optional knobs, kept apart so one bad field can be dropped wholesale.
@@ -2769,6 +2909,7 @@ class JarvisLive:
         loop turns `_tuned_live` off and reconnects on the plain config rather
         than leaving the user with an assistant that will not start.
         """
+        types_mod = _types()
         out: dict = {}
 
         # How long the server waits through a pause before deciding your turn is
@@ -2777,19 +2918,19 @@ class JarvisLive:
         # it is necessarily cautious.
         turn = get_turn_tuning()
         if turn.get("enabled", True):
-            detect = types.AutomaticActivityDetection(
+            detect = types_mod.AutomaticActivityDetection(
                 silence_duration_ms=turn["silence_ms"],
                 prefix_padding_ms=turn["prefix_ms"],
             )
             if turn["end_sensitivity"] == "high":
-                detect.end_of_speech_sensitivity = types.EndSensitivity.END_SENSITIVITY_HIGH
+                detect.end_of_speech_sensitivity = types_mod.EndSensitivity.END_SENSITIVITY_HIGH
             elif turn["end_sensitivity"] == "low":
-                detect.end_of_speech_sensitivity = types.EndSensitivity.END_SENSITIVITY_LOW
+                detect.end_of_speech_sensitivity = types_mod.EndSensitivity.END_SENSITIVITY_LOW
             if turn["start_sensitivity"] == "high":
-                detect.start_of_speech_sensitivity = types.StartSensitivity.START_SENSITIVITY_HIGH
+                detect.start_of_speech_sensitivity = types_mod.StartSensitivity.START_SENSITIVITY_HIGH
             elif turn["start_sensitivity"] == "low":
-                detect.start_of_speech_sensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
-            out["realtime_input_config"] = types.RealtimeInputConfig(
+                detect.start_of_speech_sensitivity = types_mod.StartSensitivity.START_SENSITIVITY_LOW
+            out["realtime_input_config"] = types_mod.RealtimeInputConfig(
                 automatic_activity_detection=detect)
 
         # Screenshots and camera frames are tokenised at this resolution and then
@@ -2798,9 +2939,9 @@ class JarvisLive:
         res = get_media_resolution()
         if res != "default":
             out["media_resolution"] = {
-                "low":    types.MediaResolution.MEDIA_RESOLUTION_LOW,
-                "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
-                "high":   types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+                "low":    types_mod.MediaResolution.MEDIA_RESOLUTION_LOW,
+                "medium": types_mod.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+                "high":   types_mod.MediaResolution.MEDIA_RESOLUTION_HIGH,
             }[res]
 
         # Thinking is left at the server default deliberately. Forcing the budget
@@ -2810,7 +2951,7 @@ class JarvisLive:
         # way for a future release to behave differently. Set "thinking_enabled"
         # in config/api_keys.json to true to let it reason instead.
         if get_thinking_enabled():
-            out["thinking_config"] = types.ThinkingConfig(thinking_budget=-1)
+            out["thinking_config"] = types_mod.ThinkingConfig(thinking_budget=-1)
 
         return out
 
@@ -2840,7 +2981,7 @@ class JarvisLive:
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
-            return types.FunctionResponse(
+            return _types().FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
             )
@@ -3118,7 +3259,7 @@ class JarvisLive:
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
         _extra = {"scheduling": _sched} if _sched else {}
-        return types.FunctionResponse(
+        return _types().FunctionResponse(
             id=fc.id, name=name,
             response={"result": result},
             **_extra
@@ -3278,7 +3419,7 @@ class JarvisLive:
                 ):
                     return False
             await session.send_realtime_input(
-                video=types.Blob(data=img_bytes, mime_type=mime_type)
+                video=_types().Blob(data=img_bytes, mime_type=mime_type)
             )
             return True
 
@@ -3387,7 +3528,7 @@ class JarvisLive:
             # mic / phone PCM through the new `audio` field instead. Queue items
             # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
             # the phone relay.
-            blob = types.Blob(
+            blob = _types().Blob(
                 data=msg["data"],
                 mime_type=msg.get("mime_type", "audio/pcm"),
             )
@@ -3609,7 +3750,7 @@ class JarvisLive:
             sample_rate=SEND_SAMPLE_RATE,
             channels=CHANNELS,
             blocksize=CHUNK_SIZE,
-            sd_getter=lambda: sd,
+            sd_getter=lambda: _sd(),
             input_device_getter=lambda: get_input_device(),
             device_resolver=lambda name, kind: audio_devices.resolve(name, kind),
             device_refresher=lambda kind: audio_devices.list_devices(kind, refresh=True),
@@ -3714,7 +3855,8 @@ class JarvisLive:
                             # (24000 Hz × 2 bytes/sample × 0.05 s = 2400 bytes per slice)
                             _audio_data = response.data
                             _SLICE = 2400
-                            if sd is not None and hasattr(sd, "RawOutputStream"):
+                            sd_mod = _sd()
+                            if sd_mod is not None and hasattr(sd_mod, "RawOutputStream"):
                                 for _i in range(0, len(_audio_data), _SLICE):
                                     self._enqueue_audio_in(_audio_data[_i : _i + _SLICE])
 
@@ -3843,7 +3985,8 @@ class JarvisLive:
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play started")
 
-        if sd is None or not hasattr(sd, "RawOutputStream"):
+        sd_mod = _sd()
+        if sd_mod is None or not hasattr(sd_mod, "RawOutputStream"):
             self._audio_log.warning("sounddevice unavailable; speaker output disabled")
             return
 
@@ -3858,7 +4001,7 @@ class JarvisLive:
             print(f"[JARVIS] 🔊 Output device: {_spk_name}")
 
         def _open_spk(dev):
-            st = sd.RawOutputStream(
+            st = sd_mod.RawOutputStream(
                 samplerate=RECEIVE_SAMPLE_RATE,
                 channels=CHANNELS,
                 dtype="int16",
@@ -4113,7 +4256,8 @@ class JarvisLive:
                 # *schedule* of 20 ms viseme frames instead of a single averaged
                 # level and let the HUD play it out in step with the audio.
                 try:
-                    pcm = np.frombuffer(bytes(batch), dtype=np.int16)
+                    np_mod = _np()
+                    pcm = np_mod.frombuffer(bytes(batch), dtype=np_mod.int16)
                     hop = _VIS_HOP / RECEIVE_SAMPLE_RATE
                     frames = _pcm_visemes(pcm, sr=RECEIVE_SAMPLE_RATE)
                     # When does this batch become audible? The stream was
@@ -4703,7 +4847,7 @@ class JarvisLive:
                 f"Opening Gemini Live session (model={live_model}, api_version={api_ver}, "
                 f"resumed={self._resume_handle is not None})"
             )
-            client = genai.Client(
+            client = _genai().Client(
                 api_key=api_key,
                 http_options={"api_version": api_ver},
             )
@@ -4797,7 +4941,7 @@ class JarvisLive:
 
         # Enumerate audio devices off-thread. The settings drawer must never pay
         # for host-API enumeration on the Qt thread.
-        prefetch_done = audio_devices.prefetch()
+        prefetch_done = getattr(self, "_prewarmed_prefetch", None) or audio_devices.prefetch()
 
         wake_enabled_init, _, _ = self._wake_snapshot()
         if wake_enabled_init and self._env_diag.get("warning"):
@@ -4805,6 +4949,8 @@ class JarvisLive:
 
         # Start wake-word detector BEFORE entering the Gemini session loop so
         # local wake-word detection works even while offline or reconnecting.
+        self._sleep_boot_logged = False
+        wake_ok_init = False
         if wake_enabled_init:
             wake_ok_init = await asyncio.to_thread(self._ensure_wake_detector)
             if not wake_ok_init:
@@ -4818,29 +4964,8 @@ class JarvisLive:
                         self._last_user_speech = time.monotonic()
                 self._refresh_wake_ui_buttons()
 
-        # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
-        try:
-            from dashboard.server import DashboardServer
-            self._dashboard = DashboardServer()
-            self._dashboard.set_connect_callback(self._on_phone_connected)
-            self._dashboard.set_wake_callback(
-                lambda: (
-                    self.wake(reason="remote dashboard", require_enabled=True),
-                    self._note_user_speech(),
-                )
-            )
-            self._keep_task(asyncio.create_task(self._dashboard.serve()))
-            # Runs for the whole lifetime, not just inside an active session
-            self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
-        except Exception as e:
-            print(f"[Dashboard] Disabled: {e}")
-            self._dashboard = None
-
-        # Independent microphone & sleep supervision: outlives Gemini disconnects.
-        # Device enumeration may block in a platform audio driver. It must not
-        # hold up dashboard/session startup, but persistent capture must not race
-        # an unfinished input probe. Poll the threading.Event without occupying
-        # an executor thread, and abandon the wait promptly during shutdown.
+        # Independent microphone & sleep supervision: start BEFORE DashboardServer
+        # import so the mic opens as soon as audio_devices.prefetch() finishes.
         async def _listen_audio_after_device_probe() -> None:
             deadline = asyncio.get_running_loop().time() + 5.0
             warned = False
@@ -4862,6 +4987,43 @@ class JarvisLive:
             _listen_audio_after_device_probe(), name="mic-supervisor"
         )
         self._sleep_watch_task = asyncio.create_task(self._run_sleep_watch(), name="sleep-watch")
+        await asyncio.sleep(0)
+
+        if wake_enabled_init and wake_ok_init:
+            # Wait briefly for audio device probe so the mic opens right as
+            # SLEEPING and "Say 'Hey Jarvis'" appear on screen.
+            probe_deadline = asyncio.get_running_loop().time() + 5.0
+            while not prefetch_done.is_set() and not self._shutdown_event.is_set():
+                if asyncio.get_running_loop().time() >= probe_deadline:
+                    break
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0)
+            if not self._shutdown_event.is_set() and self._sync_ui_state(
+                log_msg=f"SYS: {self._asst_name} sleeping — Say 'Hey Jarvis' to wake me."
+            ):
+                self._sleep_boot_logged = True
+
+        # Start dashboard off the event loop so importing fastapi/uvicorn never
+        # starves microphone startup.
+        try:
+            def _build_dashboard():
+                from dashboard.server import DashboardServer
+                return DashboardServer()
+
+            self._dashboard = await asyncio.to_thread(_build_dashboard)
+            self._dashboard.set_connect_callback(self._on_phone_connected)
+            self._dashboard.set_wake_callback(
+                lambda: (
+                    self.wake(reason="remote dashboard", require_enabled=True),
+                    self._note_user_speech(),
+                )
+            )
+            self._keep_task(asyncio.create_task(self._dashboard.serve()))
+            # Runs for the whole lifetime, not just inside an active session
+            self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
+        except Exception as e:
+            print(f"[Dashboard] Disabled: {e}")
+            self._dashboard = None
 
         try:
             while not self._shutdown_event.is_set():
@@ -4907,6 +5069,8 @@ class JarvisLive:
                             break
                         continue
                     self._no_engine_said = False
+                    if "genai" not in globals():
+                        await asyncio.to_thread(_load_lazy_dep, "genai")
                     config = self._build_config()
 
                     # The conversation itself. `_open_session` gives back a Gemini
@@ -4935,6 +5099,9 @@ class JarvisLive:
 
                         self.session          = session
                         self._connected       = True
+                        if getattr(self, "_pending_wake_greeting", False):
+                            self._pending_wake_greeting = False
+                            self._speak_wake_greeting()
                         self.audio_in_queue   = asyncio.Queue(maxsize=AUDIO_IN_QUEUE_MAXSIZE)
                         self.out_queue        = asyncio.Queue(maxsize=OUT_QUEUE_MAXSIZE)
                         self._out_queue_bytes = 0
@@ -4990,9 +5157,10 @@ class JarvisLive:
                                 awake_now = True
                             seq = self._wake_seq
                         def _log_online() -> None:
-                            if not awake_now:
+                            if not awake_now and not getattr(self, "_sleep_boot_logged", False):
                                 self.ui.write_log(f"SYS: {self._asst_name} online — sleeping. Say 'Hey Jarvis' to wake me.")
                             else:
+                                self._sleep_boot_logged = False
                                 self.ui.write_log(f"SYS: {self._asst_name} online.")
 
                         self._sync_ui_state(
@@ -5294,6 +5462,31 @@ def main():
         f"python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}, "
         f"exe={sys.executable}, log_file={log_path})"
     )
+    prewarm_holder: dict[str, Any] = {}
+
+    def _prewarm_actions() -> None:
+        _load_lazy_dep("np")
+        _load_lazy_dep("sd")
+        try:
+            audio_devices.configure(SEND_SAMPLE_RATE, RECEIVE_SAMPLE_RATE)
+            prewarm_holder["prefetch"] = audio_devices.prefetch()
+        except Exception:
+            pass
+        try:
+            _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
+            prewarm_holder["actions"] = discover_actions(
+                actions_dir=BASE_DIR / "actions",
+                reserved_names=_inline_names,
+                logger=lambda msg: print(f"[Actions] {msg}"),
+            )
+        except Exception as exc:
+            rlog.warning(f"Prewarm action discovery failed: {type(exc).__name__}")
+
+    prewarm_actions_thread = threading.Thread(
+        target=_prewarm_actions, daemon=True, name="startup-prewarm-actions"
+    )
+    prewarm_actions_thread.start()
+
     ui = JarvisUI("face.png")
     holder: dict = {}
 
@@ -5301,7 +5494,12 @@ def main():
         ui.wait_for_api_key()
         if getattr(ui, "_is_closing", lambda: False)():
             return
-        jarvis = JarvisLive(ui)
+        prewarm_actions_thread.join()
+        jarvis = JarvisLive(
+            ui,
+            prewarmed_actions=prewarm_holder.get("actions"),
+            prewarmed_prefetch=prewarm_holder.get("prefetch"),
+        )
         holder["jarvis"] = jarvis
         try:
             asyncio.run(jarvis.run())
