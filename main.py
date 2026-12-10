@@ -1214,6 +1214,24 @@ class JarvisLive:
 
     def _speak_wake_greeting(self) -> None:
         """Prompt the active voice session to reply when woken by the wake word."""
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            self._pending_wake_greeting = True
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._speak_wake_greeting_on_loop()
+            return
+        try:
+            loop.call_soon_threadsafe(self._speak_wake_greeting_on_loop)
+        except RuntimeError:
+            self._pending_wake_greeting = True
+
+    def _speak_wake_greeting_on_loop(self) -> None:
+        """Check connection state and send or defer the wake greeting on the voice loop."""
         session = getattr(self, "session", None)
         loop = getattr(self, "_loop", None)
         if session is None or not getattr(self, "_connected", False) or loop is None or loop.is_closed():
@@ -1224,7 +1242,7 @@ class JarvisLive:
         if send_fn is None:
             return
         try:
-            fut = asyncio.run_coroutine_threadsafe(
+            task = loop.create_task(
                 send_fn(
                     turns={
                         "role": "user",
@@ -1239,12 +1257,12 @@ class JarvisLive:
                     },
                     turn_complete=True,
                 ),
-                loop,
+                name="wake-greeting",
             )
 
-            def _on_done(done_fut):
+            def _on_done(done_task):
                 try:
-                    exc = done_fut.exception()
+                    exc = done_task.exception()
                 except Exception:
                     return
                 if exc is not None:
@@ -1254,7 +1272,7 @@ class JarvisLive:
                         level=logging.WARNING,
                     )
 
-            fut.add_done_callback(_on_done)
+            task.add_done_callback(_on_done)
         except Exception as e:
             self._rlog.exception_safe(
                 "Failed to schedule wake-word greeting",
