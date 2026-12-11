@@ -546,6 +546,9 @@ def _wheel(direction: str, notches: int) -> None:
         # pyautogui's Windows hscroll is literally its vertical scroll, so a
         # horizontal request scrolled the page down. MOUSEEVENTF_HWHEEL is the
         # real horizontal wheel.
+        # Preserve PyAutoGUI's emergency corner stop before bypassing its
+        # normal wheel implementation with the native Windows API.
+        pyautogui.failSafeCheck()
         import ctypes
         ctypes.WinDLL("user32").mouse_event(0x01000, 0, 0, int(amount), 0)
         return
