@@ -3998,7 +3998,7 @@ class JarvisLive:
             f"resolved={_spk_dev}, rate={RECEIVE_SAMPLE_RATE}, channels={CHANNELS})"
         )
         if _spk_dev is not None:
-            print(f"[JARVIS] 🔊 Output device: {_spk_name}")
+            print("[JARVIS] 🔊 Output device configured (custom selection)")
 
         def _open_spk(dev):
             st = sd_mod.RawOutputStream(
