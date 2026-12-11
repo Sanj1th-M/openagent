@@ -283,7 +283,6 @@ def test_self_window_protection_and_failsafe(monkeypatch: pytest.MonkeyPatch) ->
     assert "failsafe" in act.error
 
 
-
 def test_act_delivery_is_unverified_and_preserves_evidence() -> None:
     act = screenact.Act(
         ok=True,
