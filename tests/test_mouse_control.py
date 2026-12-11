@@ -259,9 +259,10 @@ def test_parse_normalized_box_handles_bounds_and_not_found() -> None:
         300,
         500,
     )
-    assert computer_control._parse_normalized_box(
-        "2FA button: [100,200,300,400]", 1000, 1000
-    ) is None
+    assert (
+        computer_control._parse_normalized_box("2FA button: [100,200,300,400]", 1000, 1000)
+        is None
+    )
     assert computer_control._parse_normalized_box("100,200,300,400 extra 7", 1000, 1000) is None
     assert computer_control._parse_normalized_box("100,200,300.5,400", 1000, 1000) is None
 
@@ -329,21 +330,27 @@ def test_vision_target_is_clamped_inside_monitor(monkeypatch: pytest.MonkeyPatch
 
     _patch_screenact_env(monkeypatch)
     view = screenview.View(
-        app="app.exe", title="App", elements=[],
-        window_rect=(0, 0, 960, 540), degraded=True,
+        app="app.exe",
+        title="App",
+        elements=[],
+        window_rect=(0, 0, 960, 540),
+        degraded=True,
     )
     monkeypatch.setattr(screenview, "look", lambda **_kw: view)
 
     class FakeImage:
         width = 1920
         height = 1080
+
         def save(self, buf, format="PNG", **_kw) -> None:
             buf.write(b"img")
 
     monitor = {"left": 0, "top": 0, "width": 960, "height": 540}
     monkeypatch.setattr(screenview, "monitor_rect", lambda _view: monitor)
     monkeypatch.setattr(screenview, "capture", lambda _monitor=None: (FakeImage(), monitor, 2.0))
-    monkeypatch.setattr(core.gemini, "call", lambda *_a, **_kw: SimpleNamespace(text="999,999,1000,1000"))
+    monkeypatch.setattr(
+        core.gemini, "call", lambda *_a, **_kw: SimpleNamespace(text="999,999,1000,1000")
+    )
     monkeypatch.setattr(gtypes.Part, "from_bytes", staticmethod(lambda **_kw: b"part"))
 
     target = computer_control._find_target("Save")
