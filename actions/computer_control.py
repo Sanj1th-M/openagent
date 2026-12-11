@@ -461,7 +461,7 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
 
 
 def _act_to_outcome(act: screenact.Act, **extra) -> str:
-    """Convert a screenact.Act into a structured core.outcome string."""
+    """Convert input delivery into an outcome without claiming unobserved completion."""
     action_name = f"computer_control.{act.action}"
     if act.ok:
         fields: dict = {}
@@ -478,12 +478,18 @@ def _act_to_outcome(act: screenact.Act, **extra) -> str:
         if act.warnings:
             fields["warnings"] = "; ".join(act.warnings)
         fields.update({k: v for k, v in extra.items() if v is not None})
-        return outcome.done(action_name, **fields)
+        return outcome.unverified(
+            action_name,
+            "input was delivered, but the requested UI result was not observed",
+            **fields,
+        )
     return outcome.failed(
         action_name,
         act.error or "action failed",
         target=act.target or None,
         origin=act.origin or None,
+        point=f"{act.point[0]},{act.point[1]}" if act.point != (0, 0) else None,
+        warnings="; ".join(act.warnings) if act.warnings else None,
     )
 
 
@@ -502,10 +508,15 @@ def _parse_normalized_box(text: str, width: int, height: int) -> tuple[int, int,
     raw = (text or "").strip()
     if not raw or "NOT_FOUND" in raw.upper():
         return None
-    nums = [int(n) for n in re.findall(r"-?\d+", raw)]
-    if len(nums) < 4:
+    # Accept only the exact four-coordinate protocol. Extracting the first
+    # four numbers from prose (or decimals) can silently redirect a click.
+    match = re.fullmatch(
+        r"\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*",
+        raw,
+    )
+    if match is None:
         return None
-    ymin, xmin, ymax, xmax = nums[:4]
+    ymin, xmin, ymax, xmax = (int(value) for value in match.groups())
     ymin = max(0, min(1000, ymin))
     xmin = max(0, min(1000, xmin))
     ymax = max(0, min(1000, ymax))
@@ -604,6 +615,7 @@ def _find_target(description: str) -> screenact.Target | None:
     if not desc:
         return None
 
+    view: screenview.View | None = None
     try:
         view = screenview.look(budget_s=0.4, allow_ocr=True)
         el = view.first(desc, interactable_only=True) or view.first(desc)
@@ -618,7 +630,8 @@ def _find_target(description: str) -> screenact.Target | None:
         from core import gemini
 
         try:
-            img, monitor, px_per_unit = screenview.capture()
+            capture_monitor = screenview.monitor_rect(view) if view is not None else None
+            img, monitor, px_per_unit = screenview.capture(capture_monitor)
         except Exception:
             _require_pyautogui()
             lw, lh = pyautogui.size()
@@ -635,8 +648,17 @@ def _find_target(description: str) -> screenact.Target | None:
         px_y = (y1 + y2) / 2.0
 
         scale = px_per_unit if px_per_unit > 0 else 1.0
-        lx = int(monitor["left"] + round(px_x / scale))
-        ly = int(monitor["top"] + round(px_y / scale))
+        local_x = int(round(px_x / scale))
+        local_y = int(round(px_y / scale))
+        monitor_width = int(monitor["width"])
+        monitor_height = int(monitor["height"])
+        # Monitor rectangles are half-open: the final valid pixel is width - 1.
+        if monitor_width > 0:
+            local_x = max(0, min(monitor_width - 1, local_x))
+        if monitor_height > 0:
+            local_y = max(0, min(monitor_height - 1, local_y))
+        lx = int(monitor["left"]) + local_x
+        ly = int(monitor["top"]) + local_y
         return screenact.Point(lx, ly, origin="vision", label=desc)
 
     except Exception as e:
