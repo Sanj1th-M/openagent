@@ -383,31 +383,45 @@ def _move_to(point: Point) -> None:
 # ---------------------------------------------------------------------------
 # Pointer
 # ---------------------------------------------------------------------------
-def click(target: Target, *, button: str = "left", clicks: int = 1,
+def click(target: Optional[Target] = None, *, button: str = "left", clicks: int = 1,
           expect_process: str = "") -> Act:
-    """Click a control.
+    """Click a control, or at the current cursor position when `target` is None.
 
     `expect_process` is the executable the caller believes owns this control.
     When given, and when the platform can answer, the process actually at that
     point is compared and a mismatch is attached as a warning. It is how "a
     notification slid over the button" stops being invisible.
     """
+    btn = str(button or "left").strip().lower()
+    if btn not in ("left", "right", "middle"):
+        return _fail("click", f"unsupported mouse button: {button!r}")
+
+    clicks = max(1, int(clicks or 1))
     action = {1: "click", 2: "double_click", 3: "triple_click"}.get(clicks, "click")
-    if button == "right":
+    if btn == "right":
         action = "right_click"
 
     ok, why = available()
     if not ok:
         return _fail(action, why)
 
-    point, refusal = _resolve(target, action)
-    if refusal is not None:
-        return refusal
-    assert point is not None
+    if target is None:
+        try:
+            cx, cy = pyautogui.position()
+        except Exception as e:
+            return _fail(action, f"could not read current cursor position: {e}")
+        point = Point(int(cx), int(cy), origin="user", label="current cursor")
+        warnings: list[str] = []
+    else:
+        point, refusal = _resolve(target, action)
+        if refusal is not None:
+            return refusal
+        assert point is not None
+        warnings = _aim_warnings(target)
 
-    warnings: list[str] = _aim_warnings(target)
     try:
-        _move_to(point)
+        if target is not None:
+            _move_to(point)
 
         if _lands_on_self(point.x, point.y):
             return _fail(action, SELF_POINT, target=point.label,
@@ -420,7 +434,7 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
                     f"the window at that point belongs to {actual}, not "
                     f"{expect_process}; something may be covering it")
 
-        pyautogui.click(button=button, clicks=max(1, clicks),
+        pyautogui.click(button=btn, clicks=clicks,
                         interval=0.06 if clicks > 1 else 0.0)
         time.sleep(AFTER_CLICK_S)
     except Exception as e:
@@ -437,11 +451,11 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
                detail=f"at {point.x},{point.y}")
 
 
-def double_click(target: Target, **kw) -> Act:
+def double_click(target: Optional[Target] = None, **kw) -> Act:
     return click(target, clicks=2, **kw)
 
 
-def right_click(target: Target, **kw) -> Act:
+def right_click(target: Optional[Target] = None, **kw) -> Act:
     return click(target, button="right", **kw)
 
 
@@ -463,6 +477,10 @@ def hover(target: Target) -> Act:
     try:
         _move_to(point)
     except Exception as e:
+        if type(e).__name__ == "FailSafeException":
+            return _fail("hover", "aborted by the mouse-corner failsafe",
+                         target=point.label, origin=point.origin,
+                         point=(point.x, point.y))
         return _fail("hover", f"the cursor could not be moved: {e}",
                      target=point.label, origin=point.origin)
     return Act(ok=True, action="hover", target=point.label, origin=point.origin,

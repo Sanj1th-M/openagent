@@ -11,11 +11,11 @@ if platform.system() == "Windows":
     _WIN_HIDE: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
 else:
     _WIN_HIDE: dict = {}
-import time
 import random
+import time
 from pathlib import Path
 
-from core import appidentity, outcome
+from core import appidentity, outcome, screenact, screenview
 from core.lazyimport import LazyModule, installed
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
@@ -460,50 +460,233 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     )
 
 
-def _screen_find(description: str) -> tuple[int, int] | None:
-    api_key = _get_api_key()
-    if not api_key:
-        print("[ComputerControl] ⚠️ No API key for screen_find")
+def _act_to_outcome(act: screenact.Act, **extra) -> str:
+    """Convert a screenact.Act into a structured core.outcome string."""
+    action_name = f"computer_control.{act.action}"
+    if act.ok:
+        fields: dict = {}
+        if act.target:
+            fields["target"] = act.target
+        if act.origin:
+            fields["origin"] = act.origin
+        if act.point != (0, 0) or act.action in (
+            "click", "double_click", "right_click", "hover", "drag"
+        ):
+            fields["point"] = f"{act.point[0]},{act.point[1]}"
+        if act.detail:
+            fields["detail"] = act.detail
+        if act.warnings:
+            fields["warnings"] = "; ".join(act.warnings)
+        fields.update({k: v for k, v in extra.items() if v is not None})
+        return outcome.done(action_name, **fields)
+    return outcome.failed(
+        action_name,
+        act.error or "action failed",
+        target=act.target or None,
+        origin=act.origin or None,
+    )
+
+
+def _parse_int(value, name: str) -> tuple[int | None, str | None]:
+    """Parse an integer coordinate/count strictly, rejecting booleans and None."""
+    if value is None or isinstance(value, bool):
+        return None, f"invalid or missing integer '{name}'"
+    try:
+        return int(value), None
+    except (TypeError, ValueError):
+        return None, f"invalid integer '{name}': {value!r}"
+
+
+def _parse_normalized_box(text: str, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """Parse a 0..1000 [ymin, xmin, ymax, xmax] response into image pixel bounds."""
+    raw = (text or "").strip()
+    if not raw or "NOT_FOUND" in raw.upper():
+        return None
+    nums = [int(n) for n in re.findall(r"-?\d+", raw)]
+    if len(nums) < 4:
+        return None
+    ymin, xmin, ymax, xmax = nums[:4]
+    ymin = max(0, min(1000, ymin))
+    xmin = max(0, min(1000, xmin))
+    ymax = max(0, min(1000, ymax))
+    xmax = max(0, min(1000, xmax))
+    if ymin > ymax:
+        ymin, ymax = ymax, ymin
+    if xmin > xmax:
+        xmin, xmax = xmax, xmin
+    x1 = int(round(xmin * width / 1000.0))
+    y1 = int(round(ymin * height / 1000.0))
+    x2 = int(round(xmax * width / 1000.0))
+    y2 = int(round(ymax * height / 1000.0))
+    return x1, y1, x2, y2
+
+
+def _draw_coordinate_grid(img):
+    """Overlay a lightweight 0..1000 coordinate grid on `img` so vision hits in 1 pass."""
+    try:
+        from PIL import ImageDraw
+    except Exception:
+        return img
+    if not hasattr(img, "size") or not hasattr(img, "mode"):
+        return img
+    try:
+        base = img.convert("RGBA")
+        overlay = base.copy()
+        draw = ImageDraw.Draw(overlay)
+        w, h = overlay.size
+        line_color = (0, 220, 255, 70)
+        pill_color = (0, 0, 0, 175)
+        text_color = (0, 240, 255, 235)
+        for step in range(100, 1000, 100):
+            gx = int(round(w * step / 1000.0))
+            gy = int(round(h * step / 1000.0))
+            draw.line([(gx, 0), (gx, h)], fill=line_color, width=1)
+            draw.line([(0, gy), (w, gy)], fill=line_color, width=1)
+            label = str(step)
+            draw.rectangle([(gx + 2, 2), (gx + 28, 16)], fill=pill_color)
+            draw.text((gx + 4, 3), label, fill=text_color)
+            draw.rectangle([(2, gy + 2), (28, gy + 16)], fill=pill_color)
+            draw.text((4, gy + 3), label, fill=text_color)
+        return overlay.convert("RGB")
+    except Exception:
+        return img
+
+
+def _encode_vision_image(
+    img, *, max_w: int | None = None, max_h: int | None = None, with_grid: bool = False
+) -> tuple[bytes, str]:
+    """Encode a PIL image to compact JPEG bytes (or PNG fallback) for fast vision upload."""
+    work = img
+    if max_w and max_h and hasattr(work, "copy") and hasattr(work, "thumbnail"):
+        if work.width > max_w or work.height > max_h:
+            work = work.copy()
+            work.thumbnail((max_w, max_h))
+    if with_grid:
+        work = _draw_coordinate_grid(work)
+    if hasattr(work, "convert") and getattr(work, "mode", "RGB") != "RGB":
+        work = work.convert("RGB")
+    buf = io.BytesIO()
+    try:
+        work.save(buf, format="JPEG", quality=82, optimize=False)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        buf = io.BytesIO()
+        work.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+
+
+def _vision_locate_box(img, desc: str, gemini_mod, gtypes_mod) -> tuple[int, int, int, int] | None:
+    """Ask Gemini for a normalized 0..1000 bounding box for `desc` using a gridded image."""
+    image_bytes, mime_type = _encode_vision_image(img, max_w=1280, max_h=720, with_grid=True)
+
+    prompt = (
+        f"Locate the exact UI element '{desc}' in this screenshot. "
+        "A 0-to-1000 coordinate grid is drawn on the image (horizontal X: 0 left to 1000 right, "
+        "vertical Y: 0 top to 1000 bottom). "
+        "Use the grid lines to return ONLY four integers: ymin,xmin,ymax,xmax "
+        "tightly around the target button/icon+label itself, not neighboring items. "
+        "If not visible, reply: NOT_FOUND"
+    )
+    tier = getattr(gemini_mod, "FAST_REST", getattr(gemini_mod, "FAST", "fast"))
+    response = gemini_mod.call(
+        [gtypes_mod.Part.from_bytes(data=image_bytes, mime_type=mime_type), prompt],
+        tier=tier,
+        timeout_ms=10_000,
+    )
+    if response is None:
+        return None
+    return _parse_normalized_box(response.text or "", img.width, img.height)
+
+
+def _find_target(description: str) -> screenact.Target | None:
+    """Locate a UI element via accessibility tree/OCR, then single-pass gridded vision."""
+    desc = str(description or "").strip()
+    if not desc:
         return None
 
     try:
-        from google import genai
+        view = screenview.look(budget_s=0.4, allow_ocr=True)
+        el = view.first(desc, interactable_only=True) or view.first(desc)
+        if el is not None:
+            return el
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ screenview lookup failed: {e}")
+
+    try:
         from google.genai import types as gtypes
 
-        _require_pyautogui()
-        w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
-        img.save(buf, format="PNG")
-        image_bytes = buf.getvalue()
-
-        prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
-            f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
-        )
-
         from core import gemini
-        response = gemini.call(
-            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
-            tier=gemini.FAST, timeout_ms=20_000,
-        )
-        if response is None:
+
+        try:
+            img, monitor, px_per_unit = screenview.capture()
+        except Exception:
+            _require_pyautogui()
+            lw, lh = pyautogui.size()
+            img = pyautogui.screenshot()
+            monitor = {"left": 0, "top": 0, "width": int(lw), "height": int(lh)}
+            px_per_unit = (img.width / float(lw)) if lw else 1.0
+
+        box = _vision_locate_box(img, desc, gemini, gtypes)
+        if box is None:
             return None
 
-        text = (response.text or "").strip()
-        if "NOT_FOUND" in text.upper():
-            return None
+        x1, y1, x2, y2 = box
+        px_x = (x1 + x2) / 2.0
+        px_y = (y1 + y2) / 2.0
 
-        match = re.search(r"(\d+)\s*,\s*(\d+)", text)
-        if match:
-            return int(match.group(1)), int(match.group(2))
+        scale = px_per_unit if px_per_unit > 0 else 1.0
+        lx = int(monitor["left"] + round(px_x / scale))
+        ly = int(monitor["top"] + round(px_y / scale))
+        return screenact.Point(lx, ly, origin="vision", label=desc)
 
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
 
     return None
+
+
+def _screen_find(description: str) -> tuple[int, int] | None:
+    target = _find_target(description)
+    if target is None:
+        return None
+    if isinstance(target, screenview.Element):
+        return target.center
+    return target.x, target.y
+
+
+def _resolve_target(
+    params: dict, *, allow_current: bool = False
+) -> tuple[screenact.Target | None, str | None]:
+    """Resolve explicit (x, y) or element description into a screenact.Target."""
+    has_x = params.get("x") is not None
+    has_y = params.get("y") is not None
+    if has_x or has_y:
+        x, err_x = _parse_int(params.get("x"), "x")
+        if err_x:
+            return None, outcome.failed("computer_control", err_x)
+        y, err_y = _parse_int(params.get("y"), "y")
+        if err_y:
+            return None, outcome.failed("computer_control", err_y)
+        assert x is not None and y is not None
+        return screenact.Point(x, y, origin="user"), None
+
+    desc = str(params.get("description") or "").strip()
+    if desc:
+        target = _find_target(desc)
+        if target is None:
+            return None, outcome.failed(
+                "computer_control",
+                f"element not found on screen: '{desc}'",
+                description=desc,
+            )
+        return target, None
+
+    if allow_current:
+        return None, None
+    return None, outcome.failed(
+        "computer_control",
+        "coordinates (x, y) or element description are required",
+    )
 
 def computer_control(
     parameters: dict,
@@ -579,21 +762,54 @@ def computer_control(
             )
 
         if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
+            button = str(params.get("button") or "left").strip().lower()
+            raw_clicks = params.get("clicks", 1)
+            clicks, err_c = _parse_int(raw_clicks, "clicks")
+            if err_c or clicks is None or clicks < 1:
+                return outcome.failed("computer_control.click", err_c or "clicks must be >= 1")
+            target, err = _resolve_target(params, allow_current=True)
+            if err:
+                return err
+            return _act_to_outcome(screenact.click(target, button=button, clicks=clicks))
 
         if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
+            target, err = _resolve_target(params, allow_current=True)
+            if err:
+                return err
+            return _act_to_outcome(screenact.double_click(target))
 
         if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+            target, err = _resolve_target(params, allow_current=True)
+            if err:
+                return err
+            return _act_to_outcome(screenact.right_click(target))
 
-        if action == "move":
-            return _move(int(params.get("x", 0)), int(params.get("y", 0)))
+        if action in ("move", "hover"):
+            target, err = _resolve_target(params, allow_current=False)
+            if err:
+                return err
+            assert target is not None
+            return _act_to_outcome(screenact.hover(target))
 
         if action == "drag":
-            return _drag(
-                int(params.get("x1", 0)), int(params.get("y1", 0)),
-                int(params.get("x2", 0)), int(params.get("y2", 0)),
+            x1, err1 = _parse_int(params.get("x1"), "x1")
+            if err1:
+                return outcome.failed("computer_control.drag", err1)
+            y1, err2 = _parse_int(params.get("y1"), "y1")
+            if err2:
+                return outcome.failed("computer_control.drag", err2)
+            x2, err3 = _parse_int(params.get("x2"), "x2")
+            if err3:
+                return outcome.failed("computer_control.drag", err3)
+            y2, err4 = _parse_int(params.get("y2"), "y2")
+            if err4:
+                return outcome.failed("computer_control.drag", err4)
+            assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+            return _act_to_outcome(
+                screenact.drag(
+                    screenact.Point(x1, y1, origin="user"),
+                    screenact.Point(x2, y2, origin="user"),
+                )
             )
 
         if action == "hotkey":
@@ -605,9 +821,25 @@ def computer_control(
             return _press(params.get("key", "enter"))
 
         if action == "scroll":
-            return _scroll(
-                direction=params.get("direction", "down"),
-                amount=int(params.get("amount", 3)),
+            target = None
+            if (
+                params.get("x") is not None
+                or params.get("y") is not None
+                or str(params.get("description") or "").strip()
+            ):
+                target, err = _resolve_target(params, allow_current=False)
+                if err:
+                    return err
+            raw_amount = params.get("amount", 3)
+            amount, err_a = _parse_int(raw_amount, "amount")
+            if err_a or amount is None:
+                return outcome.failed("computer_control.scroll", err_a or "invalid amount")
+            return _act_to_outcome(
+                screenact.scroll(
+                    direction=str(params.get("direction") or "down"),
+                    amount=amount,
+                    target=target,
+                )
             )
 
         if action == "copy":
@@ -620,17 +852,39 @@ def computer_control(
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
+            desc = str(params.get("description") or "").strip()
+            if not desc:
+                return outcome.failed("computer_control.screen_find", "description is required")
+            target = _find_target(desc)
+            if target is None:
+                return outcome.failed(
+                    "computer_control.screen_find",
+                    f"element not found on screen: '{desc}'",
+                    description=desc,
+                )
+            if isinstance(target, screenview.Element):
+                tx, ty = target.center
+                origin = "element"
+            else:
+                tx, ty = target.x, target.y
+                origin = target.origin
+            return outcome.done(
+                "computer_control.screen_find",
+                x=tx, y=ty, point=f"{tx},{ty}", origin=origin, description=desc,
+            )
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            desc = str(params.get("description") or "").strip()
+            if not desc:
+                return outcome.failed("computer_control.screen_click", "description is required")
+            target = _find_target(desc)
+            if target is None:
+                return outcome.failed(
+                    "computer_control.screen_click",
+                    f"element not found on screen: '{desc}'",
+                    description=desc,
+                )
+            return _act_to_outcome(screenact.click(target))
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -698,7 +952,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | move | hover | drag | hotkey | press | scroll | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",
@@ -727,6 +981,30 @@ TOOL = {
             "y": {
                 "type": "INTEGER",
                 "description": "Y coordinate"
+            },
+            "x1": {
+                "type": "INTEGER",
+                "description": "Start X coordinate for drag"
+            },
+            "y1": {
+                "type": "INTEGER",
+                "description": "Start Y coordinate for drag"
+            },
+            "x2": {
+                "type": "INTEGER",
+                "description": "End X coordinate for drag"
+            },
+            "y2": {
+                "type": "INTEGER",
+                "description": "End Y coordinate for drag"
+            },
+            "button": {
+                "type": "STRING",
+                "description": "Mouse button for click: left | right | middle (default: left)"
+            },
+            "clicks": {
+                "type": "INTEGER",
+                "description": "Number of clicks for click action (default: 1)"
             },
             "keys": {
                 "type": "STRING",
