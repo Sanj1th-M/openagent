@@ -81,9 +81,10 @@ else:
 _KEY_FILE = _BASE / "config" / "api_keys.json"
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
-FAST = "fast"      # short classification, extraction, one-line decisions
-SMART = "smart"    # reasoning, generation, long documents, images
-SEARCH = "search"  # grounded search — REST only, see below
+FAST = "fast"            # short classification, extraction, one-line decisions
+FAST_REST = "fast_rest"  # low-latency REST-first ladder for interactive UI vision
+SMART = "smart"          # reasoning, generation, long documents, images
+SEARCH = "search"        # grounded search — REST only, see below
 
 # A rung that means "ask the Live model instead", through a short throwaway
 # session rather than the REST text API.
@@ -171,6 +172,11 @@ _LADDERS = {
            "gemini-3.1-flash-lite", "gemini-3.5-flash",
            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
            "gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
+    FAST_REST: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+                "gemini-3.1-flash-lite", "gemini-3.5-flash",
+                LIVE,
+                "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
+                "gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
     SMART: (LIVE,
             "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.6-flash",
             "gemini-flash-latest", "gemini-3.7-flash",
