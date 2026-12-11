@@ -52,6 +52,7 @@ def _patch_screenact_env(monkeypatch: pytest.MonkeyPatch, *, self_hit: bool = Fa
         scroll=lambda amount: calls.append(("scroll", amount)),
         hscroll=lambda amount: calls.append(("hscroll", amount)),
         FailSafeException=FailSafeException,
+        failSafeCheck=lambda: None,
     )
     monkeypatch.setattr(screenact, "_HAS_PYAUTOGUI", True)
     monkeypatch.setattr(screenact, "pyautogui", fake_pg)
@@ -76,13 +77,13 @@ def test_click_at_coordinates_and_in_place(monkeypatch: pytest.MonkeyPatch) -> N
     calls, _ = _patch_screenact_env(monkeypatch)
 
     res1 = computer_control.computer_control({"action": "click", "x": 150, "y": 250})
-    assert "status=done" in res1
+    assert "status=unverified" in res1
     assert ("moveTo", 150, 250, screenact.MOVE_S) in calls
     assert ("click", "left", 1, 0.0) in calls
 
     calls.clear()
     res2 = computer_control.computer_control({"action": "click"})
-    assert "status=done" in res2
+    assert "status=unverified" in res2
     assert not any(c[0] == "moveTo" for c in calls)
     assert ("click", "left", 1, 0.0) in calls
 
@@ -91,12 +92,12 @@ def test_double_and_right_click_and_invalid_button(monkeypatch: pytest.MonkeyPat
     calls, _ = _patch_screenact_env(monkeypatch)
 
     res_dbl = computer_control.computer_control({"action": "double_click", "x": 10, "y": 20})
-    assert "status=done" in res_dbl
+    assert "status=unverified" in res_dbl
     assert ("click", "left", 2, 0.06) in calls
 
     calls.clear()
     res_r = computer_control.computer_control({"action": "right_click", "x": 30, "y": 40})
-    assert "status=done" in res_r
+    assert "status=unverified" in res_r
     assert ("click", "right", 1, 0.0) in calls
 
     res_bad = computer_control.computer_control({"action": "click", "button": "side"})
@@ -115,7 +116,7 @@ def test_move_and_hover_require_valid_coordinates(monkeypatch: pytest.MonkeyPatc
     assert calls == []
 
     res_ok = computer_control.computer_control({"action": "move", "x": 400, "y": 500})
-    assert "status=done" in res_ok
+    assert "status=unverified" in res_ok
     assert ("moveTo", 400, 500, screenact.MOVE_S) in calls
 
 
@@ -129,7 +130,7 @@ def test_drag_validates_coordinates_and_executes(monkeypatch: pytest.MonkeyPatch
     res_ok = computer_control.computer_control(
         {"action": "drag", "x1": 10, "y1": 20, "x2": 110, "y2": 220}
     )
-    assert "status=done" in res_ok
+    assert "status=unverified" in res_ok
     assert ("moveTo", 10, 20, screenact.MOVE_S) in calls
     assert ("dragTo", 110, 220, 0.45, "left") in calls
 
@@ -141,7 +142,7 @@ def test_scroll_with_target_and_windows_hwheel(monkeypatch: pytest.MonkeyPatch) 
     res = computer_control.computer_control(
         {"action": "scroll", "direction": "down", "amount": 4, "x": 500, "y": 600}
     )
-    assert "status=done" in res
+    assert "status=unverified" in res
     assert ("moveTo", 500, 600, screenact.MOVE_S) in calls
     assert ("scroll", -4) in calls
 
@@ -228,7 +229,8 @@ def test_screen_find_vision_fallback_single_pass_uses_fast_rest(
 
     root_img = FakeImage(3000, 1800)
     monitor = {"left": 1920, "top": 0, "width": 2000, "height": 1200}
-    monkeypatch.setattr(screenview, "capture", lambda: (root_img, monitor, 1.5))
+    monkeypatch.setattr(screenview, "monitor_rect", lambda _view: monitor)
+    monkeypatch.setattr(screenview, "capture", lambda _monitor=None: (root_img, monitor, 1.5))
 
     seen_tiers: list[str] = []
 
@@ -241,7 +243,7 @@ def test_screen_find_vision_fallback_single_pass_uses_fast_rest(
     monkeypatch.setattr(gtypes.Part, "from_bytes", staticmethod(lambda **_kw: b"part"))
 
     res = computer_control.computer_control({"action": "screen_click", "description": "Upgrade"})
-    assert "status=done" in res
+    assert "status=unverified" in res
     assert seen_tiers == [core.gemini.FAST_REST]
     # 1920 + round(450 / 1.5) = 2220; 0 + round(540 / 1.5) = 360
     assert ("moveTo", 2220, 360, screenact.MOVE_S) in calls
@@ -257,6 +259,11 @@ def test_parse_normalized_box_handles_bounds_and_not_found() -> None:
         300,
         500,
     )
+    assert computer_control._parse_normalized_box(
+        "2FA button: [100,200,300,400]", 1000, 1000
+    ) is None
+    assert computer_control._parse_normalized_box("100,200,300,400 extra 7", 1000, 1000) is None
+    assert computer_control._parse_normalized_box("100,200,300.5,400", 1000, 1000) is None
 
 
 def test_self_window_protection_and_failsafe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,3 +281,70 @@ def test_self_window_protection_and_failsafe(monkeypatch: pytest.MonkeyPatch) ->
     act = screenact.hover(screenact.Point(0, 0, origin="user"))
     assert act.ok is False
     assert "failsafe" in act.error
+
+
+
+def test_act_delivery_is_unverified_and_preserves_evidence() -> None:
+    act = screenact.Act(
+        ok=True,
+        action="click",
+        target="Save",
+        origin="vision",
+        point=(12, 34),
+        detail="button center",
+        warnings=["coordinate came from vision"],
+    )
+    result = computer_control._act_to_outcome(act, attempt=2)
+    assert "status=unverified" in result
+    assert "point=12,34" in result
+    assert "warnings=" in result
+    assert "target=Save" in result
+    assert "attempt=2" in result
+
+
+def test_windows_horizontal_scroll_honors_failsafe(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, fake_pg = _patch_screenact_env(monkeypatch)
+    monkeypatch.setattr(screenact, "_OS", "windows")
+
+    class FakeUser32:
+        def mouse_event(self, *args) -> None:
+            calls.append(("mouse_event", *args))
+
+    monkeypatch.setitem(sys.modules, "ctypes", SimpleNamespace(WinDLL=lambda _name: FakeUser32()))
+
+    def _raise_failsafe() -> None:
+        raise fake_pg.FailSafeException("corner")
+
+    monkeypatch.setattr(fake_pg, "failSafeCheck", _raise_failsafe)
+    act = screenact.scroll("right", 2)
+    assert act.ok is False
+    assert "failsafe" in act.error.lower()
+    assert not any(call[0] == "mouse_event" for call in calls)
+
+
+def test_vision_target_is_clamped_inside_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google.genai import types as gtypes
+    import core.gemini
+
+    _patch_screenact_env(monkeypatch)
+    view = screenview.View(
+        app="app.exe", title="App", elements=[],
+        window_rect=(0, 0, 960, 540), degraded=True,
+    )
+    monkeypatch.setattr(screenview, "look", lambda **_kw: view)
+
+    class FakeImage:
+        width = 1920
+        height = 1080
+        def save(self, buf, format="PNG", **_kw) -> None:
+            buf.write(b"img")
+
+    monitor = {"left": 0, "top": 0, "width": 960, "height": 540}
+    monkeypatch.setattr(screenview, "monitor_rect", lambda _view: monitor)
+    monkeypatch.setattr(screenview, "capture", lambda _monitor=None: (FakeImage(), monitor, 2.0))
+    monkeypatch.setattr(core.gemini, "call", lambda *_a, **_kw: SimpleNamespace(text="999,999,1000,1000"))
+    monkeypatch.setattr(gtypes.Part, "from_bytes", staticmethod(lambda **_kw: b"part"))
+
+    target = computer_control._find_target("Save")
+    assert isinstance(target, screenact.Point)
+    assert (target.x, target.y) == (959, 539)
