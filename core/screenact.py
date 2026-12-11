@@ -586,6 +586,8 @@ def scroll(direction: str = "down", amount: int = 3, *,
         _wheel(str(direction or "down"), clicks)
         time.sleep(AFTER_KEY_S)
     except Exception as e:
+        if type(e).__name__ == "FailSafeException":
+            return _fail("scroll", "aborted by the mouse-corner failsafe")
         return _fail("scroll", f"the scroll could not be delivered: {e}")
 
     return Act(ok=True, action="scroll", target=label, origin=origin,
