@@ -323,8 +323,8 @@ def test_windows_horizontal_scroll_honors_failsafe(monkeypatch: pytest.MonkeyPat
 
 
 def test_vision_target_is_clamped_inside_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
-    from google.genai import types as gtypes
     import core.gemini
+    from google.genai import types as gtypes
 
     _patch_screenact_env(monkeypatch)
     view = screenview.View(
