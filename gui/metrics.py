@@ -86,11 +86,16 @@ class _SysMetrics:
     def __init__(self):
         self.cpu  = 0.0
         self.mem  = 0.0
-        self.net  = 0.0   
-        self.gpu  = -1.0  
-        self.tmp  = -1.0  
+        self.net  = 0.0
+        self.gpu  = -1.0
+        self.tmp  = -1.0
+        self.uptime = -1.0
+        self.procs  = -1
         self._lock = threading.Lock()
-        self._last_net = psutil.net_io_counters()
+        try:
+            self._last_net = psutil.net_io_counters()
+        except Exception:
+            self._last_net = None
         self._last_net_t = time.time()
         self._running = True
         # Probe caches — GPU (NVML) and temperature (WMI) are the expensive
@@ -106,6 +111,9 @@ class _SysMetrics:
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
 
+    def stop(self) -> None:
+        self._running = False
+
     def _loop(self):
         while self._running:
             try:
@@ -115,38 +123,59 @@ class _SysMetrics:
             time.sleep(2.0)
 
     def _update(self):
-        cpu = psutil.cpu_percent(interval=None)
-        mem = psutil.virtual_memory().percent
+        try:
+            cpu = float(psutil.cpu_percent(interval=None))
+        except Exception:
+            cpu = self.cpu
 
-        nc  = psutil.net_io_counters()
+        try:
+            mem = float(psutil.virtual_memory().percent)
+        except Exception:
+            mem = self.mem
+
+        try:
+            nc = psutil.net_io_counters()
+        except Exception:
+            nc = None
         now = time.time()
         dt  = now - self._last_net_t
-        if dt > 0:
-            sent = (nc.bytes_sent - self._last_net.bytes_sent) / dt
-            recv = (nc.bytes_recv - self._last_net.bytes_recv) / dt
-            net  = (sent + recv) / (1024 * 1024)
+        if nc is not None and self._last_net is not None and dt > 0:
+            sent_delta = max(0, nc.bytes_sent - self._last_net.bytes_sent)
+            recv_delta = max(0, nc.bytes_recv - self._last_net.bytes_recv)
+            net = ((sent_delta + recv_delta) / dt) / (1024 * 1024)
         else:
             net = 0.0
         self._last_net   = nc
         self._last_net_t = now
 
+        try:
+            uptime = max(0.0, now - float(psutil.boot_time()))
+        except Exception:
+            uptime = -1.0
+
+        try:
+            procs = len(psutil.pids())
+        except Exception:
+            procs = -1
+
         # GPU and temperature change slowly and are the most expensive probes
         # (NVML / WMI) — refresh them every 3rd cycle (~6 s) instead of every
         # cycle, reusing the previous reading in between.
         self._slow_tick = (self._slow_tick + 1) % 3
-        if self._slow_tick == 1:
+        refresh_slow = self._slow_tick == 1
+        if refresh_slow:
             gpu = self._get_gpu()
             tmp = self._get_temp()
-        else:
-            gpu = self.gpu
-            tmp = self.tmp
 
         with self._lock:
             self.cpu = cpu
             self.mem = mem
             self.net = net
-            self.gpu = gpu
-            self.tmp = tmp
+            self.uptime = uptime
+            self.procs = procs
+            if refresh_slow:
+                self.gpu = gpu
+                self.tmp = tmp
 
     def _get_gpu(self) -> float:
         # pynvml — subprocess-free; initialise once and reuse the handle.
@@ -231,6 +260,8 @@ class _SysMetrics:
                 "net": self.net,
                 "gpu": self.gpu,
                 "tmp": self.tmp,
+                "uptime": self.uptime,
+                "procs": self.procs,
             }
 
 

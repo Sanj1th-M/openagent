@@ -1291,18 +1291,16 @@ class MainWindow(QMainWindow):
         self._net_panel.set_code(rate)
         self._row_net.set_value(rate)
 
-        try:
-            elapsed = time.time() - psutil.boot_time()
+        elapsed = snap.get("uptime", -1.0)
+        if elapsed >= 0:
             h = int(elapsed // 3600)
             m = int((elapsed % 3600) // 60)
             self._row_uptime.set_value(f"{h:02d}:{m:02d}", "GREEN")
-        except Exception:
+        else:
             self._row_uptime.set_value("--:--", "GREEN")
 
-        try:
-            self._row_proc.set_value(str(len(psutil.pids())))
-        except Exception:
-            self._row_proc.set_value("--")
+        procs = snap.get("procs", -1)
+        self._row_proc.set_value(str(procs) if procs >= 0 else "--")
 
     def _build_header(self) -> QWidget:
         w = HeaderBar()
@@ -1394,10 +1392,21 @@ class MainWindow(QMainWindow):
     def _refresh_identity_rows(self) -> None:
         """Engine and voice, read from config — on start and whenever they change."""
         try:
-            from memory.config_manager import get_provider_mode, get_voice
+            from memory.config_manager import (
+                get_pipeline,
+                get_provider_config,
+                get_provider_mode,
+                get_voice,
+            )
             mode = str(get_provider_mode() or "gemini")
             engine = "GEMINI LIVE" if mode == "gemini" else f"LOCAL {mode.upper()}"
-            voice = str(get_voice() or "--").upper()
+            if mode == "pipeline":
+                tts_id = str((get_pipeline() or {}).get("tts") or "").strip()
+                tts_cfg = get_provider_config(tts_id) if tts_id else {}
+                raw_voice = tts_cfg.get("voice") or tts_cfg.get("voice_id") or tts_id or "--"
+                voice = str(raw_voice).upper()
+            else:
+                voice = str(get_voice() or "--").upper()
         except Exception:
             engine, voice = "GEMINI LIVE", "--"
         self._engine_label = engine
