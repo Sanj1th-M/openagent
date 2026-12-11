@@ -260,8 +260,7 @@ def test_parse_normalized_box_handles_bounds_and_not_found() -> None:
         500,
     )
     assert (
-        computer_control._parse_normalized_box("2FA button: [100,200,300,400]", 1000, 1000)
-        is None
+        computer_control._parse_normalized_box("2FA button: [100,200,300,400]", 1000, 1000) is None
     )
     assert computer_control._parse_normalized_box("100,200,300,400 extra 7", 1000, 1000) is None
     assert computer_control._parse_normalized_box("100,200,300.5,400", 1000, 1000) is None
