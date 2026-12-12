@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from actions import browser_control, open_app, web_search
+from actions import open_app, web_search
 from core import action_loader, appidentity
 from providers import schema
 
 
+def _read_tool_description(rel_path: str) -> str:
+    """Extract TOOL['description'] via AST so optional runtime deps (e.g. playwright) aren't needed."""
+    src = (Path(__file__).resolve().parent.parent / rel_path).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "TOOL" for t in node.targets
+        ):
+            if isinstance(node.value, ast.Dict):
+                for key, val in zip(node.value.keys, node.value.values):
+                    if isinstance(key, ast.Constant) and key.value == "description":
+                        return str(ast.literal_eval(val))
+    raise AssertionError(f"TOOL['description'] not found in {rel_path}")
+
+
 def test_tool_descriptions_prioritize_open_app_over_browser_and_web_search() -> None:
     open_desc = str(open_app.TOOL["description"])
-    browser_desc = str(browser_control.TOOL["description"])
+    browser_desc = _read_tool_description("actions/browser_control.py")
     search_desc = str(web_search.TOOL["description"])
     brief = str(open_app.TOOL.get("brief") or "")
 
