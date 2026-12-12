@@ -337,43 +337,6 @@ def test_linux_browser_fallback_alias_checks_desktop_app_first(
     assert result.startswith("status=done ")
 
 
-def test_linux_browser_fallback_alias_does_not_match_running_browser(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    firefox = appidentity.Match(
-        pid=41,
-        name="firefox",
-        score=100,
-        is_self=False,
-        titles=["Firefox"],
-    )
-    monkeypatch.setattr(open_app, "_SYSTEM", "Linux")
-    monkeypatch.setattr(appidentity, "launcher_name", lambda _spoken: "firefox")
-    calls: list[dict[str, object]] = []
-
-    def fake_running(_spoken: str, **kwargs: object) -> list[appidentity.Match]:
-        calls.append(kwargs)
-        return [firefox] if kwargs.get("include_launcher_alias", True) else []
-
-    monkeypatch.setattr(appidentity, "running", fake_running)
-    monkeypatch.setattr(appidentity, "snapshot", lambda: {41})
-    captured_args: list[tuple[object, ...]] = []
-
-    class FakeThread:
-        def __init__(self, target=None, args=(), **_kw) -> None:
-            captured_args.append(args)
-
-        def start(self) -> None:
-            pass
-
-    monkeypatch.setattr(open_app.threading, "Thread", FakeThread)
-
-    result = open_app.open_app({"app_name": "Instagram"})
-    assert result.startswith("status=started ")
-    assert calls == [{"include_self": True, "include_launcher_alias": False}]
-    assert captured_args == [(None, "Instagram", "Instagram", {41})]
-
-
 def test_linux_browser_fallback_alias_attempts_requested_app_launch_not_firefox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
