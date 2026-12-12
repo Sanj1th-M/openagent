@@ -5,11 +5,12 @@
 Before starting any implementation, refactoring, or test work in this repository:
 
 1. **Read and follow [`.agents/skills/openagent-engineering/SKILL.md`](.agents/skills/openagent-engineering/SKILL.md)** before designing or writing code.
-2. **Inspect the relevant architecture and existing code** before designing changes; never assume how a module works without reading it.
-3. **Apply the skill's security, concurrency, implementation, and testing requirements** throughout design, implementation, and verification.
-4. **Follow the repository's existing GitHub Actions requirements** in `.github/workflows/ci.yml` and `.github/workflows/security.yml`.
-5. **Never claim a test or security check passed without actually running it** after your final edit and verifying the exact result.
-6. **Explicitly report any requirement that cannot be followed or verified** (for example, missing tools, OS limitations, or skipped checks).
+2. **Read and follow [`.agents/skills/github-pr-workflow/SKILL.md`](.agents/skills/github-pr-workflow/SKILL.md)** for branching off `main`, local verification, git auditing, user-confirmed PR creation, and CI/CodeQL/CodeRabbit monitoring on every code change.
+3. **Inspect the relevant architecture and existing code** before designing changes; never assume how a module works without reading it.
+4. **Apply the skill's security, concurrency, implementation, and testing requirements** throughout design, implementation, and verification.
+5. **Follow the repository's existing GitHub Actions requirements** in `.github/workflows/ci.yml` and `.github/workflows/security.yml`.
+6. **Never claim a test or security check passed without actually running it** after your final edit and verifying the exact result.
+7. **Explicitly report any requirement that cannot be followed or verified** (for example, missing tools, OS limitations, or skipped checks).
 
 ---
 
