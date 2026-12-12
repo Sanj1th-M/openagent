@@ -206,20 +206,15 @@ def launcher_name(spoken: str) -> str:
     return spoken
 
 
-def spelling_variants(
-    spoken: str, *, include_launcher_alias: bool = True
-) -> list[str]:
+def spelling_variants(spoken: str) -> list[str]:
     """Every folded spelling this request could reasonably be running under.
 
     Both the word the user said and the OS launcher name for it, because the
     two differ exactly where it matters: somebody says "vscode" and the process
-    is called `Code`. Callers resolving desktop identity can omit a launcher
-    alias that represents browser fallback rather than the requested app.
-    Deduplicated, empties dropped.
+    is called `Code`. Deduplicated, empties dropped.
     """
-    candidates = (spoken, launcher_name(spoken)) if include_launcher_alias else (spoken,)
     out: list[str] = []
-    for candidate in candidates:
+    for candidate in (spoken, launcher_name(spoken)):
         folded = fold(candidate)
         if folded and folded not in out:
             out.append(folded)
@@ -570,12 +565,7 @@ def _score(query: str, process_name: str, titles: list[str]) -> int:
     return 0
 
 
-def running(
-    spoken: str,
-    include_self: bool = False,
-    *,
-    include_launcher_alias: bool = True,
-) -> list[Match]:
+def running(spoken: str, include_self: bool = False) -> list[Match]:
     """Everything running that answers to `spoken`, best match first.
 
     Self-matches are EXCLUDED by default but are not silently dropped when
@@ -585,9 +575,7 @@ def running(
     """
     if not _PSUTIL:
         return []
-    queries = spelling_variants(
-        spoken, include_launcher_alias=include_launcher_alias
-    )
+    queries = spelling_variants(spoken)
     if not queries:
         return []
 
@@ -692,15 +680,9 @@ def is_launch_candidate(
     return accept is None or accept(match)
 
 
-def wait_for_launch(
-    spoken: str,
-    before: set[int],
-    timeout: float = 12.0,
-    poll: float = 0.25,
-    accept: Optional[Callable[[Match], bool]] = None,
-    *,
-    include_launcher_alias: bool = True,
-) -> Optional[Match]:
+def wait_for_launch(spoken: str, before: set[int],
+                    timeout: float = 12.0, poll: float = 0.25,
+                    accept: Optional[Callable[[Match], bool]] = None) -> Optional[Match]:
     """Wait for a NEW process answering to `spoken`, and return it.
 
     This is what turns "the launcher returned" into "the application exists" —
@@ -740,11 +722,7 @@ def wait_for_launch(
     own = _own_stem()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        for match in running(
-            spoken,
-            include_self=True,
-            include_launcher_alias=include_launcher_alias,
-        ):
+        for match in running(spoken, include_self=True):
             if is_launch_candidate(match, before, own_stem=own, accept=accept):
                 return match
         time.sleep(poll)
