@@ -337,7 +337,6 @@ def test_linux_browser_fallback_alias_checks_desktop_app_first(
     assert result.startswith("status=done ")
 
 
-
 def test_linux_browser_fallback_alias_does_not_match_running_browser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
