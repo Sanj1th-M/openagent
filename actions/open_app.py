@@ -353,6 +353,20 @@ def open_app(parameters=None, response=None, player=None,
             app=spoken,
         )
 
+    launcher_name = appidentity.launcher_name(spoken)
+    launcher_stem = appidentity.fold(os.path.splitext(launcher_name)[0])
+    spoken_stem = appidentity.fold(spoken)
+    if (
+        _SYSTEM == "Linux"
+        and launcher_stem in _BROWSER_STEMS
+        and spoken_stem not in _BROWSER_STEMS
+    ):
+        return outcome.failed(
+            "open_app",
+            f"{spoken} has no desktop-app launcher on this system; use browser navigation instead",
+            app=spoken,
+        )
+
     # Already open? Then there is nothing to launch and nothing to wait for,
     # and saying so is more useful than a second copy. This is also the one
     # branch that can answer `done` immediately, because the evidence is
@@ -408,19 +422,6 @@ def open_app(parameters=None, response=None, player=None,
               f"raised — launching it instead, which is what brings back an "
               f"app that is only in the tray.")
 
-    launcher_name = appidentity.launcher_name(spoken)
-    launcher_stem = appidentity.fold(os.path.splitext(launcher_name)[0])
-    spoken_stem = appidentity.fold(spoken)
-    if (
-        _SYSTEM == "Linux"
-        and launcher_stem in _BROWSER_STEMS
-        and spoken_stem not in _BROWSER_STEMS
-    ):
-        return outcome.failed(
-            "open_app",
-            f"{spoken} has no desktop-app launcher on this system; use browser navigation instead",
-            app=spoken,
-        )
     before = appidentity.snapshot()
     _log(player, f"{_get_asst_name(player)}: Opening {spoken}…")
 
