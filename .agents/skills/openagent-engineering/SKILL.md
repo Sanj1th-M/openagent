@@ -19,7 +19,11 @@ Its purpose is to eliminate recurring review, security, concurrency, and CI fail
 - CodeRabbit automated review findings.
 - GitHub Actions workflow runs (`.github/workflows/ci.yml` and `.github/workflows/security.yml`).
 
-This skill supplements—and must remain consistent with—root `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/TESTING.md`, `docs/API.md`, `docs/CONFIGURATION.md`, and `docs/development/CODING_STANDARDS.md`.
+This skill supplements—and must remain consistent with—root `AGENTS.md`, [`.agents/skills/github-pr-workflow/SKILL.md`](../github-pr-workflow/SKILL.md) (`github-pr-workflow`), `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/TESTING.md`, `docs/API.md`, `docs/CONFIGURATION.md`, and `docs/development/CODING_STANDARDS.md`.
+
+For **every** code, configuration, or test change, pair this skill with **`github-pr-workflow`**:
+- Before editing code, follow `github-pr-workflow` **Step 1 (Branch Guard)** to verify the remote, ensure local `main` is up to date with `openagent/main`, and branch off `main`.
+- After completing local changes and verification, follow `github-pr-workflow` **Steps 2–6** for CI/security verification, pre-push git auditing, user confirmation before pushing/opening a PR, and post-PR monitoring of GitHub Actions CI/CD, CodeQL, and CodeRabbit.
 
 ### Mandatory workflow
 
@@ -27,7 +31,7 @@ For each change, follow this sequence; do not silently skip a stage:
 
 **INVESTIGATE → UNDERSTAND ROOT CAUSE → PLAN → IMPLEMENT → TEST → SECURITY REVIEW → CI/CD REVIEW → FINAL DIFF REVIEW → REPORT**
 
-- **Investigate:** Check the current worktree and instructions; inspect the implementation, related tests, architecture, relevant historical CI/review findings, and applicable workflow requirements. Use current repository and GitHub evidence rather than assuming old findings still apply.
+- **Investigate:** Run the `github-pr-workflow` Branch Guard (check current branch/worktree, verify `openagent/main` is up to date, and branch off `main` before editing); inspect the implementation, related tests, architecture, relevant historical CI/review findings, and applicable workflow requirements. Use current repository and GitHub evidence rather than assuming old findings still apply.
 - **Understand root cause:** Reproduce or trace the behavior and relevant inputs, state transitions, and failure paths. Separate confirmed causes from hypotheses.
 - **Plan:** State the smallest safe change, expected behavior, regression coverage, and applicable checks before editing.
 - **Implement:** Change only what the verified cause requires; preserve APIs, platform support, and unrelated work.
