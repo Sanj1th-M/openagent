@@ -254,6 +254,25 @@ def _say(player, instruction: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 _BROWSER_STEMS = frozenset({"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "safari"})
 
+# Ordinary browser tab windows append the browser's product suffix to the
+# window title (e.g. "YouTube - Google Chrome", "YouTube - Microsoft Edge").
+# Installed standalone web-app (PWA) windows omit that suffix and expose only
+# the app/page title, which is the signal that distinguishes them from tabs.
+_BROWSER_TAB_SUFFIXES = (
+    " - google chrome",
+    " - chrome",
+    " - microsoft edge",
+    " - edge",
+    " - mozilla firefox",
+    " \u2014 mozilla firefox",
+    " - firefox",
+    " - brave",
+    " - opera",
+    " - vivaldi",
+    " - chromium",
+    " - safari",
+)
+
 
 def _focus_launched(
     match: appidentity.Match,
@@ -268,9 +287,12 @@ def _focus_launched(
         candidates.extend(
             candidate
             for candidate in appidentity.running(spoken, include_self=True)
-            if candidate.pid not in before
-            and candidate.pid != match.pid
-            and not _is_browser_tab_false_positive(spoken, candidate)
+            if candidate.pid != match.pid
+            and appidentity.is_launch_candidate(
+                candidate,
+                before,
+                accept=lambda item: not _is_browser_tab_false_positive(spoken, item),
+            )
         )
         for candidate in candidates:
             if appidentity.focus(candidate):
@@ -307,8 +329,19 @@ def _launch_and_verify(
             ),
         )
         if appeared is not None:
-            _focus_launched(appeared, spoken, before)
-            _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
+            if _focus_launched(appeared, spoken, before):
+                _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
+                return
+            trouble = (
+                f"{spoken} started ({appeared.label}), but its foreground "
+                f"window could not be confirmed"
+            )
+            _log(player, f"{_get_asst_name(player)}: {trouble}")
+            _say(
+                player,
+                "Tell the user, in one short sentence in their own "
+                f"language: {trouble}",
+            )
             return
 
         if not requested:
@@ -320,13 +353,46 @@ def _launch_and_verify(
                        f"is NOT confirmed open - it may be slow to load, or not "
                        f"installed under that name")
 
+        failure_result = outcome.failed(
+            "open_app",
+            trouble,
+            app=spoken,
+            desktop_app_found=False,
+            browser_fallback=True,
+        )
         _log(player, f"{_get_asst_name(player)}: {trouble}")
-        _say(player, "Tell the user, in one short sentence in their own "
-                     f"language: {trouble}")
+        _say(
+            player,
+            f"Desktop app launch result: {failure_result}. "
+            f"If {spoken} is a named web service or website the user wanted to "
+            f"open, you may now call browser_control to open it in the browser. "
+            f"Otherwise, tell the user in one short sentence in their own "
+            f"language: {trouble}",
+        )
     except Exception as exc:
         print(f"[open_app] {type(exc).__name__}: {exc}")
         _say(player, "Tell the user, in one short sentence in their own "
                      f"language: opening {spoken} failed - {exc}")
+
+
+def _is_standalone_web_app_window(spoken: str, titles: list[str]) -> bool:
+    """True when a browser process owns a window titled like a standalone web app.
+
+    Signal: ordinary browser tabs include the browser product suffix in the
+    window title (e.g. "YouTube - Google Chrome"); installed web-app (PWA)
+    windows omit the browser suffix and show only the app/page title.
+    """
+    queries = appidentity.spelling_variants(spoken)
+    if not queries:
+        return False
+    for title in titles:
+        folded_title = appidentity.fold(title)
+        if not any(q in folded_title for q in queries):
+            continue
+        lowered_title = title.casefold()
+        if not any(suffix in lowered_title for suffix in _BROWSER_TAB_SUFFIXES):
+            return True
+    return False
 
 
 def _is_browser_tab_false_positive(spoken: str, match: appidentity.Match) -> bool:
@@ -335,7 +401,9 @@ def _is_browser_tab_false_positive(spoken: str, match: appidentity.Match) -> boo
     if spoken_fold in _BROWSER_STEMS:
         return False
     proc_stem = appidentity.fold(os.path.splitext(match.name or "")[0])
-    return proc_stem in _BROWSER_STEMS and match.score < 30
+    if proc_stem not in _BROWSER_STEMS or match.score >= 30:
+        return False
+    return not _is_standalone_web_app_window(spoken, match.titles)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -361,11 +429,9 @@ def open_app(parameters=None, response=None, player=None,
         and launcher_stem in _BROWSER_STEMS
         and spoken_stem not in _BROWSER_STEMS
     ):
-        return outcome.failed(
-            "open_app",
-            f"{spoken} has no desktop-app launcher on this system; use browser navigation instead",
-            app=spoken,
-        )
+        # Do not let a Linux browser-fallback alias (e.g. "firefox" for
+        # "Instagram") mask a real running or installed desktop app.
+        launcher_name = spoken
 
     # Already open? Then there is nothing to launch and nothing to wait for,
     # and saying so is more useful than a second copy. This is also the one
@@ -447,9 +513,13 @@ TOOL = {
         "in 'app_name' exactly as the user said it. "
         "This tool answers immediately and confirms the launch in the "
         "background: on status=started say only that it is opening, never that "
-        "it is open. If it does not appear, you will be told separately - "
-        "relay that plainly rather than claiming success. Never say you opened "
-        "something without calling this tool. "
+        "it is open, and do NOT call browser_control while the launch is "
+        "pending. If it does not appear, you will be told separately with a "
+        "desktop-launch failure result (desktop_app_found=false): for a "
+        "named web service you may fall back to browser_control only after "
+        "that failure result; otherwise relay the failure plainly rather than "
+        "claiming success. Never say you opened something without calling this "
+        "tool. "
         "To CLOSE an application use computer_control with action='close_app', "
         "not this tool. "
         "DO NOT use this tool only when the user explicitly asks for a web "
@@ -465,7 +535,8 @@ TOOL = {
     "brief": (
         "Opens an installed desktop application in the foreground by name "
         "(including YouTube, YouTube Music, Spotify, etc.). Use before "
-        "browser_control unless the user explicitly asks for a browser or URL."
+        "browser_control unless the user explicitly asks for a browser or URL; "
+        "only fall back to browser_control after desktop launch fails."
     ),
     "tier": "core",
     "parameters": {
