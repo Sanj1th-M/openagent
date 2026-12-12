@@ -34,6 +34,8 @@ WHY IT IS NOT A LIST OF APPLICATIONS
     through untouched, which is what makes software nobody here has heard of
     work exactly as well as the software we have.
 """
+from __future__ import annotations
+
 import os
 import platform
 import shutil
@@ -93,14 +95,9 @@ def _launch_windows(app_name: str) -> bool:
     """-> was a launch REQUESTED successfully. Never 'did it open'.
 
     Three routes, none of them a shell:
-
-      1. an executable on PATH, started as a one-element argument vector. The
-         old code passed the raw string with shell=True, which is what let
-         "notepad.exe & whoami" run two things.
-      2. a URI scheme such as `ms-settings:` — handed to the OS handler with
-         os.startfile, which is what the shell would have called anyway,
-         without a command line for anything to be appended to.
-      3. the Start Menu, typed like a person would.
+      1. an executable on PATH, started as an argument vector.
+      2. a URI scheme such as `ms-settings:` via os.startfile.
+      3. the Windows taskbar / Start Menu search bar (_desktop_search).
     """
     resolved = shutil.which(app_name)
     if resolved:
@@ -114,13 +111,10 @@ def _launch_windows(app_name: str) -> bool:
         except Exception as exc:
             print(f"[open_app] Popen failed for {resolved!r}: {exc}")
 
-    # A scheme, not a path: "ms-settings:", "spotify:", "steam://run/...".
-    # Checked before ":" appears anywhere else — a Windows path has one too,
-    # at index 1, and that is a file, not a scheme.
     scheme, _, rest = app_name.partition(":")
     if rest and scheme and scheme.isalnum() and len(scheme) > 1:
         try:
-            os.startfile(app_name)               # noqa: S606 — no shell involved
+            os.startfile(app_name)  # noqa: S606 — no shell involved
             return True
         except Exception as exc:
             print(f"[open_app] startfile failed for {app_name!r}: {exc}")
@@ -258,9 +252,25 @@ def _say(player, instruction: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 #  Launch + verify, off the conversation's thread
 # ─────────────────────────────────────────────────────────────────────────────
-def _launch_and_verify(player, spoken: str, launcher_name: str,
-                       before: set[int]) -> None:
-    """The part that takes seconds. Speaks ONLY when something needs saying.
+_BROWSER_STEMS = frozenset({"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "safari"})
+
+
+def _focus_launched(match: appidentity.Match, timeout: float = 1.5) -> None:
+    """Bring a newly launched application window to the foreground."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if appidentity.focus(match):
+            return
+        time.sleep(0.15)
+
+
+def _launch_and_verify(
+    player,
+    spoken: str,
+    launcher_name: str,
+    before: set[int],
+) -> None:
+    """Verify launch and bring the opened window to the foreground.
 
     Silence means it worked: the window is on the user's screen and a second
     announcement over the top of it is noise — the same reasoning
@@ -276,6 +286,7 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
             spoken, before, timeout=_LAUNCH_TIMEOUT
         )
         if appeared is not None:
+            _focus_launched(appeared)
             _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
             return
 
@@ -295,6 +306,15 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
         print(f"[open_app] {type(exc).__name__}: {exc}")
         _say(player, "Tell the user, in one short sentence in their own "
                      f"language: opening {spoken} failed - {exc}")
+
+
+def _is_browser_tab_false_positive(spoken: str, match: appidentity.Match) -> bool:
+    """True when a browser process matched only via a tab title for a non-browser app."""
+    spoken_fold = appidentity.fold(spoken)
+    if spoken_fold in _BROWSER_STEMS:
+        return False
+    proc_stem = appidentity.fold(os.path.splitext(match.name or "")[0])
+    return proc_stem in _BROWSER_STEMS and match.score < 30
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -324,7 +344,10 @@ def open_app(parameters=None, response=None, player=None,
     # application the assistant lives inside reports `started` and goes off to
     # launch a second copy of it — seen exactly that way, against a packaged
     # build whose siblings the close guard had just learnt to protect.
-    existing = appidentity.running(spoken, include_self=True)
+    existing = [
+        m for m in appidentity.running(spoken, include_self=True)
+        if not _is_browser_tab_false_positive(spoken, m)
+    ]
     if existing:
         best = existing[0]
         # ALREADY RUNNING IS NOT ALREADY DONE.
@@ -395,14 +418,22 @@ TOOL = {
         "something without calling this tool. "
         "To CLOSE an application use computer_control with action='close_app', "
         "not this tool. "
-        "DO NOT use this tool to reach a WEB PAGE. 'open Chrome and go to "
-        "YouTube', 'open YouTube', 'search the web' are all browser_control "
-        "alone - it opens the browser itself. Calling open_app for the browser "
-        "first and browser_control after it launches the browser TWICE, the "
-        "second copy on a different profile, which is what puts a 'Who's using "
-        "Chrome?' picker on the screen. Use this tool only when the user wants "
-        "the application and nothing in it."
+        "DO NOT use this tool only when the user explicitly asks for a web "
+        "browser, a URL, or a web search ('open Chrome and go to YouTube', "
+        "'open youtube.com', 'search the web') - those are browser_control "
+        "alone. Calling open_app for the browser first and browser_control "
+        "after it launches the browser TWICE, the second copy on a different "
+        "profile, which is what puts a 'Who's using Chrome?' picker on the "
+        "screen. For any named app or service ('open YouTube', 'open YouTube "
+        "Music', 'open Spotify', 'open Instagram'), call this tool FIRST to "
+        "search for and open the installed desktop app in the foreground."
     ),
+    "brief": (
+        "Opens an installed desktop application in the foreground by name "
+        "(including YouTube, YouTube Music, Spotify, etc.). Use before "
+        "browser_control unless the user explicitly asks for a browser or URL."
+    ),
+    "tier": "core",
     "parameters": {
         "type": "OBJECT",
         "properties": {
