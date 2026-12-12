@@ -148,11 +148,12 @@ def test_focus_launched_refreshes_candidates_for_gui_process(
     attempts: list[int] = []
     monkeypatch.setattr(open_app, "_is_browser_tab_false_positive", lambda *_a: False)
     monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [service, gui])
-    monkeypatch.setattr(
-        appidentity,
-        "focus",
-        lambda candidate: attempts.append(candidate.pid) or candidate.pid == gui.pid,
-    )
+
+    def fake_focus(candidate: appidentity.Match) -> bool:
+        attempts.append(candidate.pid)
+        return candidate.pid == gui.pid
+
+    monkeypatch.setattr(appidentity, "focus", fake_focus)
 
     assert open_app._focus_launched(service, "Spotify", set(), timeout=0.2) is True
     assert attempts == [10, 11]
