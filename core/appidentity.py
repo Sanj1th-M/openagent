@@ -54,7 +54,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from core.lazyimport import LazyModule, installed
 
@@ -664,8 +664,25 @@ def snapshot() -> set[int]:
         return set()
 
 
+def is_launch_candidate(
+    match: Match,
+    before: set[int],
+    *,
+    own_stem: str | None = None,
+    accept: Optional[Callable[[Match], bool]] = None,
+) -> bool:
+    """Return True when `match` is a newly launched non-interpreter candidate."""
+    if match.pid in before:
+        return False
+    own = _own_stem() if own_stem is None else own_stem
+    if own and fold(os.path.splitext(match.name)[0]) == own:
+        return False        # a helper we spawned, not the application
+    return accept is None or accept(match)
+
+
 def wait_for_launch(spoken: str, before: set[int],
-                    timeout: float = 12.0, poll: float = 0.25) -> Optional[Match]:
+                    timeout: float = 12.0, poll: float = 0.25,
+                    accept: Optional[Callable[[Match], bool]] = None) -> Optional[Match]:
     """Wait for a NEW process answering to `spoken`, and return it.
 
     This is what turns "the launcher returned" into "the application exists" —
@@ -706,11 +723,8 @@ def wait_for_launch(spoken: str, before: set[int],
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for match in running(spoken, include_self=True):
-            if match.pid in before:
-                continue
-            if own and fold(os.path.splitext(match.name)[0]) == own:
-                continue        # a helper we spawned, not the application
-            return match
+            if is_launch_candidate(match, before, own_stem=own, accept=accept):
+                return match
         time.sleep(poll)
     return None
 
