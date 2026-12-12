@@ -255,12 +255,28 @@ def _say(player, instruction: str) -> None:
 _BROWSER_STEMS = frozenset({"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "safari"})
 
 
-def _focus_launched(match: appidentity.Match, timeout: float = 1.5) -> None:
-    """Bring a newly launched application window to the foreground."""
+def _focus_launched(
+    match: appidentity.Match,
+    spoken: str,
+    before: set[int],
+    timeout: float = 1.5,
+) -> bool:
+    """Focus the launch candidate, refreshing matches as GUI processes appear."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if appidentity.focus(match):
-            return
+    while True:
+        candidates = [match]
+        candidates.extend(
+            candidate
+            for candidate in appidentity.running(spoken, include_self=True)
+            if candidate.pid not in before
+            and candidate.pid != match.pid
+            and not _is_browser_tab_false_positive(spoken, candidate)
+        )
+        for candidate in candidates:
+            if appidentity.focus(candidate):
+                return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.15)
 
 
@@ -283,10 +299,15 @@ def _launch_and_verify(
             requested = launcher(spoken)
 
         appeared = appidentity.wait_for_launch(
-            spoken, before, timeout=_LAUNCH_TIMEOUT
+            spoken,
+            before,
+            timeout=_LAUNCH_TIMEOUT,
+            accept=lambda candidate: not _is_browser_tab_false_positive(
+                spoken, candidate
+            ),
         )
         if appeared is not None:
-            _focus_launched(appeared)
+            _focus_launched(appeared, spoken, before)
             _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
             return
 
@@ -388,6 +409,18 @@ def open_app(parameters=None, response=None, player=None,
               f"app that is only in the tray.")
 
     launcher_name = appidentity.launcher_name(spoken)
+    launcher_stem = appidentity.fold(os.path.splitext(launcher_name)[0])
+    spoken_stem = appidentity.fold(spoken)
+    if (
+        _SYSTEM == "Linux"
+        and launcher_stem in _BROWSER_STEMS
+        and spoken_stem not in _BROWSER_STEMS
+    ):
+        return outcome.failed(
+            "open_app",
+            f"{spoken} has no desktop-app launcher on this system; use browser navigation instead",
+            app=spoken,
+        )
     before = appidentity.snapshot()
     _log(player, f"{_get_asst_name(player)}: Opening {spoken}…")
 
