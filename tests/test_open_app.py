@@ -151,8 +151,16 @@ def test_focus_launched_refreshes_candidates_for_gui_process(
 def test_linux_browser_fallback_alias_is_not_launched_as_desktop_app(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    firefox = appidentity.Match(
+        pid=42, name="firefox", score=100, is_self=False,
+    )
     monkeypatch.setattr(open_app, "_SYSTEM", "Linux")
     monkeypatch.setattr(appidentity, "launcher_name", lambda _spoken: "firefox")
+    monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [firefox])
+    monkeypatch.setattr(
+        appidentity, "focus",
+        lambda _candidate: pytest.fail("browser fallback must not be focused"),
+    )
 
     result = open_app.open_app({"app_name": "Instagram"})
     assert result.startswith("status=failed ")
