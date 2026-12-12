@@ -105,3 +105,54 @@ def test_launch_and_verify_focuses_launched_window(monkeypatch: pytest.MonkeyPat
 
     open_app._launch_and_verify(None, "YouTube", "YouTube", {1})
     assert focused == [launched]
+
+
+def test_wait_for_launch_skips_rejected_candidate_and_keeps_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser = appidentity.Match(
+        pid=100, name="chrome.exe", score=25, is_self=False,
+        titles=["YouTube - Google Chrome"],
+    )
+    desktop = appidentity.Match(
+        pid=200, name="YouTube.exe", score=100, is_self=False,
+    )
+    scans = iter([[browser], [browser, desktop]])
+    ticks = iter([0.0, 0.1, 0.2, 0.3])
+    monkeypatch.setattr(appidentity, "_own_stem", lambda: "")
+    monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: next(scans))
+    monkeypatch.setattr(appidentity.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(appidentity.time, "sleep", lambda _delay: None)
+
+    found = appidentity.wait_for_launch(
+        "YouTube", set(), timeout=1.0, poll=0.1,
+        accept=lambda candidate: candidate.pid != browser.pid,
+    )
+    assert found == desktop
+
+
+def test_focus_launched_refreshes_candidates_for_gui_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = appidentity.Match(pid=10, name="spotify.exe", score=100, is_self=False)
+    gui = appidentity.Match(pid=11, name="Spotify.exe", score=90, is_self=False)
+    attempts: list[int] = []
+    monkeypatch.setattr(open_app, "_is_browser_tab_false_positive", lambda *_a: False)
+    monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [service, gui])
+    monkeypatch.setattr(
+        appidentity, "focus",
+        lambda candidate: attempts.append(candidate.pid) or candidate.pid == gui.pid,
+    )
+
+    assert open_app._focus_launched(service, "Spotify", set(), timeout=0.2) is True
+    assert attempts == [10, 11]
+
+
+def test_linux_browser_fallback_alias_is_not_launched_as_desktop_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(open_app, "_SYSTEM", "Linux")
+    monkeypatch.setattr(appidentity, "launcher_name", lambda _spoken: "firefox")
+
+    result = open_app.open_app({"app_name": "Instagram"})
+    assert result.startswith("status=failed ")
