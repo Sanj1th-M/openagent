@@ -27,13 +27,28 @@ Follow these steps in order—do not skip a gate:
 
 ## Step 1: Branch Guard
 
-Never commit to or push directly to `main`.
+Never commit to or push directly to `main`, and never branch off a stale local `main`.
 
-1. Check the current branch:
+1. Check the current branch, working tree, and remote:
    ```bash
    git branch --show-current
+   git status --short
+   git remote -v
    ```
-2. If you are on `main` (or detached HEAD), create a descriptive branch off `main` **before** committing (ideally before editing):
+   Verify the remote `openagent` points to `https://github.com/Sanj1th-M/openagent.git`.
+2. Fetch `openagent/main` and check whether local `main` is up to date:
+   ```bash
+   git fetch openagent main
+   git rev-list --left-right --count main...openagent/main
+   ```
+   - The first number is commits local `main` is ahead; the second is commits local `main` is behind `openagent/main`.
+   - If local `main` is behind (`0 <N>`) and you are starting new work off `main` with a clean working tree, fast-forward local `main` first:
+     ```bash
+     git checkout main
+     git pull --ff-only openagent main
+     ```
+   - If local `main` has diverged (`<M> <N>` where both are non-zero) or the working tree has uncommitted changes, stop and ask the user before rebasing, resetting, or branching.
+3. If you are on `main` (or detached HEAD), create a descriptive branch off the up-to-date `main` **before** editing or committing:
    - `fix/<short-slug>` — bug fixes (e.g., `fix/mouse-control`)
    - `feat/<short-slug>` — new features (e.g., `feat/phase5-reliability`)
    - `security/<short-slug>` — security/CodeQL remediations
@@ -41,10 +56,6 @@ Never commit to or push directly to `main`.
    - `test/<short-slug>` — test-only additions
    ```bash
    git checkout -b <type>/<short-slug>
-   ```
-3. Verify the remote is `openagent` (`https://github.com/Sanj1th-M/openagent.git`):
-   ```bash
-   git remote -v
    ```
 
 ---
