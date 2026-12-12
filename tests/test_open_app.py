@@ -111,11 +111,17 @@ def test_wait_for_launch_skips_rejected_candidate_and_keeps_polling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     browser = appidentity.Match(
-        pid=100, name="chrome.exe", score=25, is_self=False,
+        pid=100,
+        name="chrome.exe",
+        score=25,
+        is_self=False,
         titles=["YouTube - Google Chrome"],
     )
     desktop = appidentity.Match(
-        pid=200, name="YouTube.exe", score=100, is_self=False,
+        pid=200,
+        name="YouTube.exe",
+        score=100,
+        is_self=False,
     )
     scans = iter([[browser], [browser, desktop]])
     ticks = iter([0.0, 0.1, 0.2, 0.3])
@@ -125,7 +131,10 @@ def test_wait_for_launch_skips_rejected_candidate_and_keeps_polling(
     monkeypatch.setattr(appidentity.time, "sleep", lambda _delay: None)
 
     found = appidentity.wait_for_launch(
-        "YouTube", set(), timeout=1.0, poll=0.1,
+        "YouTube",
+        set(),
+        timeout=1.0,
+        poll=0.1,
         accept=lambda candidate: candidate.pid != browser.pid,
     )
     assert found == desktop
@@ -140,7 +149,8 @@ def test_focus_launched_refreshes_candidates_for_gui_process(
     monkeypatch.setattr(open_app, "_is_browser_tab_false_positive", lambda *_a: False)
     monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [service, gui])
     monkeypatch.setattr(
-        appidentity, "focus",
+        appidentity,
+        "focus",
         lambda candidate: attempts.append(candidate.pid) or candidate.pid == gui.pid,
     )
 
@@ -152,13 +162,17 @@ def test_linux_browser_fallback_alias_is_not_launched_as_desktop_app(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     firefox = appidentity.Match(
-        pid=42, name="firefox", score=100, is_self=False,
+        pid=42,
+        name="firefox",
+        score=100,
+        is_self=False,
     )
     monkeypatch.setattr(open_app, "_SYSTEM", "Linux")
     monkeypatch.setattr(appidentity, "launcher_name", lambda _spoken: "firefox")
     monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [firefox])
     monkeypatch.setattr(
-        appidentity, "focus",
+        appidentity,
+        "focus",
         lambda _candidate: pytest.fail("browser fallback must not be focused"),
     )
 
