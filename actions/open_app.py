@@ -279,8 +279,6 @@ def _focus_launched(
     spoken: str,
     before: set[int],
     timeout: float = 1.5,
-    *,
-    include_launcher_alias: bool = True,
 ) -> bool:
     """Focus the launch candidate, refreshing matches as GUI processes appear."""
     deadline = time.monotonic() + timeout
@@ -288,11 +286,7 @@ def _focus_launched(
         candidates = [match]
         candidates.extend(
             candidate
-            for candidate in appidentity.running(
-                spoken,
-                include_self=True,
-                include_launcher_alias=include_launcher_alias,
-            )
+            for candidate in appidentity.running(spoken, include_self=True)
             if candidate.pid != match.pid
             and appidentity.is_launch_candidate(
                 candidate,
@@ -333,15 +327,9 @@ def _launch_and_verify(
             accept=lambda candidate: not _is_browser_tab_false_positive(
                 spoken, candidate
             ),
-            include_launcher_alias=include_launcher_alias,
         )
         if appeared is not None:
-            if _focus_launched(
-                appeared,
-                spoken,
-                before,
-                include_launcher_alias=include_launcher_alias,
-            ):
+            if _focus_launched(appeared, spoken, before):
                 _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
                 return
             trouble = (
@@ -436,15 +424,13 @@ def open_app(parameters=None, response=None, player=None,
     launcher_name = appidentity.launcher_name(spoken)
     launcher_stem = appidentity.fold(os.path.splitext(launcher_name)[0])
     spoken_stem = appidentity.fold(spoken)
-    include_launcher_alias = not (
+    if (
         _SYSTEM == "Linux"
         and launcher_stem in _BROWSER_STEMS
         and spoken_stem not in _BROWSER_STEMS
-    )
-    if not include_launcher_alias:
-        # Browser fallback aliases (e.g. Instagram -> Firefox) are not
-        # desktop identity: matching them would mistake an open browser for
-        # the requested app.
+    ):
+        # Do not let a Linux browser-fallback alias (e.g. "firefox" for
+        # "Instagram") mask a real running or installed desktop app.
         launcher_name = spoken
 
     # Already open? Then there is nothing to launch and nothing to wait for,
@@ -460,12 +446,7 @@ def open_app(parameters=None, response=None, player=None,
     # launch a second copy of it — seen exactly that way, against a packaged
     # build whose siblings the close guard had just learnt to protect.
     existing = [
-        m
-        for m in appidentity.running(
-            spoken,
-            include_self=True,
-            include_launcher_alias=include_launcher_alias,
-        )
+        m for m in appidentity.running(spoken, include_self=True)
         if not _is_browser_tab_false_positive(spoken, m)
     ]
     if existing:
