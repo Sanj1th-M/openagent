@@ -52,6 +52,8 @@ _last_query_input_provisional: bool = False
 _cache_lock = threading.Lock()
 _query_lock = threading.RLock()
 _output_lock = threading.RLock()
+_prefetch_input_event: threading.Event | None = None
+_last_prefetch_completed: threading.Event | None = None
 _input_active_probe_check: Callable[[], bool] | None = None
 _manual_input_test_count = 0
 _manual_test_lock = threading.Lock()
@@ -425,17 +427,22 @@ def _display_name(name: str, devices) -> str:
 # configure() at startup with its own constants so the two can never drift apart
 # and silently reintroduce the bug above.
 _RATES = {"input": 16000, "output": 24000}
+_RATES_CONFIGURED = False
 
 
 def configure(input_rate: int, output_rate: int) -> None:
     """Tell this module the sample rates the audio streams will use, so the
     picker can rule out devices that cannot be opened at them.
 
-    Drops any cached list: which devices are usable depends on the rate, so a
-    list built under the old rates would be stale."""
-    global _cache, _verified_input_cache, _input_cache_provisional
-    _RATES["input"]  = int(input_rate)
-    _RATES["output"] = int(output_rate)
+    Drops any cached list only when the rates actually change."""
+    global _cache, _verified_input_cache, _input_cache_provisional, _RATES_CONFIGURED
+    new_in = int(input_rate)
+    new_out = int(output_rate)
+    if _RATES_CONFIGURED and _RATES["input"] == new_in and _RATES["output"] == new_out:
+        return
+    _RATES["input"] = new_in
+    _RATES["output"] = new_out
+    _RATES_CONFIGURED = True
     with _cache_lock:
         _cache = None
         _verified_input_cache = None
@@ -523,10 +530,8 @@ def _is_pseudo(name: str) -> bool:
     return any(tok in low for tok in _PSEUDO_DEVICES)
 
 
-def _query() -> dict[str, list[str]]:
-    """Return {'input': [names...], 'output': [names...]}. Never raises.
-
-    Only real, selectable devices — see the note above."""
+def _query_kinds(kinds: tuple[str, ...]) -> dict[str, list[str]]:
+    """Return {'input': [names...], 'output': [names...]} for the requested *kinds*. Never raises."""
     global _last_query_input_provisional, _query_unverified_input
     out: dict[str, list[str]] = {"input": [], "output": []}
     input_provisional = False
@@ -567,8 +572,10 @@ def _query() -> dict[str, list[str]]:
         # problems — on Windows the microphone works on DirectSound while the
         # speakers only work on MME — and a single global choice cannot be right
         # for both.
-        with _query_lock:
-            for kind in ("input", "output"):
+        from contextlib import nullcontext
+
+        with (_query_lock if "input" in kinds else nullcontext()):
+            for kind in kinds:
                 if kind == "input":
                     _query_unverified_input = False
                 for api_filter in list(preferred) + [None]:
@@ -594,33 +601,81 @@ def _query() -> dict[str, list[str]]:
     except Exception as e:
         print(f"[Audio] Device enumeration failed: {e}")
         _alog.exception_safe("Device enumeration failed", e)
-    _last_query_input_provisional = input_provisional
+    if "input" in kinds:
+        _last_query_input_provisional = input_provisional
     return out
+
+
+def _query() -> dict[str, list[str]]:
+    """Return {'input': [names...], 'output': [names...]}. Never raises.
+
+    Only real, selectable devices — see the note above."""
+    return _query_kinds(("input", "output"))
+
+
+_DEFAULT_QUERY = _query
+
+
+def get_input_ready_event() -> threading.Event | None:
+    """Return the Event set as soon as input device enumeration finishes."""
+    with _cache_lock:
+        return _prefetch_input_event
 
 
 def prefetch() -> threading.Event:
     """Warm the cache off-thread and return an event set when enumeration ends.
 
-    Startup can wait for the initial verified input-device list before opening
-    persistent microphone capture, avoiding a probe/capture startup race.
+    Input enumeration runs first and signals `get_input_ready_event()` before
+    releasing `_query_lock`, so microphone startup does not wait for output
+    device probing.
     """
+    global _prefetch_input_event, _last_prefetch_completed
     completed = threading.Event()
+    input_ready = threading.Event()
+    with _cache_lock:
+        _prefetch_input_event = input_ready
+        _last_prefetch_completed = completed
 
     def _work():
         global _cache, _verified_input_cache, _input_cache_provisional, _last_query_input_provisional
+        result: dict[str, list[str]] = {"input": [], "output": []}
         try:
-            with _query_lock:
-                _last_query_input_provisional = False
-                result = _query()
-                input_provisional = _last_query_input_provisional
+            if _query is _DEFAULT_QUERY:
+                in_result: dict[str, list[str]] = {"input": [], "output": []}
+                try:
+                    with _query_lock:
+                        _last_query_input_provisional = False
+                        in_result = _query_kinds(("input",))
+                        input_provisional = _last_query_input_provisional
+                        with _cache_lock:
+                            _input_cache_provisional = input_provisional
+                            if not input_provisional and not _input_capture_active():
+                                _verified_input_cache = list(in_result.get("input", []))
+                finally:
+                    input_ready.set()
+
+                out_result = _query_kinds(("output",))
+                result = {
+                    "input": list(in_result.get("input", [])),
+                    "output": list(out_result.get("output", [])),
+                }
                 with _cache_lock:
                     _cache = result
-                    _input_cache_provisional = input_provisional
-                    if not input_provisional and not _input_capture_active():
-                        _verified_input_cache = list(result.get("input", []))
+            else:
+                with _query_lock:
+                    _last_query_input_provisional = False
+                    result = _query()
+                    input_provisional = _last_query_input_provisional
+                    with _cache_lock:
+                        _cache = result
+                        _input_cache_provisional = input_provisional
+                        if not input_provisional and not _input_capture_active():
+                            _verified_input_cache = list(result.get("input", []))
+                input_ready.set()
             print(f"[Audio] {len(result['input'])} input / "
                   f"{len(result['output'])} output devices found")
         finally:
+            input_ready.set()
             completed.set()
 
     threading.Thread(target=_work, daemon=True, name="audio-devices").start()
@@ -641,6 +696,18 @@ def list_devices(kind: str, refresh: bool = False) -> list[str]:
         cached = None if refresh else _cache
         if cached is not None and kind == "input" and _input_cache_provisional and not capture_busy:
             cached = None
+        if (
+            cached is None
+            and kind == "input"
+            and not refresh
+            and not _input_cache_provisional
+            and _verified_input_cache is not None
+            and _prefetch_input_event is not None
+            and _prefetch_input_event.is_set()
+            and _last_prefetch_completed is not None
+            and not _last_prefetch_completed.is_set()
+        ):
+            return list(_verified_input_cache)
     if cached is None:
         with _query_lock:
             capture_busy = kind == "input" and _input_capture_active()

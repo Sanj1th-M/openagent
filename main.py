@@ -107,7 +107,7 @@ def _ensure_tls() -> None:
     if _tls_installed:
         return
     if _tls_lock is None:
-        _tls_lock = _lazy_import_lock
+        _tls_lock = _lazy_dep_locks["tls"]
     with _tls_lock:
         if _tls_installed:
             return
@@ -121,6 +121,7 @@ def _ensure_tls() -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
+from collections import deque
 import hashlib
 import logging
 import re
@@ -141,12 +142,20 @@ if TYPE_CHECKING:
     from google.genai import types
 
 _lazy_import_lock = threading.RLock()
+_lazy_dep_locks = {
+    "sd": threading.RLock(),
+    "np": threading.RLock(),
+    "genai": threading.RLock(),
+    "tls": threading.RLock(),
+}
 
 
 def _load_lazy_dep(name: str):
     if name in globals():
         return globals()[name]
-    with _lazy_import_lock:
+    lock_key = "genai" if name in ("genai", "types") else name
+    lock = _lazy_dep_locks.get(lock_key, _lazy_import_lock)
+    with lock:
         if name in globals():
             return globals()[name]
         if name == "sd":
@@ -159,7 +168,8 @@ def _load_lazy_dep(name: str):
             import numpy as _np_mod
             globals()["np"] = _np_mod
         elif name in ("genai", "types"):
-            _ensure_tls()
+            if not _tls_installed:
+                threading.Thread(target=_ensure_tls, daemon=True, name="startup-tls").start()
             try:
                 from google import genai as _genai_mod
                 from google.genai import types as _types_mod
@@ -773,8 +783,16 @@ def _contains_cancelled(exc: BaseException) -> bool:
 
 
 class JarvisLive:
-    def __init__(self, ui: JarvisUI, *, prewarmed_actions=None, prewarmed_prefetch=None):
+    def __init__(
+        self,
+        ui: JarvisUI,
+        *,
+        prewarmed_actions=None,
+        prewarmed_prefetch=None,
+        prewarmed_client_holder=None,
+    ):
         self._prewarmed_prefetch = prewarmed_prefetch
+        self._prewarmed_client_holder = prewarmed_client_holder
         # Platform limits are announced once per run, not once per
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
@@ -783,6 +801,7 @@ class JarvisLive:
         self.session: Any         = None
         self.audio_in_queue       = None
         self.out_queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._pre_connect_audio: deque[tuple[bytes, float]] = deque(maxlen=40)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
@@ -932,31 +951,13 @@ class JarvisLive:
         self.ui.tool_catalog = self._tool_catalog
         self.ui.run_tool     = self._run_tool_for_plugin
 
-        # Background tasks (core/tasks). Attached once request_say exists, so a
-        # finished task can speak; attaching is also what resumes any task a
-        # restart interrupted. A failure here costs the feature, never the app.
-        try:
-            from core.tasks import desktop as _tasks_desktop
-            _tasks_desktop.attach(self.ui)
-        except Exception as e:
-            print(f"[Tasks] background tasks unavailable: {e}")
-
-        # Routines (core/routines): the opening briefing, the check-in, the news
-        # watch and every scheduled thing the user sets up. If they cannot load,
-        # _routines stays None and the fixed schedules they replaced run instead.
+        # Background tasks, routines, and environment diagnostics are attached
+        # off the critical startup path inside run() ("startup-services") so
+        # Gemini Live connection begins immediately after the window appears.
         self._routines = None
-        try:
-            from core.routines import desktop as _routines_desktop
-            self._routines = _routines_desktop.attach(_routines_desktop.CallbackHost(
-                ready=self._routine_ready,
-                idle_seconds=lambda: time.monotonic() - self._last_user_speech,
-                say=self._routine_say,
-                prompt=self.plugin_say,
-                builtin=self._routine_builtin,
-                log=self.ui.write_log,
-            ))
-        except Exception as e:
-            print(f"[Routines] unavailable, using the fixed schedules: {e}")
+        self._services_attached = False
+        self._services_task: asyncio.Task | None = None
+        self._env_diag: dict[str, Any] = {}
 
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
@@ -1005,21 +1006,11 @@ class JarvisLive:
         self._mic_supervisor: MicrophoneSupervisor = self._build_mic_supervisor()
         audio_devices.set_input_active_probe_check(self._mic_supervisor.is_capture_busy)
         self._probe_check_registered = True
-        self._env_diag = runtime_log.check_python_environment(
-            wake_enabled=self._wake_enabled,
-            wake_installed_fn=wake_is_installed,
-            wake_ready_fn=wake_is_ready,
-            project_root=BASE_DIR,
-        )
         wake_mode = "enabled" if self._wake_enabled else "disabled"
-        wake_ready_flag = "yes" if self._env_diag["wake_ready"] else "no"
         self._rlog.info(
-            f"JarvisLive init (python={self._env_diag['python_version']}, "
-            f"in_venv={self._env_diag['in_venv']}, wake_mode={wake_mode}, "
-            f"wake_ready={wake_ready_flag})"
+            f"JarvisLive init (python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}, "
+            f"wake_mode={wake_mode})"
         )
-        if self._env_diag.get("warning"):
-            self._rlog.warning(str(self._env_diag["warning"]))
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -1468,6 +1459,9 @@ class JarvisLive:
                         break
             self._drain_out_queue(detach=False)
             self._drain_dashboard_phone_audio()
+            prebuf = getattr(self, "_pre_connect_audio", None)
+            if prebuf is not None:
+                prebuf.clear()
             eng = getattr(self, "_engine", None)
             reset_buf = getattr(eng, "reset_input_buffer", None) if eng is not None else None
             if callable(reset_buf):
@@ -2122,6 +2116,9 @@ class JarvisLive:
         already gone, so this wait is not something anybody sits through."""
         self._rlog.info("JarvisLive shutdown requested")
         self._shutdown_requested = True
+        prebuf = getattr(self, "_pre_connect_audio", None)
+        if prebuf is not None:
+            prebuf.clear()
         self.stop_screen_sharing(reason="shutdown")
         sup = getattr(self, "_mic_supervisor", None)
         if sup is not None:
@@ -3711,9 +3708,23 @@ class JarvisLive:
         if host.ui.muted or host._phone_active:
             return
 
-        # Discard audio cleanly when no session out_queue is attached or the loop is closing.
+        # Buffer active speech while connecting (max ~2.5s) when not asleep or in PTT
+        # so saying "heyy" right as the app connects is forwarded immediately.
         expected_queue = getattr(host, "out_queue", None)
         if expected_queue is None or loop is None or loop.is_closed():
+            if expected_queue is None and loop is not None and not loop.is_closed():
+                prebuf = getattr(host, "_pre_connect_audio", None)
+                if (
+                    prebuf is not None
+                    and not ptt_enabled
+                    and not getattr(host, "_shutdown_requested", False)
+                ):
+                    level = _pcm_level(indata)
+                    prebuf.append((indata.tobytes(), level))
+                    try:
+                        host.ui.set_audio_level(level)
+                    except Exception:
+                        pass
             return
 
         data = indata.tobytes()
@@ -3764,6 +3775,30 @@ class JarvisLive:
             audio_rate_log=getattr(host, "_audio_rate_log", None),
             **overrides,
         )
+
+    def _flush_pre_connect_audio(self) -> int:
+        """Forward recently buffered pre-connect speech frames once out_queue opens."""
+        prebuf = getattr(self, "_pre_connect_audio", None)
+        if prebuf is None:
+            return 0
+        items: list[tuple[bytes, float]] = []
+        while True:
+            try:
+                items.append(prebuf.popleft())
+            except IndexError:
+                break
+        if not items or self._is_asleep() or getattr(self, "_ptt_enabled", False) or getattr(self.ui, "muted", False):
+            return 0
+        # Only flush if the user actually spoke (above room noise floor).
+        speech_idx = next((i for i, (_b, lv) in enumerate(items) if lv >= 0.04), None)
+        if speech_idx is None:
+            return 0
+        start_idx = max(0, speech_idx - 5)  # ~320 ms lead-in padding
+        sent = 0
+        for data, _lv in items[start_idx:]:
+            if self._enqueue_realtime_audio({"data": data, "mime_type": "audio/pcm"}):
+                sent += 1
+        return sent
 
     async def _listen_audio(self):
         print("[JARVIS] 🎤 Mic started")
@@ -4830,6 +4865,23 @@ class JarvisLive:
             print(f"[JARVIS] Pipeline engine unavailable: {e}")
             return None
 
+    def _take_prewarmed_client(self, api_key: str, api_ver: str):
+        holder = getattr(self, "_prewarmed_client_holder", None)
+        if not isinstance(holder, dict):
+            return None
+        ev = holder.pop("genai_client_ready", None)
+        if isinstance(ev, threading.Event) and not ev.is_set():
+            ev.wait(timeout=3.0)
+        entry = holder.pop("genai_client", None)
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 3
+            and entry[0] == api_key
+            and entry[1] == api_ver
+        ):
+            return entry[2]
+        return None
+
     @asynccontextmanager
     async def _open_session(self, live_model: str, config):
         """The conversation, from whichever engine is configured.
@@ -4847,7 +4899,9 @@ class JarvisLive:
                 f"Opening Gemini Live session (model={live_model}, api_version={api_ver}, "
                 f"resumed={self._resume_handle is not None})"
             )
-            client = _genai().Client(
+            taker = getattr(self, "_take_prewarmed_client", None)
+            prewarmed = await asyncio.to_thread(taker, api_key, api_ver) if callable(taker) else None
+            client = prewarmed or _genai().Client(
                 api_key=api_key,
                 http_options={"api_version": api_ver},
             )
@@ -4911,6 +4965,43 @@ class JarvisLive:
         except asyncio.TimeoutError:
             return ev.is_set()
 
+    def _attach_background_services(self) -> None:
+        """Attach tasks, routines, and python/wake diagnostics off the critical startup path."""
+        if getattr(self, "_services_attached", False):
+            return
+        self._services_attached = True
+        try:
+            from core.tasks import desktop as _tasks_desktop
+            _tasks_desktop.attach(self.ui)
+        except Exception as e:
+            print(f"[Tasks] background tasks unavailable: {e}")
+        try:
+            from core.routines import desktop as _routines_desktop
+            self._routines = _routines_desktop.attach(_routines_desktop.CallbackHost(
+                ready=self._routine_ready,
+                idle_seconds=lambda: time.monotonic() - self._last_user_speech,
+                say=self._routine_say,
+                prompt=self.plugin_say,
+                builtin=self._routine_builtin,
+                log=self.ui.write_log,
+            ))
+        except Exception as e:
+            print(f"[Routines] unavailable, using the fixed schedules: {e}")
+        try:
+            diag = runtime_log.check_python_environment(
+                wake_enabled=bool(getattr(self, "_wake_enabled", False)),
+                wake_installed_fn=wake_is_installed,
+                wake_ready_fn=wake_is_ready,
+                project_root=BASE_DIR,
+            )
+            self._env_diag = diag
+            if diag.get("warning"):
+                self._rlog.warning(str(diag["warning"]))
+                if getattr(self, "_wake_enabled", False):
+                    self.ui.write_log(f"SYS: {diag['warning']}")
+        except Exception:
+            pass
+
     async def run(self):
         global LIVE_MODEL
         self._loop = asyncio.get_event_loop()
@@ -4941,18 +5032,58 @@ class JarvisLive:
 
         # Enumerate audio devices off-thread. The settings drawer must never pay
         # for host-API enumeration on the Qt thread.
-        prefetch_done = getattr(self, "_prewarmed_prefetch", None) or audio_devices.prefetch()
+        prewarmed_prefetch = getattr(self, "_prewarmed_prefetch", None)
+        if prewarmed_prefetch is not None:
+            prefetch_done = prewarmed_prefetch
+            input_ready = audio_devices.get_input_ready_event() or prefetch_done
+        else:
+            prefetch_done = audio_devices.prefetch()
+            input_ready = (
+                audio_devices.get_input_ready_event()
+                if prefetch_done is getattr(audio_devices, "_last_prefetch_completed", None)
+                else None
+            ) or prefetch_done
 
         wake_enabled_init, _, _ = self._wake_snapshot()
-        if wake_enabled_init and self._env_diag.get("warning"):
-            self.ui.write_log(f"SYS: {self._env_diag['warning']}")
 
-        # Start wake-word detector BEFORE entering the Gemini session loop so
-        # local wake-word detection works even while offline or reconnecting.
+        # Start wake-word detector in parallel with microphone/device readiness
+        # so neither blocks the other at startup.
         self._sleep_boot_logged = False
-        wake_ok_init = False
+        wake_task: asyncio.Task[bool] | None = None
         if wake_enabled_init:
-            wake_ok_init = await asyncio.to_thread(self._ensure_wake_detector)
+            wake_task = asyncio.create_task(
+                asyncio.to_thread(self._ensure_wake_detector),
+                name="wake-detector-init",
+            )
+
+        # Independent microphone & sleep supervision: start BEFORE DashboardServer
+        # import and wait only for input device readiness (not output probing).
+        async def _listen_audio_after_device_probe() -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            warned = False
+            while not input_ready.is_set():
+                if self._shutdown_event.is_set():
+                    return
+                if asyncio.get_running_loop().time() >= deadline and not warned:
+                    warned = True
+                    self.ui.write_log(
+                        "SYS: Audio device detection is taking longer than expected; "
+                        "startup will continue and microphone capture will begin "
+                        "when device detection finishes."
+                    )
+                await asyncio.sleep(0.05)
+            if not self._shutdown_event.is_set():
+                await self._listen_audio()
+
+        self._mic_task = asyncio.create_task(
+            _listen_audio_after_device_probe(), name="mic-supervisor"
+        )
+        self._sleep_watch_task = asyncio.create_task(self._run_sleep_watch(), name="sleep-watch")
+        await asyncio.sleep(0)
+
+        wake_ok_init = False
+        if wake_task is not None:
+            wake_ok_init = await wake_task
             if not wake_ok_init:
                 self.ui.write_log(
                     "SYS: Wake word could not start — listening normally instead. "
@@ -4964,36 +5095,11 @@ class JarvisLive:
                         self._last_user_speech = time.monotonic()
                 self._refresh_wake_ui_buttons()
 
-        # Independent microphone & sleep supervision: start BEFORE DashboardServer
-        # import so the mic opens as soon as audio_devices.prefetch() finishes.
-        async def _listen_audio_after_device_probe() -> None:
-            deadline = asyncio.get_running_loop().time() + 5.0
-            warned = False
-            while not prefetch_done.is_set():
-                if self._shutdown_event.is_set():
-                    return
-                if asyncio.get_running_loop().time() >= deadline and not warned:
-                    warned = True
-                    self.ui.write_log(
-                        "SYS: Audio device detection is taking longer than expected; "
-                        "startup will continue and microphone capture will begin "
-                        "when device detection finishes."
-                    )
-                await asyncio.sleep(0.1)
-            if not self._shutdown_event.is_set():
-                await self._listen_audio()
-
-        self._mic_task = asyncio.create_task(
-            _listen_audio_after_device_probe(), name="mic-supervisor"
-        )
-        self._sleep_watch_task = asyncio.create_task(self._run_sleep_watch(), name="sleep-watch")
-        await asyncio.sleep(0)
-
         if wake_enabled_init and wake_ok_init:
-            # Wait briefly for audio device probe so the mic opens right as
+            # Wait briefly for input device probe so the mic opens right as
             # SLEEPING and "Say 'Hey Jarvis'" appear on screen.
             probe_deadline = asyncio.get_running_loop().time() + 5.0
-            while not prefetch_done.is_set() and not self._shutdown_event.is_set():
+            while not input_ready.is_set() and not self._shutdown_event.is_set():
                 if asyncio.get_running_loop().time() >= probe_deadline:
                     break
                 await asyncio.sleep(0.05)
@@ -5003,27 +5109,67 @@ class JarvisLive:
             ):
                 self._sleep_boot_logged = True
 
-        # Start dashboard off the event loop so importing fastapi/uvicorn never
-        # starves microphone startup.
-        try:
-            def _build_dashboard():
-                from dashboard.server import DashboardServer
-                return DashboardServer()
+        # Defer dashboard & background service attachment until after the first
+        # Gemini Live session connects so fastapi/uvicorn/tasks never contend
+        # with google.genai on Python's global import lock.
+        self._dashboard_ready_event = asyncio.Event()
 
-            self._dashboard = await asyncio.to_thread(_build_dashboard)
-            self._dashboard.set_connect_callback(self._on_phone_connected)
-            self._dashboard.set_wake_callback(
-                lambda: (
-                    self.wake(reason="remote dashboard", require_enabled=True),
-                    self._note_user_speech(),
+        async def _start_dashboard() -> None:
+            try:
+                def _build_dashboard():
+                    from dashboard.server import DashboardServer
+                    return DashboardServer()
+
+                if "dashboard.server" in sys.modules:
+                    dash = _build_dashboard()
+                else:
+                    dash = await asyncio.to_thread(_build_dashboard)
+                if self._shutdown_event.is_set():
+                    return
+                self._dashboard = dash
+                dash.set_connect_callback(self._on_phone_connected)
+                dash.set_wake_callback(
+                    lambda: (
+                        self.wake(reason="remote dashboard", require_enabled=True),
+                        self._note_user_speech(),
+                    )
+                )
+                self._keep_task(asyncio.create_task(dash.serve()))
+                # Runs for the whole lifetime, not just inside an active session
+                self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
+            except Exception as e:
+                print(f"[Dashboard] Disabled: {e}")
+                self._dashboard = None
+            finally:
+                self._dashboard_ready_event.set()
+
+        async def _relay_phone_audio_after_dashboard() -> None:
+            await self._dashboard_ready_event.wait()
+            if self._dashboard is not None:
+                await self._relay_phone_audio()
+
+        async def _start_fallback_schedules_after_services(tg: asyncio.TaskGroup) -> None:
+            services_task = getattr(self, "_services_task", None)
+            if services_task is not None:
+                try:
+                    await asyncio.shield(services_task)
+                except Exception:
+                    pass
+            if self._routines is None:
+                tg.create_task(self._run_background_monitor())
+                tg.create_task(self._run_proactive_mode())
+
+        self._post_connect_started = False
+        if "dashboard.server" in sys.modules:
+            self._post_connect_started = True
+            self._services_task = self._keep_task(
+                asyncio.create_task(
+                    asyncio.to_thread(self._attach_background_services),
+                    name="startup-services",
                 )
             )
-            self._keep_task(asyncio.create_task(self._dashboard.serve()))
-            # Runs for the whole lifetime, not just inside an active session
-            self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
-        except Exception as e:
-            print(f"[Dashboard] Disabled: {e}")
-            self._dashboard = None
+            self._keep_task(asyncio.create_task(_start_dashboard(), name="dashboard-startup"))
+            await asyncio.sleep(0)
 
         try:
             while not self._shutdown_event.is_set():
@@ -5032,7 +5178,7 @@ class JarvisLive:
                 try:
                     self._ensure_executor()
                     print("[JARVIS] Connecting...")
-                    self._sync_ui_state(force_state="THINKING")
+                    self._sync_ui_state(force_state="INITIALISING")
                     # Pick the rung to open the conversation on. A model resting
                     # off a quota limit is skipped; the name is published back to
                     # LIVE_MODEL so plugins follow whatever is actually in use.
@@ -5105,6 +5251,7 @@ class JarvisLive:
                         self.audio_in_queue   = asyncio.Queue(maxsize=AUDIO_IN_QUEUE_MAXSIZE)
                         self.out_queue        = asyncio.Queue(maxsize=OUT_QUEUE_MAXSIZE)
                         self._out_queue_bytes = 0
+                        self._flush_pre_connect_audio()
                         self._turn_done_event = asyncio.Event()
                         self._session_teardown_event = asyncio.Event()
                         self._realtime_send_lock = asyncio.Lock()
@@ -5201,12 +5348,12 @@ class JarvisLive:
                         tg.create_task(self._receive_audio())
                         tg.create_task(self._play_audio())
                         tg.create_task(self._run_system_monitor())
-                        if self._routines is None:
-                            # Routines did not load: the fixed schedules they replaced.
-                            tg.create_task(self._run_background_monitor())
-                            tg.create_task(self._run_proactive_mode())
-                        if self._dashboard:
-                            tg.create_task(self._relay_phone_audio())
+                        # Wait for routine attachment before deciding whether the
+                        # legacy fixed schedules are needed.
+                        tg.create_task(_start_fallback_schedules_after_services(tg))
+                        # Dashboard creation is deferred; wait for it before starting
+                        # this session's phone-audio relay.
+                        tg.create_task(_relay_phone_audio_after_dashboard())
 
                         # Bring a local engine's speech model up before anybody
                         # speaks. Measured: without it the FIRST sentence waits 8.9
@@ -5220,6 +5367,25 @@ class JarvisLive:
                         # would mean talking while "asleep".
                         # With routines it is the "Opening briefing" routine, which
                         # keeps the same rules (first connect only, not asleep).
+                        if not getattr(self, "_post_connect_started", False):
+                            self._post_connect_started = True
+                            self._services_task = self._keep_task(
+                                asyncio.create_task(
+                                    asyncio.to_thread(self._attach_background_services),
+                                    name="startup-services",
+                                )
+                            )
+                            self._keep_task(
+                                asyncio.create_task(_start_dashboard(), name="dashboard-startup")
+                            )
+
+                        services_task = getattr(self, "_services_task", None)
+                        if services_task is not None and not services_task.done():
+                            try:
+                                await asyncio.wait_for(asyncio.shield(services_task), timeout=2.0)
+                            except Exception:
+                                pass
+
                         awake_for_startup = not self._is_asleep()
                         if self._routines is not None:
                             self._routines.session_started(awake_for_startup)
@@ -5352,7 +5518,8 @@ class JarvisLive:
                         "ConnectionRefusedError", "OSError", "Cannot connect",
                     ))
                     if is_net_err:
-                        _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
+                        prev = getattr(self, "_conn_backoff", 0) or 0
+                        _conn_backoff = 1 if prev < 1 else min(prev * 2, 30)
                         self._conn_backoff = _conn_backoff
                         self.ui.write_log(
                             f"NET: Connection failed — retrying in {_conn_backoff}s. "
@@ -5463,15 +5630,29 @@ def main():
         f"exe={sys.executable}, log_file={log_path})"
     )
     prewarm_holder: dict[str, Any] = {}
+    genai_client_ready = threading.Event()
+    prewarm_holder["genai_client_ready"] = genai_client_ready
 
-    def _prewarm_actions() -> None:
-        _load_lazy_dep("np")
-        _load_lazy_dep("sd")
+    def _prewarm_genai() -> None:
         try:
-            audio_devices.configure(SEND_SAMPLE_RATE, RECEIVE_SAMPLE_RATE)
-            prewarm_holder["prefetch"] = audio_devices.prefetch()
+            g = _load_lazy_dep("genai")
+            _load_lazy_dep("types")
+            if g is None:
+                return
+            key = _get_api_key()
+            if key:
+                runtime_log.register_secret(key)
+                prewarm_holder["genai_client"] = (
+                    key,
+                    "v1alpha",
+                    g.Client(api_key=key, http_options={"api_version": "v1alpha"}),
+                )
         except Exception:
             pass
+        finally:
+            genai_client_ready.set()
+
+    def _prewarm_actions() -> None:
         try:
             _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
             prewarm_holder["actions"] = discover_actions(
@@ -5482,12 +5663,33 @@ def main():
         except Exception as exc:
             rlog.warning(f"Prewarm action discovery failed: {type(exc).__name__}")
 
+    def _prewarm_audio_deps() -> None:
+        _load_lazy_dep("np")
+        _load_lazy_dep("sd")
+
+    # Overlap google.genai + Client() loading with Qt window creation, while
+    # keeping action discovery, audio probing, and np/sd until after the window
+    # is shown so Python's import lock/GIL never stalls Qt window startup.
+    prewarm_genai_thread = threading.Thread(
+        target=_prewarm_genai, daemon=True, name="startup-prewarm-genai"
+    )
+    prewarm_genai_thread.start()
+
+    ui = JarvisUI("face.png")
+
+    try:
+        audio_devices.configure(SEND_SAMPLE_RATE, RECEIVE_SAMPLE_RATE)
+        prewarm_holder["prefetch"] = audio_devices.prefetch()
+    except Exception:
+        pass
+
     prewarm_actions_thread = threading.Thread(
         target=_prewarm_actions, daemon=True, name="startup-prewarm-actions"
     )
     prewarm_actions_thread.start()
-
-    ui = JarvisUI("face.png")
+    threading.Thread(
+        target=_prewarm_audio_deps, daemon=True, name="startup-prewarm-audio-deps"
+    ).start()
     holder: dict = {}
 
     def runner():
@@ -5499,6 +5701,7 @@ def main():
             ui,
             prewarmed_actions=prewarm_holder.get("actions"),
             prewarmed_prefetch=prewarm_holder.get("prefetch"),
+            prewarmed_client_holder=prewarm_holder,
         )
         holder["jarvis"] = jarvis
         try:

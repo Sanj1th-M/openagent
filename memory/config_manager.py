@@ -250,20 +250,15 @@ def save_thinking_enabled(enabled: bool) -> None:
 def get_turn_tuning() -> dict:
     """How eagerly the server decides you have stopped speaking.
 
-    OFF by default, and that default was earned. Cutting turns shorter looks
-    like a free speed win and is not: proactive audio has to judge whether an
-    utterance was even addressed to the assistant, and a turn clipped early
-    gives it less to judge, so it stays quiet — and the reply to your first
-    sentence only arrives once your second one has given it enough context.
-    That reads as the assistant being a turn behind, which is far worse than
-    the fraction of a second the tuning saves.
-
-    Turn it on with "turn_tuning": {"enabled": true} if your own microphone and
-    speaking pace suit it. `silence_ms` is the one that is felt: the pause the
-    server sits through before accepting your turn is over.
+    ON by default (550 ms silence, high end-of-speech sensitivity) when
+    `proactive_audio` is off, so short greetings like "hey" get an immediate
+    reply instead of waiting through the cautious server default pause.
+    Set "turn_tuning": {"enabled": false} in config/api_keys.json to revert.
     """
-    cfg = load_api_keys().get("turn_tuning")
+    api_config = load_api_keys()
+    cfg = api_config.get("turn_tuning")
     cfg = cfg if isinstance(cfg, dict) else {}
+    default_enabled = not bool(api_config.get("proactive_audio", False))
 
     def _int(key, default, lo, hi):
         try:
@@ -272,7 +267,7 @@ def get_turn_tuning() -> dict:
             return default
 
     return {
-        "enabled":    bool(cfg.get("enabled", False)),
+        "enabled":    bool(cfg.get("enabled", default_enabled)),
         "silence_ms": _int("silence_ms", 550, 200, 3000),
         "prefix_ms":  _int("prefix_ms", 150, 0, 1000),
         # "high" = quicker to decide speech has ended.
@@ -296,13 +291,12 @@ def get_proactive_audio_enabled() -> bool:
     """Whether the model gets to decide an utterance was not aimed at it and
     stay quiet.
 
-    On by default — it is what stops the assistant answering the room. But it
-    is also the first thing to switch off if replies ever seem to arrive a turn
-    late: what looks like lag is usually the model having judged your previous
-    sentence as not addressed to it, and only changing its mind once the next
-    one arrives.
+    OFF by default so short greetings like "hey" get an immediate reply
+    instead of being dismissed as background chatter. This also changes the
+    effective default for existing configs that omit the key; set
+    "proactive_audio": true in config/api_keys.json to restore the filter.
     """
-    return bool(load_api_keys().get("proactive_audio", True))
+    return bool(load_api_keys().get("proactive_audio", False))
 
 
 def save_proactive_audio_enabled(enabled: bool) -> None:
