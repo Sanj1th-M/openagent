@@ -349,6 +349,26 @@ def test_fast_voice_response_defaults_on_fresh_config(
     assert turn["silence_ms"] == 550
     assert turn["end_sensitivity"] == "high"
 
+    # Proactive audio keeps shorter turn tuning off unless explicitly opted in.
+    monkeypatch.setattr(
+        config_manager, "load_api_keys", lambda: {"proactive_audio": True}
+    )
+    assert config_manager.get_turn_tuning()["enabled"] is False
+
+    monkeypatch.setattr(
+        config_manager,
+        "load_api_keys",
+        lambda: {"proactive_audio": True, "turn_tuning": {"enabled": True}},
+    )
+    assert config_manager.get_turn_tuning()["enabled"] is True
+
+    monkeypatch.setattr(
+        config_manager,
+        "load_api_keys",
+        lambda: {"proactive_audio": False, "turn_tuning": {"enabled": False}},
+    )
+    assert config_manager.get_turn_tuning()["enabled"] is False
+
 
 def test_attach_background_services_is_deferred_and_idempotent(
     monkeypatch: pytest.MonkeyPatch,
