@@ -315,7 +315,17 @@ def test_pre_connect_audio_buffers_speech_and_skips_silence() -> None:
         assert jarvis._flush_pre_connect_audio() == 2
         assert jarvis.out_queue.qsize() == 2
 
-        # 3) Asleep wake-word mode never flushes buffered audio.
+        # 3) Buffered speech is discarded if the user mutes before connect.
+        jarvis.out_queue = None
+        jarvis._pre_connect_audio.clear()
+        jarvis._pre_connect_audio.append((loud.tobytes(), 0.5))
+        jarvis.ui.muted = True
+        jarvis.out_queue = asyncio.Queue(maxsize=200)
+        assert jarvis._flush_pre_connect_audio() == 0
+        assert jarvis.out_queue.empty()
+        jarvis.ui.muted = False
+
+        # 4) Asleep wake-word mode never flushes buffered audio.
         jarvis.out_queue = None
         jarvis._wake_enabled = True
         jarvis._awake = False
