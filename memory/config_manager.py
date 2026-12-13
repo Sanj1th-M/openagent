@@ -255,8 +255,10 @@ def get_turn_tuning() -> dict:
     reply instead of waiting through the cautious server default pause.
     Set "turn_tuning": {"enabled": false} in config/api_keys.json to revert.
     """
-    cfg = load_api_keys().get("turn_tuning")
+    api_config = load_api_keys()
+    cfg = api_config.get("turn_tuning")
     cfg = cfg if isinstance(cfg, dict) else {}
+    default_enabled = not bool(api_config.get("proactive_audio", False))
 
     def _int(key, default, lo, hi):
         try:
@@ -265,7 +267,7 @@ def get_turn_tuning() -> dict:
             return default
 
     return {
-        "enabled":    bool(cfg.get("enabled", True)),
+        "enabled":    bool(cfg.get("enabled", default_enabled)),
         "silence_ms": _int("silence_ms", 550, 200, 3000),
         "prefix_ms":  _int("prefix_ms", 150, 0, 1000),
         # "high" = quicker to decide speech has ended.
