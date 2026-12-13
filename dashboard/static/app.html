@@ -530,6 +530,65 @@
       );
       ws.binaryType = 'arraybuffer';
 
+      let _playCtx = null;
+      let _playTime = 0;
+      const _playNodes = new Set();
+
+      function _flushPlayback() {
+        for (const node of _playNodes) {
+          try { node.stop(); } catch (_) {}
+          try { node.disconnect(); } catch (_) {}
+        }
+        _playNodes.clear();
+        _playTime = 0;
+      }
+
+      function _playPcm24k(buf) {
+        if (!_playCtx) {
+          try { _playCtx = new AudioContext({ sampleRate: 24000 }); }
+          catch (_) { _playCtx = new AudioContext(); }
+        }
+        if (_playCtx.state === 'suspended') {
+          _playCtx.resume().catch(() => {});
+        }
+        const i16 = new Int16Array(buf);
+        if (i16.length === 0) return;
+        const ab = _playCtx.createBuffer(1, i16.length, 24000);
+        const ch = ab.getChannelData(0);
+        for (let i = 0; i < i16.length; i++) {
+          ch[i] = i16[i] / 32768;
+        }
+        const src = _playCtx.createBufferSource();
+        src.buffer = ab;
+        src.connect(_playCtx.destination);
+        const now = _playCtx.currentTime;
+        if (_playTime < now) _playTime = now + 0.02;
+        src.onended = () => {
+          _playNodes.delete(src);
+        };
+        _playNodes.add(src);
+        src.start(_playTime);
+        _playTime += ab.duration;
+      }
+
+      ws.onmessage = e => {
+        if (typeof e.data === 'string') {
+          try {
+            const msg = JSON.parse(e.data);
+            if (msg.type === 'interrupted') _flushPlayback();
+          } catch (_) {}
+          return;
+        }
+        if (e.data instanceof ArrayBuffer) {
+          _playPcm24k(e.data);
+        }
+      };
+
+      ws._cleanupPlayback = () => {
+        _flushPlayback();
+        if (_playCtx) { try { _playCtx.close(); } catch (_) {} _playCtx = null; }
+      };
+
       ws.onopen = async () => {
         const rate = ctx.sampleRate;
         const src  = ctx.createMediaStreamSource(stream);
@@ -587,6 +646,7 @@
       if (_micStm)   { _micStm.getTracks().forEach(t => t.stop()); _micStm = null; }
       if (_voiceWs)  {
         const w = _voiceWs; _voiceWs = null;
+        if (typeof w._cleanupPlayback === 'function') w._cleanupPlayback();
         if (w.readyState < 2) w.close();
       }
       _micIdle();

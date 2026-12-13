@@ -856,6 +856,9 @@ class JarvisLive:
         self._ptt_capture_state     = (False, False, 0)  # enabled, held, generation
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
+        self._barge_in_buf: deque[bytes] = deque(maxlen=3)
+        self._barge_in_hits        = 0
+        self._barge_in_pending     = False
         # `stream.write()` returns when the buffer accepts the audio, not when the
         # speaker has finished with it, so sound is still in the room after the
         # speaking flag drops. Streaming the microphone during that gap is how an
@@ -2479,6 +2482,11 @@ class JarvisLive:
             # still needs it to recognise our own voice. It is dropped when the
             # tail expires. What the guard learned about the room always stays.
             self._out_level = 0.0
+            self._barge_in_hits = 0
+            self._barge_in_pending = False
+            barge_buf = getattr(self, "_barge_in_buf", None)
+            if barge_buf is not None:
+                barge_buf.clear()
         if sync_ui:
             self._sync_ui_state()
 
@@ -2707,6 +2715,9 @@ class JarvisLive:
             ev = getattr(self, "_turn_done_event", None)
             if ev is not None:
                 ev.clear()
+            dash = getattr(self, "_dashboard", None)
+            if dash is not None and getattr(dash, "has_voice_client", False):
+                asyncio.create_task(dash.send_voice_control({"type": "interrupted"}))
             # Draining the queue stops the speakers, but a local engine is still
             # generating the rest of the answer and would keep filling it back up.
             # EnginePipeline.interrupt() cancels self._gen (an asyncio.Task), so it
@@ -2928,7 +2939,13 @@ class JarvisLive:
             elif turn["start_sensitivity"] == "low":
                 detect.start_of_speech_sensitivity = types_mod.StartSensitivity.START_SENSITIVITY_LOW
             out["realtime_input_config"] = types_mod.RealtimeInputConfig(
-                automatic_activity_detection=detect)
+                automatic_activity_detection=detect,
+                activity_handling=types_mod.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            )
+        else:
+            out["realtime_input_config"] = types_mod.RealtimeInputConfig(
+                activity_handling=types_mod.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            )
 
         # Screenshots and camera frames are tokenised at this resolution and then
         # stay in the session's context. 'medium' keeps on-screen text legible
@@ -3653,6 +3670,34 @@ class JarvisLive:
         enqueue_fn(payload)
 
     @staticmethod
+    def _trigger_voice_interrupt(
+        host: Any,
+        frames: list[bytes],
+        enqueue_fn: Any = None,
+    ) -> None:
+        """Invoke the same interrupt() handler as the UI button and flush pre-roll."""
+        host._barge_in_pending = False
+        ui = getattr(host, "ui", None)
+        if getattr(ui, "muted", False):
+            return
+        is_asleep_fn = getattr(host, "_is_asleep", None)
+        if callable(is_asleep_fn) and is_asleep_fn():
+            return
+        if getattr(host, "_is_speaking", False):
+            interrupt_fn = getattr(host, "interrupt", None)
+            if callable(interrupt_fn):
+                interrupt_fn()
+            host._tail_until = 0.0
+        if enqueue_fn is None:
+            enqueue_fn = getattr(host, "_enqueue_realtime_audio", None) or (
+                lambda item: JarvisLive._enqueue_realtime_audio(host, item)
+            )
+        if getattr(host, "out_queue", None) is None:
+            return
+        for data in frames:
+            enqueue_fn({"data": data, "mime_type": "audio/pcm"})
+
+    @staticmethod
     def _handle_mic_frame(
         host: Any,
         indata: Any,
@@ -3671,8 +3716,95 @@ class JarvisLive:
                 det.feed(indata)
             return
 
-        # Atomic bool read avoids taking a blocking lock on the audio thread.
+        # Read a single immutable snapshot rather than two booleans.  The PTT
+        # thread replaces it under `_ptt_lock`, while this real-time callback
+        # must stay lock-free.  Its generation lets the voice loop reject work
+        # queued before a release, disable, or later press.
+        ptt_state = getattr(host, "_ptt_capture_state", None)
+        if isinstance(ptt_state, tuple) and len(ptt_state) == 3:
+            ptt_enabled, ptt_held, ptt_generation = ptt_state
+        else:
+            ptt_enabled = bool(getattr(host, "_ptt_enabled", False))
+            ptt_held = bool(getattr(host, "_ptt_held", False))
+            ptt_generation = None
+        if ptt_enabled and not ptt_held:
+            host._barge_in_hits = 0
+            barge_buf = getattr(host, "_barge_in_buf", None)
+            if barge_buf is not None:
+                barge_buf.clear()
+            return
+
+        if host.ui.muted or host._phone_active:
+            host._barge_in_hits = 0
+            barge_buf = getattr(host, "_barge_in_buf", None)
+            if barge_buf is not None:
+                barge_buf.clear()
+            return
+
+        # Voice-triggered interrupt while JARVIS is speaking: connect speech
+        # detection directly to the Interrupt button's `interrupt()` handler.
         if host._is_speaking:
+            if loop is None or loop.is_closed():
+                return
+            if getattr(host, "_barge_in_pending", False):
+                try:
+                    target_enqueue = (
+                        enqueue_fn
+                        or getattr(host, "_enqueue_realtime_audio", None)
+                        or (lambda item: JarvisLive._enqueue_realtime_audio(host, item))
+                    )
+                    loop.call_soon_threadsafe(
+                        target_enqueue,
+                        {"data": indata.tobytes(), "mime_type": "audio/pcm"},
+                    )
+                except RuntimeError:
+                    pass
+                return
+            if ptt_enabled and ptt_held:
+                host._barge_in_pending = True
+                try:
+                    loop.call_soon_threadsafe(
+                        JarvisLive._trigger_voice_interrupt,
+                        host,
+                        [indata.tobytes()],
+                        enqueue_fn,
+                    )
+                except RuntimeError:
+                    host._barge_in_pending = False
+                return
+
+            level = _pcm_level(indata)
+            barge_buf = getattr(host, "_barge_in_buf", None)
+            if barge_buf is not None:
+                barge_buf.append(indata.tobytes())
+            echo = getattr(host, "_echo", None)
+            if echo is not None:
+                try:
+                    is_speech = bool(echo.is_user_speech(indata, SEND_SAMPLE_RATE, level))
+                except Exception:
+                    is_speech = False
+            else:
+                is_speech = level >= 0.35
+            if is_speech:
+                hits = int(getattr(host, "_barge_in_hits", 0)) + 1
+                host._barge_in_hits = hits
+                if hits >= 2:
+                    frames = list(barge_buf) if barge_buf is not None else [indata.tobytes()]
+                    if barge_buf is not None:
+                        barge_buf.clear()
+                    host._barge_in_hits = 0
+                    host._barge_in_pending = True
+                    try:
+                        loop.call_soon_threadsafe(
+                            JarvisLive._trigger_voice_interrupt,
+                            host,
+                            frames,
+                            enqueue_fn,
+                        )
+                    except RuntimeError:
+                        host._barge_in_pending = False
+            else:
+                host._barge_in_hits = 0
             return
 
         # Echo tail guard (EchoGuard uses lock-free atomic tuple snapshots).
@@ -3690,23 +3822,6 @@ class JarvisLive:
                 has_hist = bool(getattr(echo, "_hist", None))
             if has_hist:
                 echo.reset()
-
-        # Read a single immutable snapshot rather than two booleans.  The PTT
-        # thread replaces it under `_ptt_lock`, while this real-time callback
-        # must stay lock-free.  Its generation lets the voice loop reject work
-        # queued before a release, disable, or later press.
-        ptt_state = getattr(host, "_ptt_capture_state", None)
-        if isinstance(ptt_state, tuple) and len(ptt_state) == 3:
-            ptt_enabled, ptt_held, ptt_generation = ptt_state
-        else:
-            ptt_enabled = bool(getattr(host, "_ptt_enabled", False))
-            ptt_held = bool(getattr(host, "_ptt_held", False))
-            ptt_generation = None
-        if ptt_enabled and not ptt_held:
-            return
-
-        if host.ui.muted or host._phone_active:
-            return
 
         # Buffer active speech while connecting (max ~2.5s) when not asleep or in PTT
         # so saying "heyy" right as the app connects is forwarded immediately.
@@ -3897,6 +4012,16 @@ class JarvisLive:
 
                     if response.server_content:
                         sc = response.server_content
+
+                        if getattr(sc, "interrupted", False):
+                            if not self._interrupted:
+                                self.interrupt()
+                            # Server-side interruption ends the old turn immediately;
+                            # clear _interrupted so the new response audio plays.
+                            self._interrupted = False
+                            self._tail_until = 0.0
+                            out_buf = []
+                            self._visemes.reset()
 
                         if sc.output_transcription and sc.output_transcription.text:
                             txt = _clean_transcript(sc.output_transcription.text)
@@ -4338,6 +4463,10 @@ class JarvisLive:
                     pass
 
                 payload = bytes(batch)
+                dash = getattr(self, "_dashboard", None)
+                if dash is not None and getattr(dash, "has_voice_client", False):
+                    await dash.send_voice_audio(payload)
+                    continue
                 try:
                     write_fut = loop.run_in_executor(None, stream.write, payload)
                     if not write_stream_reserved:
@@ -4747,9 +4876,7 @@ class JarvisLive:
                 self._phone_active = False
                 continue
             self._phone_active = True   # phone is streaming — silence PC mic
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if not speaking and not self.ui.muted:
+            if not self.ui.muted:
                 self._enqueue_realtime_audio(chunk)
 
     def _on_phone_connected(self) -> None:

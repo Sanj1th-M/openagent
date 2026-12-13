@@ -772,6 +772,7 @@ class DashboardServer:
         self._throttle                    = _Throttle()
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=PHONE_AUDIO_QUEUE_MAXSIZE)
+        self._voice_clients: set[WebSocket]       = set()
         self._phone_audio_drops: int              = 0
         self._phone_audio_dropped_bytes: int      = 0
         self._phone_audio_rejected: int           = 0
@@ -983,6 +984,40 @@ class DashboardServer:
         size = len(data) if isinstance(data, bytes) else 0
         self._phone_audio_bytes = max(0, self._phone_audio_bytes - size)
         return item
+
+    @property
+    def has_voice_client(self) -> bool:
+        """True when at least one browser voice client is connected on /ws/phone-audio."""
+        return bool(getattr(self, "_voice_clients", None))
+
+    async def send_voice_audio(self, data: bytes) -> None:
+        """Stream 24 kHz int16 PCM playback audio to connected browser voice clients."""
+        clients = getattr(self, "_voice_clients", None)
+        if not clients or not data:
+            return
+        dead: list[WebSocket] = []
+        for ws in list(clients):
+            try:
+                await ws.send_bytes(data)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            clients.discard(ws)
+
+    async def send_voice_control(self, msg: dict) -> None:
+        """Send a JSON control event (e.g. interrupted) to browser voice clients."""
+        clients = getattr(self, "_voice_clients", None)
+        if not clients:
+            return
+        dead: list[WebSocket] = []
+        payload = json.dumps(msg)
+        for ws in list(clients):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            clients.discard(ws)
 
     # ── broadcast ────────────────────────────────────────────────────────
 
@@ -1205,6 +1240,7 @@ class DashboardServer:
                 return
             await websocket.accept()
             conn_owner = object()
+            self._voice_clients.add(websocket)
             asyncio.create_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
@@ -1215,6 +1251,7 @@ class DashboardServer:
             except WebSocketDisconnect:
                 pass
             finally:
+                self._voice_clients.discard(websocket)
                 self.drain_phone_audio(owner=conn_owner)
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
