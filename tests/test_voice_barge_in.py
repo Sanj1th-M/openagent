@@ -131,7 +131,11 @@ def test_voice_interrupt_respects_mute_and_ptt_hold() -> None:
     assert host.out_queue.qsize() == 1
 
 
-def test_receive_audio_handles_server_interrupted_and_allows_next_turn() -> None:
+def test_receive_audio_handles_server_interrupted_and_allows_next_turn(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(app_main, "_sd", lambda: SimpleNamespace(RawOutputStream=object))
+
     async def _run() -> None:
         interrupt_calls: list[bool] = []
         viseme_resets: list[bool] = []
