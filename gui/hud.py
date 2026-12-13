@@ -336,6 +336,13 @@ class HudCanvas(QWidget):
         # a rate that changes with state jumps the rings the instant JARVIS
         # starts talking. Same lesson the head's sway taught.
         self._core_phase += min(0.10, max(0.0, dt))
+        self._paint_tick = (self._paint_tick + 1) % 15
+
+        # Skip heavy 3D mesh stepping during INITIALISING except on paint ticks
+        # (~4 Hz) so startup threads get the Python GIL immediately.
+        if self.state == "INITIALISING" and self._paint_tick != 0:
+            self._blink_tick = (self._blink_tick + 1) % 38
+            return
 
         if self._avatar is not None and self.hud_style == "face":
             self._avatar.step(dt, amp, speaking=self.speaking,
@@ -382,12 +389,13 @@ class HudCanvas(QWidget):
             _blinked = False
 
         # Repaint throttling — advancing the animation state above is cheap at
-        # 60 Hz, but the paint is heavy. Active (speaking, audio, thinking) runs
-        # at ~30 Hz, which is the frame rate animation has used for talking
-        # characters forever and is indistinguishable here; idle drops to ~20 Hz
-        # so a sleeping HUD stops pinning a CPU core. The visuals stay smooth
-        # either way because the animation state keeps stepping at 60 Hz.
-        self._paint_tick = (self._paint_tick + 1) % 6
+        # 60 Hz, but the paint is heavy. While INITIALISING, drop to ~4 Hz so
+        # the CPU 3D mesh render does not starve startup threads for the GIL.
+        # Active (speaking, audio, thinking) runs at ~30 Hz; idle drops to ~20 Hz.
+        if self.state == "INITIALISING":
+            if self._paint_tick == 0 and self._on_screen():
+                self.update()
+            return
         active = (self.speaking or amp > 0.02
                   or self.state in ("THINKING", "PROCESSING"))
         if _blinked or (self._paint_tick % 2 == 0 if active

@@ -25,10 +25,12 @@ of discover_actions() and never abort the scan of the remaining files.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
 import re
 import sys
+import threading
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,6 +104,7 @@ class ActionRecord:
     description: str = ""
     parameters: dict = field(default_factory=lambda: dict(_DEFAULT_PARAMS))
     handler: Optional[Callable] = None
+    loader: Optional[Callable[[], Optional[Callable]]] = None
     file: str = ""
     valid: bool = False
     error: str = ""
@@ -123,6 +126,7 @@ class ActionRegistry:
         self._actions = actions          # name -> ActionRecord, VALID entries only
         self._all_records: list[ActionRecord] = []
         self._logger = logger
+        self._load_lock = threading.Lock()
 
     # -- called by main.py at LiveConnectConfig build time --
     def get_tool_declarations(self) -> list[dict]:
@@ -159,7 +163,16 @@ class ActionRegistry:
         if rec is None or not rec.valid:
             return f"Action '{name}' is not available."
         try:
-            return _call_handler(rec.handler, parameters, ctx or {}) or "Done."
+            handler = rec.handler
+            if handler is None and rec.loader is not None:
+                with self._load_lock:
+                    handler = rec.handler
+                    if handler is None:
+                        handler = rec.loader()
+                        rec.handler = handler
+            if not callable(handler):
+                return f"Action '{name}' is not available."
+            return _call_handler(handler, parameters, ctx or {}) or "Done."
         except Exception as e:
             self._logger(f"Action '{name}' crashed during run(): {e}")
             traceback.print_exc()
@@ -214,6 +227,118 @@ def _validate(module, filename: str) -> ActionRecord:
                         brief=_opt_text(tool.get("brief")))
 
 
+def _load_module(module_name: str, path: Path):
+    """Import *path* as *module_name*, reusing `sys.modules` when present."""
+    module = sys.modules.get(module_name)
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("could not build import spec")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def _load_lazy_handler(module_name: str, path: Path) -> Optional[Callable]:
+    module = _load_module(module_name, path)
+    tool = getattr(module, "TOOL", None)
+    handler = tool.get("handler") if isinstance(tool, dict) else None
+    if not callable(handler):
+        raise ValueError(f"{path.name}: TOOL['handler'] missing or not callable.")
+    return handler
+
+
+def _try_ast_record(path: Path, module_name: str) -> tuple[bool, Optional[ActionRecord]]:
+    """Extract a validated lazy ActionRecord from AST without importing the module.
+
+    Returns ``(handled, record)``. When ``handled`` is ``False``, the caller
+    falls back to full module import (e.g., for dynamic ``TOOL`` definitions).
+    """
+    try:
+        source = path.read_text(encoding="utf-8")
+    except Exception:
+        return False, None
+    if "TOOL" not in source:
+        return True, None
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return False, None
+
+    top_defs: set[str] = set()
+    tool_node: Optional[ast.AST] = None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_defs.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    top_defs.add(tgt.id)
+                    if tgt.id == "TOOL":
+                        tool_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            top_defs.add(node.target.id)
+            if node.target.id == "TOOL" and node.value is not None:
+                tool_node = node.value
+
+    if tool_node is None:
+        return True, None
+    if not isinstance(tool_node, ast.Dict):
+        return False, None
+
+    parsed: dict[str, object] = {}
+    handler_name: Optional[str] = None
+    for k_node, v_node in zip(tool_node.keys, tool_node.values):
+        if not isinstance(k_node, ast.Constant) or not isinstance(k_node.value, str):
+            return False, None
+        key = k_node.value
+        if key == "handler":
+            if not isinstance(v_node, ast.Name) or v_node.id not in top_defs:
+                return False, None
+            handler_name = v_node.id
+        else:
+            try:
+                parsed[key] = ast.literal_eval(v_node)
+            except Exception:
+                return False, None
+
+    name = parsed.get("name")
+    description = parsed.get("description")
+    parameters = parsed.get("parameters", _DEFAULT_PARAMS)
+    if (
+        handler_name is None
+        or not isinstance(name, str)
+        or not _NAME_RE.match(name)
+        or not isinstance(description, str)
+        or not description.strip()
+        or not isinstance(parameters, dict)
+        or parameters.get("type") != "OBJECT"
+    ):
+        return False, None
+
+    rec = ActionRecord(
+        name=name,
+        description=description.strip(),
+        parameters=parameters,
+        handler=None,
+        loader=lambda mn=module_name, p=path: _load_lazy_handler(mn, p),
+        file=path.name,
+        valid=True,
+        error="",
+        behavior=_opt_upper(parsed.get("behavior"), _BEHAVIORS),
+        scheduling=_opt_upper(parsed.get("scheduling"), _SCHEDULING),
+        tier=_opt_tier(parsed.get("tier")),
+        brief=_opt_text(parsed.get("brief")),
+    )
+    return True, rec
+
+
 def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
                      logger: Callable[[str], None] = print) -> ActionRegistry:
     """
@@ -235,24 +360,18 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
         try:
             module_name = f"actions.{path.stem}"
             # Reuse the already-imported module when present so handlers are the
-            # same objects the rest of the app holds.
-            module = sys.modules.get(module_name)
-            if module is None:
-                spec = importlib.util.spec_from_file_location(module_name, path)
-                if spec is None or spec.loader is None:
-                    raise ImportError("could not build import spec")
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except Exception:
-                    sys.modules.pop(module_name, None)
-                    raise
-
-            if getattr(module, "TOOL", None) is None:
-                continue   # not an action file — a helper/capture-only module
-
-            rec = _validate(module, path.name)
+            # same objects the rest of the app holds; otherwise extract TOOL via
+            # AST so startup avoids importing heavy action dependencies upfront.
+            rec: Optional[ActionRecord] = None
+            if module_name not in sys.modules:
+                handled, rec = _try_ast_record(path, module_name)
+                if handled and rec is None:
+                    continue
+            if rec is None:
+                module = _load_module(module_name, path)
+                if getattr(module, "TOOL", None) is None:
+                    continue   # not an action file — a helper/capture-only module
+                rec = _validate(module, path.name)
 
             if rec.valid and rec.name in reserved:
                 rec = ActionRecord(name=rec.name, file=path.name,

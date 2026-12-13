@@ -159,10 +159,10 @@ class _SysMetrics:
             procs = -1
 
         # GPU and temperature change slowly and are the most expensive probes
-        # (NVML / WMI) — refresh them every 3rd cycle (~6 s) instead of every
-        # cycle, reusing the previous reading in between.
+        # (NVML / WMI) — refresh them every 3rd cycle (~6 s), starting on the
+        # second cycle so pynvml/WMI imports never compete with window startup.
         self._slow_tick = (self._slow_tick + 1) % 3
-        refresh_slow = self._slow_tick == 1
+        refresh_slow = self._slow_tick == 2
         if refresh_slow:
             gpu = self._get_gpu()
             tmp = self._get_temp()
