@@ -288,7 +288,7 @@ def _try_ast_record(path: Path, module_name: str) -> tuple[bool, Optional[Action
                 tool_node = node.value
 
     if tool_node is None:
-        return True, None
+        return False, None
     if not isinstance(tool_node, ast.Dict):
         return False, None
 
