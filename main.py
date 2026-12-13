@@ -3787,7 +3787,7 @@ class JarvisLive:
                 items.append(prebuf.popleft())
             except IndexError:
                 break
-        if not items or self._is_asleep() or getattr(self, "_ptt_enabled", False):
+        if not items or self._is_asleep() or getattr(self, "_ptt_enabled", False) or getattr(self.ui, "muted", False):
             return 0
         # Only flush if the user actually spoke (above room noise floor).
         speech_idx = next((i for i, (_b, lv) in enumerate(items) if lv >= 0.04), None)
