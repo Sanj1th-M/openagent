@@ -350,9 +350,7 @@ def test_fast_voice_response_defaults_on_fresh_config(
     assert turn["end_sensitivity"] == "high"
 
     # Proactive audio keeps shorter turn tuning off unless explicitly opted in.
-    monkeypatch.setattr(
-        config_manager, "load_api_keys", lambda: {"proactive_audio": True}
-    )
+    monkeypatch.setattr(config_manager, "load_api_keys", lambda: {"proactive_audio": True})
     assert config_manager.get_turn_tuning()["enabled"] is False
 
     monkeypatch.setattr(
