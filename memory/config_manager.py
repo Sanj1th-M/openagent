@@ -291,9 +291,10 @@ def get_proactive_audio_enabled() -> bool:
     """Whether the model gets to decide an utterance was not aimed at it and
     stay quiet.
 
-    OFF by default so short greetings (like "hey") get an immediate reply
-    instead of being dismissed as background chatter. Set "proactive_audio":
-    true in config/api_keys.json to ignore unaddressed room speech.
+    OFF by default so short greetings like "hey" get an immediate reply
+    instead of being dismissed as background chatter. This also changes the
+    effective default for existing configs that omit the key; set
+    "proactive_audio": true in config/api_keys.json to restore the filter.
     """
     return bool(load_api_keys().get("proactive_audio", False))
 
