@@ -5112,6 +5112,8 @@ class JarvisLive:
         # Defer dashboard & background service attachment until after the first
         # Gemini Live session connects so fastapi/uvicorn/tasks never contend
         # with google.genai on Python's global import lock.
+        self._dashboard_ready_event = asyncio.Event()
+
         async def _start_dashboard() -> None:
             try:
                 def _build_dashboard():
@@ -5138,6 +5140,24 @@ class JarvisLive:
             except Exception as e:
                 print(f"[Dashboard] Disabled: {e}")
                 self._dashboard = None
+            finally:
+                self._dashboard_ready_event.set()
+
+        async def _relay_phone_audio_after_dashboard() -> None:
+            await self._dashboard_ready_event.wait()
+            if self._dashboard is not None:
+                await self._relay_phone_audio()
+
+        async def _start_fallback_schedules_after_services(tg: asyncio.TaskGroup) -> None:
+            services_task = getattr(self, "_services_task", None)
+            if services_task is not None:
+                try:
+                    await asyncio.shield(services_task)
+                except Exception:
+                    pass
+            if self._routines is None:
+                tg.create_task(self._run_background_monitor())
+                tg.create_task(self._run_proactive_mode())
 
         self._post_connect_started = False
         if "dashboard.server" in sys.modules:
@@ -5328,12 +5348,12 @@ class JarvisLive:
                         tg.create_task(self._receive_audio())
                         tg.create_task(self._play_audio())
                         tg.create_task(self._run_system_monitor())
-                        if self._routines is None:
-                            # Routines did not load: the fixed schedules they replaced.
-                            tg.create_task(self._run_background_monitor())
-                            tg.create_task(self._run_proactive_mode())
-                        if self._dashboard:
-                            tg.create_task(self._relay_phone_audio())
+                        # Wait for routine attachment before deciding whether the
+                        # legacy fixed schedules are needed.
+                        tg.create_task(_start_fallback_schedules_after_services(tg))
+                        # Dashboard creation is deferred; wait for it before starting
+                        # this session's phone-audio relay.
+                        tg.create_task(_relay_phone_audio_after_dashboard())
 
                         # Bring a local engine's speech model up before anybody
                         # speaks. Measured: without it the FIRST sentence waits 8.9
