@@ -269,9 +269,14 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+# 2048 samples @ 16 kHz mono int16 = 128 ms (4096 B) per callback — 2x buffer
+# headroom over 64 ms on Windows MME/DirectSound to prevent input overflows
+# during GC or UI spikes, while keeping speaker output latency at CHUNK_SIZE.
+MIC_BLOCKSIZE       = 2048
 # 600 × 2400 B (50 ms at 24 kHz 16-bit mono PCM) = 30 s max (~1.37 MiB)
 AUDIO_IN_QUEUE_MAXSIZE = 600
-# 200 × 2048 B (64 ms at 16 kHz 16-bit mono PCM) = 12.8 s max (~400 KiB)
+# Up to 200 queued mic frames (capped further by OUT_QUEUE_MAX_BYTES = 30 s).
+# At MIC_BLOCKSIZE=2048 (4096 B, 128 ms), 200 frames = 25.6 s max (~800 KiB).
 OUT_QUEUE_MAXSIZE = 200
 # Both dashboard browser capture paths emit 16 kHz mono PCM16: AudioWorklet
 # batches 1,024 samples (2,048 B), while the ScriptProcessor fallback emits
@@ -2969,11 +2974,38 @@ class JarvisLive:
 
         return out
 
+    @staticmethod
+    def _safe_tool_log_name(name: object) -> str:
+        text = str(name or "").strip()
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,63}", text):
+            return text
+        return "invalid_tool"
+
+    @staticmethod
+    def _tool_outcome_status(result: object) -> str:
+        text = str(result or "").strip()
+        low = text.lower()
+        if low.startswith("status=failed") or (
+            low.startswith("tool '") and " failed:" in low
+        ):
+            return "failed"
+        if low.startswith("status=unverified"):
+            return "unverified"
+        if low.startswith("status=started"):
+            return "started"
+        if low.startswith("unknown tool:"):
+            return "unknown"
+        return "ok"
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
+        safe_name = self._safe_tool_log_name(name)
 
         print(f"[JARVIS] 🔧 {name}  {args}")
+        rlog = getattr(self, "_rlog", None)
+        if rlog is not None:
+            rlog.info(f"Tool call started (name={safe_name})")
         _t_tool = time.monotonic()
         with self._lock_ctx("_speaking_lock"):
             self._active_tool_calls = getattr(self, "_active_tool_calls", 0) + 1
@@ -3261,7 +3293,14 @@ class JarvisLive:
         # How long the tool itself took. A long silence after a tool call is
         # either this number or the model's own time before and after it — and
         # without it the two look identical from the outside.
-        print(f"[JARVIS] 📤 {name} ({(time.monotonic() - _t_tool) * 1000:.0f} ms) "
+        _elapsed_ms = int((time.monotonic() - _t_tool) * 1000)
+        rlog = getattr(self, "_rlog", None)
+        if rlog is not None:
+            rlog.info(
+                f"Tool call finished (name={self._safe_tool_log_name(name)}, "
+                f"ms={_elapsed_ms}, status={self._tool_outcome_status(result)})"
+            )
+        print(f"[JARVIS] 📤 {name} ({_elapsed_ms} ms) "
               f"→ {str(result)[:80]}")
 
         # A tool that declared itself NON_BLOCKING also says when its answer may
@@ -3875,7 +3914,7 @@ class JarvisLive:
         return MicrophoneSupervisor(
             sample_rate=SEND_SAMPLE_RATE,
             channels=CHANNELS,
-            blocksize=CHUNK_SIZE,
+            blocksize=MIC_BLOCKSIZE,
             sd_getter=lambda: _sd(),
             input_device_getter=lambda: get_input_device(),
             device_resolver=lambda name, kind: audio_devices.resolve(name, kind),

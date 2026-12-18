@@ -521,7 +521,9 @@ class HoloAvatar:
         # relief into their neighbours and renders the face as a blank egg;
         # per-facet normals are exactly what makes the anatomy visible.
         fn = np.cross(verts[b] - verts[a], verts[c] - verts[a])
-        fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-9)
+        nrm = np.linalg.norm(fn, axis=1, keepdims=True)
+        np.maximum(nrm, 1e-9, out=nrm)
+        fn /= nrm
 
         # Point them outwards by agreeing with the vertex normals, which were
         # oriented at build time. Flipping on the sign of n_z instead would
@@ -567,12 +569,27 @@ class HoloAvatar:
         # Aliased fills: adjacent antialiased polygons leave hairline seams, and
         # the interior of a tiled surface has no silhouette worth smoothing —
         # the antialiased wireframe drawn afterwards covers the outline.
+        # Reuse one QPolygonF and skip redundant setBrush calls to cut per-frame
+        # Python allocations and GIL hold time during live audio capture.
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setPen(Qt.PenStyle.NoPen)
-        for q, sh in zip(tris, shade):
-            p.setBrush(lut[sh])
-            p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
-                                     QPointF(q[4], q[5])]))
+        poly = QPolygonF([QPointF(), QPointF(), QPointF()])
+        pt = QPointF()
+        prev_sh = -1
+        for (x0, y0, x1, y1, x2, y2), sh in zip(tris, shade):
+            if sh != prev_sh:
+                p.setBrush(lut[sh])
+                prev_sh = sh
+            pt.setX(x0)
+            pt.setY(y0)
+            poly.replace(0, pt)
+            pt.setX(x1)
+            pt.setY(y1)
+            poly.replace(1, pt)
+            pt.setX(x2)
+            pt.setY(y2)
+            poly.replace(2, pt)
+            p.drawConvexPolygon(poly)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     def _paint_wire(self, p: QPainter, xs, ys, norms, verts,
