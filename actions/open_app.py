@@ -390,7 +390,7 @@ def _is_standalone_web_app_window(spoken: str, titles: list[str]) -> bool:
         if not any(q in folded_title for q in queries):
             continue
         lowered_title = title.casefold()
-        if not any(suffix in lowered_title for suffix in _BROWSER_TAB_SUFFIXES):
+        if not any(lowered_title.endswith(suffix) for suffix in _BROWSER_TAB_SUFFIXES):
             return True
     return False
 
@@ -478,7 +478,24 @@ def open_app(parameters=None, response=None, player=None,
         # reporting failure. Typing the name into the Start Menu raises a
         # running Store app, and that is the path that ends up serving them.
         for candidate in existing[:8]:
-            if appidentity.focus(candidate):
+            target = candidate
+            if len(candidate.titles) > 1:
+                queries = appidentity.spelling_variants(spoken)
+                preferred = [
+                    t
+                    for t in candidate.titles
+                    if any(q in appidentity.fold(t) for q in queries)
+                    and not any(t.casefold().endswith(s) for s in _BROWSER_TAB_SUFFIXES)
+                ]
+                if preferred:
+                    target = appidentity.Match(
+                        pid=candidate.pid,
+                        name=candidate.name,
+                        score=candidate.score,
+                        is_self=candidate.is_self,
+                        titles=preferred,
+                    )
+            if appidentity.focus(target):
                 _log(player, f"{_get_asst_name(player)}: {candidate.label} brought to the front.")
                 return outcome.done(
                     "open_app", app=spoken, matched=candidate.label,

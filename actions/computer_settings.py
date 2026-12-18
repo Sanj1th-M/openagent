@@ -806,7 +806,7 @@ ACTION_MAP: dict[str, callable] = {
     "sleep_display":       sleep_display,
     "screen_off":          sleep_display,
     "pause_video":         pause_video,
-    "play_pause":          pause_video,
+    "play_pause":          media_play_pause,
     "close_app":           close_app,
     "close_window":        close_window,
     "full_screen":         full_screen,
@@ -922,6 +922,7 @@ _ALIASES = {
     "shutdown":        ("power off", "turn off the computer", "switch off the pc"),
     "restart":         ("reboot", "restart the pc"),
     "unmute":          ("sound on", "unmute"),
+    "media_play_pause": ("play pause", "pause music", "resume music", "toggle playback"),
     "media_next":      ("next song", "next track", "skip song"),
     "media_previous":  ("previous song", "previous track"),
 }

@@ -889,6 +889,66 @@ def _hwnds_for(pid: int) -> list[int]:
         return []
 
 
+def _window_title(hwnd: int) -> str:
+    """Return the visible window title for one Windows HWND, or empty string."""
+    if _OS != "Windows":
+        return ""
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value
+    except Exception:
+        return ""
+
+
+_TAB_SUFFIXES = (
+    " - google chrome",
+    " - chrome",
+    " - microsoft edge",
+    " - edge",
+    " - mozilla firefox",
+    " \u2014 mozilla firefox",
+    " - firefox",
+    " - brave",
+    " - opera",
+    " - vivaldi",
+    " - chromium",
+    " - safari",
+)
+
+
+def _rank_hwnds_by_titles(hwnds: list[int], titles: list[str]) -> list[int]:
+    """Order window handles so handles matching `titles` (standalone app first) lead."""
+    if len(hwnds) <= 1 or not titles:
+        return hwnds
+    wanted = [t.strip().casefold() for t in titles if t and t.strip()]
+    if not wanted:
+        return hwnds
+
+    def _score(item: tuple[int, int]) -> tuple[int, int]:
+        idx, hwnd = item
+        actual = _window_title(hwnd).strip().casefold()
+        if not actual:
+            return (0, -idx)
+        is_tab = any(actual.endswith(suffix) for suffix in _TAB_SUFFIXES)
+        standalone_bonus = 0 if is_tab else 10
+        best = standalone_bonus
+        for w in wanted:
+            if actual == w:
+                return (100 + standalone_bonus, -idx)
+            if w in actual or actual in w:
+                best = max(best, 50 + standalone_bonus)
+        return (best, -idx)
+
+    return [hwnd for _idx, hwnd in sorted(enumerate(hwnds), key=_score, reverse=True)]
+
+
 def focus(match: "Match") -> bool:
     """Bring an already-running application to the front. -> did it work.
 
@@ -911,6 +971,8 @@ def focus(match: "Match") -> bool:
         hwnds = _hwnds_for(match.pid)
         if not hwnds:
             return False
+        if len(hwnds) > 1 and match.titles:
+            hwnds = _rank_hwnds_by_titles(hwnds, match.titles)
         try:
             import ctypes
             from ctypes import wintypes

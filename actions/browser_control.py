@@ -11,6 +11,7 @@ import subprocess
 import threading
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Optional
 
 from core import appidentity, outcome
@@ -1175,6 +1176,20 @@ def _unknown_action(action: str) -> str:
         valid_actions=", ".join(_ACTIONS))
 
 
+def _is_youtube_music_url(url: str) -> bool:
+    """Return True only when url points strictly to the music.youtube.com host."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    return host == "music.youtube.com"
+
+
 def browser_control(
     parameters:    dict = None,
     response=None,
@@ -1215,6 +1230,21 @@ def browser_control(
     # opens here. The only exception: if an automation flow is already running,
     # navigation continues in that window (so multi-step tasks aren't split).
     if action in ("go_to", "search", "new_tab"):
+        if action in ("go_to", "new_tab") and not browser:
+            requested_url = params.get("url", "")
+            if _is_youtube_music_url(requested_url):
+                result = outcome.failed(
+                    "browser_control",
+                    "YouTube Music links must stay in the installed YouTube Music app, "
+                    "not the browser. Call youtube_music instead (action='liked', "
+                    "action='library', action='playlist' with query=<name>, or "
+                    "action='search' with query=<name>). Pass browser='<name>' only if "
+                    "the user explicitly asked to open it in a web browser.",
+                    url=requested_url,
+                )
+                _log(player, result)
+                return result
+
         if _registry.has(browser):
             sess = _registry.get(browser)
             try:
@@ -1331,6 +1361,10 @@ TOOL = {
         "browser first - doing both launches it twice, the second copy on a "
         "different profile with none of the user's sign-ins. 'Open Chrome and "
         "go to YouTube' or 'open youtube.com' is ONE call to this tool. "
+        "DO NOT use this tool for YouTube Music playback, search, Home, Library, "
+        "Liked Music, 'liked list', or playlists on music.youtube.com — always use "
+        "the youtube_music tool so it stays inside the installed YouTube Music app "
+        "window instead of opening a browser tab. "
         "DO NOT use this tool first when the user asks to open a desktop "
         "application or named service by name (e.g. 'open YouTube', 'open "
         "YouTube Music', 'open Spotify', 'open Instagram') - call open_app "
