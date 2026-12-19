@@ -44,16 +44,31 @@ def _delegate_wait_and_invoke(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(youtube_music, "_wait_and_invoke_uia_control", _once)
 
 
+def _delegate_wait_and_invoke_search_play(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make adaptive search-play waits call `_invoke_search_result_play_button` once."""
+
+    def _once(hwnd: int, query: str, timeout_s: float = 0.0) -> tuple[bool, str]:
+        del timeout_s
+        return youtube_music._invoke_search_result_play_button(hwnd, query)
+
+    monkeypatch.setattr(youtube_music, "_wait_and_invoke_search_play", _once)
+
+
 def _isolate_fallback_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate unit tests from real PowerShell/SMTC and COM UIA calls."""
     monkeypatch.setattr(_ytm_smtc, "available", lambda: False)
     monkeypatch.setattr(youtube_music, "_read_root_url_and_title", lambda _h: ("", ""))
     monkeypatch.setattr(youtube_music, "_wait_for_playlist_url", lambda _h, timeout_s=0.0: ("", ""))
+    monkeypatch.setattr(youtube_music, "_wait_for_search_url", lambda _h, timeout_s=0.0: ("", ""))
     monkeypatch.setattr(youtube_music, "_read_uia_shell_info", lambda _h: ("", None))
     monkeypatch.setattr(youtube_music, "_invoke_uia_control", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        youtube_music, "_invoke_search_result_play_button", lambda *_a, **_kw: (False, "")
+    )
     monkeypatch.setattr(youtube_music, "_poll_playback_state", lambda *_a, **_kw: ("", None))
     monkeypatch.setattr(youtube_music, "_poll_track_change", lambda *_a, **_kw: "")
     _delegate_wait_and_invoke(monkeypatch)
+    _delegate_wait_and_invoke_search_play(monkeypatch)
 
 
 def _assert_clean_ui_logs(player: _FakePlayer) -> None:
@@ -1207,3 +1222,302 @@ def test_transport_next_reports_verified_new_track(monkeypatch: pytest.MonkeyPat
     res = youtube_music.run({"action": "next"}, player=None)
     assert res.startswith("status=done ")
     assert 'track="New Song"' in res
+
+
+def test_is_search_url_strict_on_https_music_youtube_search() -> None:
+    assert (
+        youtube_music._is_search_url("https://music.youtube.com/search?q=Blinding+Lights") is True
+    )
+    assert youtube_music._is_search_url("https://MUSIC.YOUTUBE.COM./search/?q=abc") is True
+    assert youtube_music._is_search_url("https://music.youtube.com/") is False
+    assert youtube_music._is_search_url("https://music.youtube.com/playlist?list=LM") is False
+    assert youtube_music._is_search_url("https://music.youtube.com/watch?v=abc") is False
+    assert youtube_music._is_search_url("http://music.youtube.com/search?q=abc") is False
+    assert youtube_music._is_search_url("https://music.youtube.com.evil.com/search?q=abc") is False
+    assert youtube_music._is_search_url("") is False
+
+
+def test_rank_search_play_button_prefers_exact_and_rejects_bar_controls() -> None:
+    assert youtube_music._rank_search_play_button("Play", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Play all", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Play next", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Play later", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Play radio", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Play/Pause", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("Pause Blinding Lights", "Blinding Lights") == 0
+    assert youtube_music._rank_search_play_button("More options", "Blinding Lights") == 0
+
+    exact = youtube_music._rank_search_play_button("Play Blinding Lights", "Blinding Lights")
+    prefix = youtube_music._rank_search_play_button(
+        "Play Blinding Lights (Official Audio)", "Blinding Lights"
+    )
+    tokens = youtube_music._rank_search_play_button(
+        "Play The Weeknd - Blinding Lights", "Blinding Lights"
+    )
+    fallback = youtube_music._rank_search_play_button("Play Other Track", "Blinding Lights")
+    assert exact == 4
+    assert prefix == 3
+    assert tokens == 2
+    assert fallback == 1
+    assert exact > prefix > tokens > fallback > 0
+
+
+def test_play_song_clicks_result_verifies_smtc_and_reports_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    app_id = "music.youtube.com-5929F88E_vezhnr0wkvrcy!App"
+    player = _FakePlayer()
+    clicked: list[str] = []
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: "clip"))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_discover_ytm_app_id", lambda: app_id)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(
+        youtube_music,
+        "_wait_for_search_url",
+        lambda _h, timeout_s=0.0: (
+            "https://music.youtube.com/search?q=Blinding+Lights",
+            "Search | YouTube Music",
+        ),
+    )
+
+    def fake_click(_hwnd: int, query: str) -> tuple[bool, str]:
+        clicked.append(query)
+        return (True, "Blinding Lights")
+
+    monkeypatch.setattr(youtube_music, "_invoke_search_result_play_button", fake_click)
+    _delegate_wait_and_invoke_search_play(monkeypatch)
+    monkeypatch.setattr(_ytm_smtc, "available", lambda: True)
+    smtc_states = iter(
+        [
+            _ytm_smtc.SmtcState(found=True, status="paused", title="Old Song", artist="Old Artist"),
+            _ytm_smtc.SmtcState(found=True, status="changing", title="Blinding Lights"),
+            _ytm_smtc.SmtcState(
+                found=True, status="playing", title="Blinding Lights", artist="The Weeknd"
+            ),
+        ]
+    )
+    monkeypatch.setattr(_ytm_smtc, "get_state", lambda _id: next(smtc_states))
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    res = youtube_music.run({"action": "play_song", "query": "Blinding Lights"}, player=player)
+    assert res.startswith("status=done ")
+    assert "command=play_song" in res
+    assert "playing=true" in res
+    assert 'track="Blinding Lights"' in res
+    assert 'artist="The Weeknd"' in res
+    assert clicked == ["Blinding Lights"]
+    assert player.logs == ["JARVIS: Playing 'Blinding Lights by The Weeknd'."]
+    _assert_clean_ui_logs(player)
+
+
+def test_play_song_does_not_falsely_confirm_previous_playing_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    app_id = "music.youtube.com-5929F88E_vezhnr0wkvrcy!App"
+    player = _FakePlayer()
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: ""))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_discover_ytm_app_id", lambda: app_id)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(
+        youtube_music,
+        "_wait_for_search_url",
+        lambda _h, timeout_s=0.0: ("https://music.youtube.com/search?q=New+Song", "Search"),
+    )
+    monkeypatch.setattr(
+        youtube_music, "_invoke_search_result_play_button", lambda _h, _q: (True, "New Song")
+    )
+    _delegate_wait_and_invoke_search_play(monkeypatch)
+    monkeypatch.setattr(_ytm_smtc, "available", lambda: True)
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    # Simulate monotonic clock advancing past timeout quickly so the test stays instant.
+    ticks = iter([0.0, 0.5, 5.0, 5.1, 5.2, 10.0])
+    monkeypatch.setattr(youtube_music.time, "monotonic", lambda: next(ticks, 99.0))
+    monkeypatch.setattr(
+        _ytm_smtc,
+        "get_state",
+        lambda _id: _ytm_smtc.SmtcState(
+            found=True, status="playing", title="Old Song", artist="Old Artist"
+        ),
+    )
+
+    stuck = youtube_music.run({"action": "play_song", "query": "New Song"}, player=player)
+    assert stuck.startswith("status=unverified ")
+    assert "playing=false" in stuck
+    assert "track did not switch" in stuck
+    _assert_clean_ui_logs(player)
+
+    # When SMTC switches to the new song, play_song confirms done with the new track.
+    switch_states = iter(
+        [
+            _ytm_smtc.SmtcState(
+                found=True, status="playing", title="Old Song", artist="Old Artist"
+            ),
+            _ytm_smtc.SmtcState(
+                found=True, status="playing", title="Old Song", artist="Old Artist"
+            ),
+            _ytm_smtc.SmtcState(
+                found=True, status="playing", title="New Song", artist="New Artist"
+            ),
+        ]
+    )
+    ticks2 = iter([0.0, 0.1, 0.2, 0.3])
+    monkeypatch.setattr(youtube_music.time, "monotonic", lambda: next(ticks2, 0.4))
+    monkeypatch.setattr(_ytm_smtc, "get_state", lambda _id: next(switch_states))
+
+    ok = youtube_music.run({"action": "play_song", "query": "New Song"}, player=player)
+    assert ok.startswith("status=done ")
+    assert "playing=true" in ok
+    assert 'track="New Song"' in ok
+    assert 'artist="New Artist"' in ok
+    assert player.logs[-1] == "JARVIS: Playing 'New Song by New Artist'."
+
+
+def test_play_song_aborts_before_clicking_when_search_url_not_reached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    invoked = MagicMock(return_value=(True, "Wrong Track"))
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: ""))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(youtube_music, "_invoke_search_result_play_button", invoked)
+    _delegate_wait_and_invoke_search_play(monkeypatch)
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    for bad_url in (
+        "https://music.youtube.com/playlist?list=LM",
+        "https://music.youtube.com.evil.com/search?q=Song",
+    ):
+        monkeypatch.setattr(
+            youtube_music, "_wait_for_search_url", lambda _h, timeout_s=0.0, u=bad_url: (u, "")
+        )
+        res = youtube_music.run({"action": "play_song", "query": "Song"}, player=None)
+        assert res.startswith("status=unverified ")
+        assert "playing=false" in res
+        assert "search results page url" in res.lower()
+    invoked.assert_not_called()
+
+
+def test_play_song_buffering_and_paused_return_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    app_id = "music.youtube.com-5929F88E_vezhnr0wkvrcy!App"
+    player = _FakePlayer()
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: ""))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_discover_ytm_app_id", lambda: app_id)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(
+        youtube_music,
+        "_wait_for_search_url",
+        lambda _h, timeout_s=0.0: ("https://music.youtube.com/search?q=Song", "Search"),
+    )
+    monkeypatch.setattr(
+        youtube_music, "_invoke_search_result_play_button", lambda _h, _q: (True, "Song")
+    )
+    _delegate_wait_and_invoke_search_play(monkeypatch)
+    monkeypatch.setattr(_ytm_smtc, "available", lambda: True)
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    for status, expected_word in (("changing", "buffering"), ("paused", "did not start")):
+        monkeypatch.setattr(
+            _ytm_smtc, "get_state", lambda _id, s=status: _ytm_smtc.SmtcState(found=True, status=s)
+        )
+        ticks = iter([0.0, 10.0])
+        monkeypatch.setattr(youtube_music.time, "monotonic", lambda: next(ticks, 10.0))
+        res = youtube_music.run({"action": "play_song", "query": "Song"}, player=player)
+        assert res.startswith("status=unverified ")
+        assert "playing=false" in res
+        assert expected_word in res
+    _assert_clean_ui_logs(player)
+
+
+def test_play_song_uia_fallback_verifies_when_smtc_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    player = _FakePlayer()
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: ""))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(
+        youtube_music,
+        "_wait_for_search_url",
+        lambda _h, timeout_s=0.0: ("https://music.youtube.com/search?q=New+Song", "Search"),
+    )
+    monkeypatch.setattr(
+        youtube_music, "_invoke_search_result_play_button", lambda _h, _q: (True, "New Song")
+    )
+    _delegate_wait_and_invoke_search_play(monkeypatch)
+    uia_states = iter([("Old Song", True), ("Old Song", True), ("New Song", True)])
+    monkeypatch.setattr(youtube_music, "_read_uia_shell_info", lambda _h: next(uia_states))
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    res = youtube_music.run({"action": "play_song", "query": "New Song"}, player=player)
+    assert res.startswith("status=done ")
+    assert "playing=true" in res
+    assert 'track="New Song"' in res
+    assert player.logs == ["JARVIS: Playing 'New Song'."]
+    _assert_clean_ui_logs(player)
+
+
+def test_search_without_for_play_does_not_click_play(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    wait_url = MagicMock(return_value=("https://music.youtube.com/search?q=Starboy", "Search"))
+    click_play = MagicMock(return_value=(True, "Starboy"))
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "_PYPERCLIP", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", MagicMock())
+    monkeypatch.setattr(youtube_music, "pyperclip", MagicMock(paste=lambda: ""))
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(youtube_music, "_wait_for_search_url", wait_url)
+    monkeypatch.setattr(youtube_music, "_invoke_search_result_play_button", click_play)
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    res = youtube_music.run({"action": "search", "query": "Starboy"}, player=None)
+    assert res.startswith("status=done ")
+    assert "command=search" in res
+    wait_url.assert_not_called()
+    click_play.assert_not_called()

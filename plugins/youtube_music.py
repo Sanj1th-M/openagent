@@ -81,6 +81,7 @@ _LAUNCH_POLL_S = 0.25
 _KEY_SETTLE_S = 0.08
 _PASTE_SETTLE_S = 0.15
 _SEARCH_OPEN_WAIT_S = 0.25
+_SEARCH_LOAD_TIMEOUT_S = 3.0
 _LIBRARY_LOAD_TIMEOUT_S = 1.5
 _PLAYLIST_LOAD_TIMEOUT_S = 1.5
 _FIND_OPEN_WAIT_S = 0.20
@@ -92,6 +93,23 @@ _ADAPTIVE_POLL_S = 0.10
 _VERIFY_POLL_S = 0.15
 _APP_READY_WAIT_S = 1.5
 _CHORD_WAIT_S = 0.12
+
+# Generic or queue-management button names that must not be mistaken for a
+# search-result track Play button (bare "Play" hits the bottom mini-player).
+_EXCLUDED_PLAY_LABELS = frozenset(
+    {
+        "play",
+        "play all",
+        "play next",
+        "play later",
+        "play radio",
+        "play/pause",
+        "play pause",
+        "play previous",
+        "play queue",
+    }
+)
+_QUERY_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _ACTION_ALIASES: dict[str, str] = {
     "play_pause": "play_pause",
@@ -354,6 +372,46 @@ def _is_playlist_url(url: str) -> bool:
     return path.rstrip("/") == "/playlist" and bool(qs.get("list"))
 
 
+def _is_search_url(url: str) -> bool:
+    parsed = _parse_ytm_url(url)
+    if parsed is None:
+        return False
+    path, _qs = parsed
+    return path.rstrip("/") == "/search"
+
+
+def _rank_search_play_button(name: str, query: str) -> int:
+    """Score a UIA button name on a YTM search page (0 = reject, higher = better)."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return 0
+    low = cleaned.casefold()
+    if low in _EXCLUDED_PLAY_LABELS or low.startswith("pause "):
+        return 0
+    if not low.startswith("play "):
+        return 0
+    label = cleaned[5:].strip()
+    if not label:
+        return 0
+    query_fold = (query or "").strip().casefold()
+    if not query_fold:
+        return 1
+    label_fold = label.casefold()
+    if label_fold == query_fold:
+        return 4
+    if (
+        label_fold.startswith(f"{query_fold} ")
+        or label_fold.startswith(f"{query_fold}(")
+        or label_fold.startswith(f"{query_fold}-")
+    ):
+        return 3
+    query_tokens = set(_QUERY_TOKEN_RE.findall(query_fold))
+    label_tokens = set(_QUERY_TOKEN_RE.findall(label_fold))
+    if query_tokens and query_tokens.issubset(label_tokens):
+        return 2
+    return 1
+
+
 def _wake_chromium_uia(hwnd: int) -> None:
     """Ask a running Chromium/Edge PWA window to expose its accessibility tree (bounded)."""
     if _OS != "Windows" or not hwnd:
@@ -596,6 +654,90 @@ def _wait_for_playlist_url(
         time.sleep(_ADAPTIVE_POLL_S)
         url, title = _read_root_url_and_title(hwnd)
     return (url, title)
+
+
+def _wait_for_search_url(hwnd: int, timeout_s: float = _SEARCH_LOAD_TIMEOUT_S) -> tuple[str, str]:
+    """Poll `RootWebArea` until URL moves to `/search` or timeout expires."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    url, title = _read_root_url_and_title(hwnd)
+    while not _is_search_url(url) and time.monotonic() < deadline:
+        time.sleep(_ADAPTIVE_POLL_S)
+        url, title = _read_root_url_and_title(hwnd)
+    return (url, title)
+
+
+def _invoke_search_result_play_button(hwnd: int, query: str) -> tuple[bool, str]:
+    """Invoke the best-matching track Play button inside the Document on YTM search."""
+    if _OS != "Windows" or not hwnd:
+        return (False, "")
+    try:
+        import comtypes.client
+
+        with _com_initialized():
+            mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=mod.IUIAutomation,
+            )
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return (False, "")
+
+            doc_cond = uia.CreatePropertyCondition(
+                mod.UIA_ControlTypePropertyId, mod.UIA_DocumentControlTypeId
+            )
+            doc = root.FindFirst(4, doc_cond)
+            if not doc:
+                _wake_chromium_uia(hwnd)
+                doc = root.FindFirst(4, doc_cond)
+            if not doc:
+                return (False, "")
+
+            btn_cond = uia.CreatePropertyCondition(
+                mod.UIA_ControlTypePropertyId, mod.UIA_ButtonControlTypeId
+            )
+            arr = doc.FindAll(4, btn_cond)
+            best_item = None
+            best_rank = 0
+            best_label = ""
+            for i in range(min(arr.Length, 400)):
+                item = arr.GetElement(i)
+                name = (item.CurrentName or "").strip()
+                rank = _rank_search_play_button(name, query)
+                if rank > best_rank:
+                    best_rank = rank
+                    best_item = item
+                    best_label = name[5:].strip()
+                    if rank == 4:
+                        break
+
+            if best_item is None:
+                return (False, "")
+
+            pattern_obj = best_item.GetCurrentPattern(mod.UIA_InvokePatternId)
+            if pattern_obj is None:
+                return (False, "")
+            invoker = pattern_obj.QueryInterface(mod.IUIAutomationInvokePattern)
+            invoker.Invoke()
+            return (True, _sanitize_query(best_label))
+    except Exception:
+        return (False, "")
+
+
+def _wait_and_invoke_search_play(
+    hwnd: int,
+    query: str,
+    timeout_s: float = _SEARCH_LOAD_TIMEOUT_S,
+) -> tuple[bool, str]:
+    """Adaptively wait for search results to expose a track Play button and invoke it."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        clicked, label = _invoke_search_result_play_button(hwnd, query)
+        if clicked:
+            return (True, label)
+        if time.monotonic() >= deadline:
+            return (False, "")
+        time.sleep(_ADAPTIVE_POLL_S)
 
 
 def _poll_smtc_status(
@@ -1461,6 +1603,124 @@ def _run_nav(action: str) -> tuple[str, str]:
     )
 
 
+def _poll_smtc_for_search(
+    app_id: str,
+    *,
+    need_track_change: bool,
+    prev_title: str,
+    timeout_s: float = _PLAY_VERIFY_TIMEOUT_S,
+) -> _ytm_smtc.SmtcState | None:
+    """Poll SMTC until searched playback starts (and switches tracks if previously playing)."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    prev_fold = (prev_title or "").strip().casefold()
+    st = _ytm_smtc.get_state(app_id)
+    while st is not None and st.found and time.monotonic() < deadline:
+        if st.status == "playing":
+            cur_fold = (st.title or "").strip().casefold()
+            if not need_track_change or (cur_fold and cur_fold != prev_fold):
+                return st
+        time.sleep(_VERIFY_POLL_S)
+        st = _ytm_smtc.get_state(app_id)
+    return st
+
+
+def _verify_search_playback(
+    win: YtmWindow,
+    app_id: str,
+    query: str,
+    *,
+    prev_status: str = "",
+    prev_title: str = "",
+    prev_playing: bool | None = None,
+    prev_uia_track: str = "",
+) -> tuple[str, str]:
+    """Verify searched-song playback strictly via SMTC (preferred) or UIA shell fallback."""
+    if app_id and _ytm_smtc.available():
+        need_track_change = prev_status == "playing" and bool(prev_title.strip())
+        st = _poll_smtc_for_search(
+            app_id,
+            need_track_change=need_track_change,
+            prev_title=prev_title,
+            timeout_s=_PLAY_VERIFY_TIMEOUT_S,
+        )
+        if st is not None and st.found:
+            cur_fold = (st.title or "").strip().casefold()
+            prev_fold = prev_title.strip().casefold()
+            switched = (not need_track_change) or (bool(cur_fold) and cur_fold != prev_fold)
+            if st.status == "playing" and switched:
+                label = _format_track(st.title, st.artist)
+                ui = f"Playing '{label}'." if label else f"Playing '{query}' in YouTube Music."
+                return (
+                    ui,
+                    outcome.done(
+                        "youtube_music",
+                        command="play_song",
+                        query=query,
+                        playing=True,
+                        track=st.title or None,
+                        artist=st.artist or None,
+                    ),
+                )
+            if st.status == "changing":
+                reason = "track is still buffering"
+            elif need_track_change and st.status == "playing":
+                reason = "clicked play but track did not switch"
+            else:
+                reason = "search result clicked but audio did not start"
+            return (
+                f"Searched for '{query}' and clicked Play ({reason}).",
+                outcome.unverified(
+                    "youtube_music",
+                    reason,
+                    command="play_song",
+                    query=query,
+                    playing=False,
+                ),
+            )
+
+    need_uia_change = prev_playing is True and bool(prev_uia_track.strip())
+    prev_uia_fold = prev_uia_track.strip().casefold()
+    deadline = time.monotonic() + _PLAY_VERIFY_TIMEOUT_S
+    track_after, state_after = _read_uia_shell_info(win.hwnd)
+    while time.monotonic() < deadline:
+        cur_fold = (track_after or "").strip().casefold()
+        switched = (not need_uia_change) or (bool(cur_fold) and cur_fold != prev_uia_fold)
+        if state_after is True and switched:
+            break
+        time.sleep(_VERIFY_POLL_S)
+        track_after, state_after = _read_uia_shell_info(win.hwnd)
+
+    cur_fold = (track_after or "").strip().casefold()
+    switched = (not need_uia_change) or (bool(cur_fold) and cur_fold != prev_uia_fold)
+    if state_after is True and switched:
+        ui = f"Playing '{track_after}'." if track_after else f"Playing '{query}' in YouTube Music."
+        return (
+            ui,
+            outcome.done(
+                "youtube_music",
+                command="play_song",
+                query=query,
+                playing=True,
+                track=track_after or None,
+            ),
+        )
+    reason = (
+        "clicked play but track did not switch"
+        if need_uia_change and state_after is True
+        else "search result clicked but audio did not start"
+    )
+    return (
+        f"Searched for '{query}' and clicked Play ({reason}).",
+        outcome.unverified(
+            "youtube_music",
+            reason,
+            command="play_song",
+            query=query,
+            playing=False,
+        ),
+    )
+
+
 def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) -> tuple[str, str]:
     """Search inside the existing YouTube Music app window (or launch app if closed)."""
     if not _PYAUTOGUI:
@@ -1489,6 +1749,22 @@ def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) ->
             outcome.failed("youtube_music", "window lost focus"),
         )
 
+    app_id = ""
+    prev_status = ""
+    prev_title = ""
+    prev_playing: bool | None = None
+    prev_uia_track = ""
+    if for_play:
+        if _ytm_smtc.available():
+            app_id = _discover_ytm_app_id()
+            if app_id:
+                prev_state = _ytm_smtc.get_state(app_id)
+                if prev_state is not None and prev_state.found:
+                    prev_status = prev_state.status
+                    prev_title = prev_state.title
+        else:
+            prev_uia_track, prev_playing = _read_uia_shell_info(win.hwnd)
+
     saved, saved_text = _save_clipboard()
     try:
         pyautogui.press("/")
@@ -1514,15 +1790,40 @@ def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) ->
             outcome.done("youtube_music", command="search_playlist", query=query),
         )
     if for_play:
-        return (
-            f"{prefix} for '{query}' in YouTube Music (results ready).",
-            outcome.unverified(
-                "youtube_music",
-                "search results opened; playback not started",
-                command="play_song",
-                query=query,
-                playing=False,
-            ),
+        search_url, _search_title = _wait_for_search_url(win.hwnd, timeout_s=_SEARCH_LOAD_TIMEOUT_S)
+        if not _is_search_url(search_url):
+            return (
+                f"{prefix} for '{query}' in YouTube Music, but could not confirm the search results page.",
+                outcome.unverified(
+                    "youtube_music",
+                    "search results page URL could not be confirmed",
+                    command="play_song",
+                    query=query,
+                    playing=False,
+                ),
+            )
+        clicked, _clicked_label = _wait_and_invoke_search_play(
+            win.hwnd, query, timeout_s=_SEARCH_LOAD_TIMEOUT_S
+        )
+        if not clicked:
+            return (
+                f"{prefix} for '{query}' in YouTube Music, but could not press Play automatically.",
+                outcome.unverified(
+                    "youtube_music",
+                    "play button not found on search results",
+                    command="play_song",
+                    query=query,
+                    playing=False,
+                ),
+            )
+        return _verify_search_playback(
+            win,
+            app_id,
+            query,
+            prev_status=prev_status,
+            prev_title=prev_title,
+            prev_playing=prev_playing,
+            prev_uia_track=prev_uia_track,
         )
     return (
         f"{prefix} for '{query}' in YouTube Music.",
