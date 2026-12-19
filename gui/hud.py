@@ -336,11 +336,11 @@ class HudCanvas(QWidget):
         # a rate that changes with state jumps the rings the instant JARVIS
         # starts talking. Same lesson the head's sway taught.
         self._core_phase += min(0.10, max(0.0, dt))
-        self._paint_tick = (self._paint_tick + 1) % 15
+        self._paint_tick = (self._paint_tick + 1) % 30
 
         # Skip heavy 3D mesh stepping during INITIALISING except on paint ticks
         # (~4 Hz) so startup threads get the Python GIL immediately.
-        if self.state == "INITIALISING" and self._paint_tick != 0:
+        if self.state == "INITIALISING" and (self._paint_tick % 15) != 0:
             self._blink_tick = (self._blink_tick + 1) % 38
             return
 
@@ -389,17 +389,24 @@ class HudCanvas(QWidget):
             _blinked = False
 
         # Repaint throttling — advancing the animation state above is cheap at
-        # 60 Hz, but the paint is heavy. While INITIALISING, drop to ~4 Hz so
-        # the CPU 3D mesh render does not starve startup threads for the GIL.
-        # Active (speaking, audio, thinking) runs at ~30 Hz; idle drops to ~20 Hz.
+        # 60 Hz, but the software 3D paint is heavy and holds the Python GIL.
+        # Avoid bumping to peak FPS simply because mic amp > 0.02 while listening,
+        # which starved PortAudio's real-time mic callback during speech:
+        #   INITIALISING              -> ~4 Hz  (1/15)
+        #   speaking / thinking       -> ~20 Hz (1/3)
+        #   LISTENING with mic audio  -> ~12 Hz (1/5)
+        #   idle (silent / sleeping)  -> ~10 Hz (1/6)
         if self.state == "INITIALISING":
-            if self._paint_tick == 0 and self._on_screen():
+            if (self._paint_tick % 15) == 0 and self._on_screen():
                 self.update()
             return
-        active = (self.speaking or amp > 0.02
-                  or self.state in ("THINKING", "PROCESSING"))
-        if _blinked or (self._paint_tick % 2 == 0 if active
-                        else self._paint_tick % 3 == 0):
+        if self.speaking or self.state in ("THINKING", "PROCESSING"):
+            stride = 3
+        elif amp > 0.02:
+            stride = 5
+        else:
+            stride = 6
+        if _blinked or (self._paint_tick % stride == 0):
             # Nothing is on screen when the window is hidden or minimised, so
             # rendering the avatar into it is pure waste — and this app is meant
             # to sit running all day. The animation state above keeps stepping,
@@ -678,20 +685,38 @@ class HudCanvas(QWidget):
         amp = self._amp_disp
         mid = (N - 1) / 2.0
         wx0 = cx - span / 2
+        bg_c = qcol(C.BG)
+        bg_r, bg_g, bg_b = bg_c.red(), bg_c.green(), bg_c.blue()
+        muted_c = qcol(C.MUTED_C)
+        base_c = col if amp > 0.05 else qcol(C.PRI)
+        base_r, base_g, base_b = base_c.red(), base_c.green(), base_c.blue()
         for i in range(N):
             if self.muted:
-                hgt, c = 1.5, qcol(C.MUTED_C)
+                hgt, c = 1.5, muted_c
+                c_refl = QColor(
+                    int(bg_r + (muted_c.red() - bg_r) * 0.30),
+                    int(bg_g + (muted_c.green() - bg_g) * 0.30),
+                    int(bg_b + (muted_c.blue() - bg_b) * 0.30),
+                )
             else:
                 env = (1.0 - abs(i - mid) / mid) ** 0.7      # centre-weighted hump
                 shimmer = 0.55 + 0.45 * math.sin(self._tick * 0.18 + i * 0.7)
                 idle = 2.0 + 1.5 * math.sin(self._tick * 0.09 + i * 0.6)
                 hgt = max(1.5, min(24.0, idle + amp * 22.0 * env * shimmer))
-                c = (blend(col, 0.35 + 0.65 * env) if amp > 0.05
-                     else blend(C.PRI, 0.28 + 0.2 * env))
+                k = (0.35 + 0.65 * env) if amp > 0.05 else (0.28 + 0.2 * env)
+                cr = int(bg_r + (base_r - bg_r) * k)
+                cg = int(bg_g + (base_g - bg_g) * k)
+                cb = int(bg_b + (base_b - bg_b) * k)
+                c = QColor(cr, cg, cb)
+                c_refl = QColor(
+                    int(bg_r + (cr - bg_r) * 0.30),
+                    int(bg_g + (cg - bg_g) * 0.30),
+                    int(bg_b + (cb - bg_b) * 0.30),
+                )
             x = wx0 + i * bw
             w = max(1.5, bw - 2.0)
             p.fillRect(QRectF(x, wy - hgt, w, hgt), c)
-            p.fillRect(QRectF(x, wy + 1.5, w, hgt * 0.45), blend(c, 0.30))
+            p.fillRect(QRectF(x, wy + 1.5, w, hgt * 0.45), c_refl)
 
         if self.screen_sharing and W > 240:
             badge_w, badge_h = 148.0, 22.0

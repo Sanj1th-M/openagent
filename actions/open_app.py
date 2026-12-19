@@ -390,7 +390,7 @@ def _is_standalone_web_app_window(spoken: str, titles: list[str]) -> bool:
         if not any(q in folded_title for q in queries):
             continue
         lowered_title = title.casefold()
-        if not any(suffix in lowered_title for suffix in _BROWSER_TAB_SUFFIXES):
+        if not any(lowered_title.endswith(suffix) for suffix in _BROWSER_TAB_SUFFIXES):
             return True
     return False
 
@@ -478,7 +478,25 @@ def open_app(parameters=None, response=None, player=None,
         # reporting failure. Typing the name into the Start Menu raises a
         # running Store app, and that is the path that ends up serving them.
         for candidate in existing[:8]:
-            if appidentity.focus(candidate):
+            target = candidate
+            if len(candidate.titles) > 1:
+                queries = appidentity.spelling_variants(spoken)
+                preferred = [
+                    t
+                    for t in candidate.titles
+                    if any(q in appidentity.fold(t) for q in queries)
+                    and not any(t.casefold().endswith(s) for s in _BROWSER_TAB_SUFFIXES)
+                ]
+                if preferred:
+                    target = appidentity.Match(
+                        pid=candidate.pid,
+                        name=candidate.name,
+                        score=candidate.score,
+                        is_self=candidate.is_self,
+                        titles=preferred,
+                        prefer_titles=True,
+                    )
+            if appidentity.focus(target):
                 _log(player, f"{_get_asst_name(player)}: {candidate.label} brought to the front.")
                 return outcome.done(
                     "open_app", app=spoken, matched=candidate.label,
@@ -528,15 +546,17 @@ TOOL = {
         "alone. Calling open_app for the browser first and browser_control "
         "after it launches the browser TWICE, the second copy on a different "
         "profile, which is what puts a 'Who's using Chrome?' picker on the "
-        "screen. For any named app or service ('open YouTube', 'open YouTube "
-        "Music', 'open Spotify', 'open Instagram'), call this tool FIRST to "
-        "search for and open the installed desktop app in the foreground."
+        "screen. On Windows, use the youtube_music tool (not open_app) to open "
+        "or control YouTube Music so it stays in the standalone desktop app. "
+        "For other named apps or services ('open YouTube', 'open Spotify', "
+        "'open Instagram'), call this tool FIRST to search for and open the "
+        "installed desktop app in the foreground."
     ),
     "brief": (
         "Opens an installed desktop application in the foreground by name "
-        "(including YouTube, YouTube Music, Spotify, etc.). Use before "
-        "browser_control unless the user explicitly asks for a browser or URL; "
-        "only fall back to browser_control after desktop launch fails."
+        "(e.g., YouTube, Spotify; on Windows use youtube_music for YouTube Music). "
+        "Use before browser_control unless the user explicitly asks for a browser "
+        "or URL; only fall back to browser_control after desktop launch fails."
     ),
     "tier": "core",
     "parameters": {
