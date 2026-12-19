@@ -996,7 +996,7 @@ def test_browser_control_description_routes_youtube_music_to_plugin() -> None:
                 for key, val in zip(node.value.keys, node.value.values):
                     if isinstance(key, ast.Constant) and key.value == "description":
                         desc = str(ast.literal_eval(val))
-    assert "music.youtube.com" in desc
+    assert "music.youtube.com" in desc.split()
     assert "youtube_music tool" in desc
     assert "Liked Music" in desc
 
