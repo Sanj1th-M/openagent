@@ -34,7 +34,10 @@ def test_tool_descriptions_prioritize_open_app_over_browser_and_web_search() -> 
     search_desc = str(web_search.TOOL["description"])
     brief = str(open_app.TOOL.get("brief") or "")
 
-    assert "open YouTube Music" in open_desc
+    assert "youtube_music" in open_desc
+    assert "open YouTube" in open_desc
+    assert "open Spotify" in open_desc
+    assert "youtube_music" in browser_desc
     assert "'open YouTube', 'search the web' are all browser_control" not in open_desc
     assert open_app.TOOL.get("tier") == "core"
     assert brief

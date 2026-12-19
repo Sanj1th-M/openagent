@@ -69,6 +69,24 @@ _BROWSER_TAB_SUFFIXES = (
     " - safari",
 )
 
+# Standalone host process names allowed when UIA URL is temporarily unreadable.
+_YTM_HOST_PROCESS_NAMES = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "chromium.exe",
+        "msedge_proxy.exe",
+        "youtube music.exe",
+        "applicationframehost.exe",
+    }
+)
+_TEXT_CLIPBOARD_FORMATS = frozenset(
+    {1, 7, 13, 16}
+)  # CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE
+
 # Strict allowlist for Windows StartApps AppID passed to shell:AppsFolder\<id>.
 _APP_ID_RE = re.compile(r"^[A-Za-z0-9._!-]{1,200}$")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -82,6 +100,7 @@ _KEY_SETTLE_S = 0.08
 _PASTE_SETTLE_S = 0.15
 _SEARCH_OPEN_WAIT_S = 0.25
 _SEARCH_LOAD_TIMEOUT_S = 3.0
+_NAV_LOAD_TIMEOUT_S = 1.5
 _LIBRARY_LOAD_TIMEOUT_S = 1.5
 _PLAYLIST_LOAD_TIMEOUT_S = 1.5
 _FIND_OPEN_WAIT_S = 0.20
@@ -181,14 +200,6 @@ _SMTC_CMD_MAP: dict[str, str] = {
     "previous": "previous",
     "stop": "stop",
 }
-_MEDIA_KEY_FALLBACK: dict[str, str] = {
-    "play_pause": "playpause",
-    "play": "playpause",
-    "pause": "playpause",
-    "next": "nexttrack",
-    "previous": "prevtrack",
-    "stop": "stop",
-}
 
 PLUGIN = {
     "name": "youtube_music",
@@ -269,6 +280,25 @@ def _sanitize_query(raw: object) -> str:
     return cleaned
 
 
+def _media_outcome(
+    status_line: str,
+    *,
+    track: str = "",
+    artist: str = "",
+) -> str:
+    """Keep `status=` first and wrap externally authored track/artist metadata as untrusted."""
+    t = (track or "").strip()
+    a = (artist or "").strip()
+    if not t and not a:
+        return status_line
+    parts: list[str] = []
+    if t:
+        parts.append(f"track={outcome._render(t)}")
+    if a:
+        parts.append(f"artist={outcome._render(a)}")
+    return f"{status_line}\n{outcome.untrusted('youtube_music', ' '.join(parts))}"
+
+
 def _format_track(title: str, artist: str) -> str:
     t = (title or "").strip()
     a = (artist or "").strip()
@@ -283,9 +313,14 @@ def _is_ytm_app_window_title(title: str) -> bool:
     if not stripped:
         return False
     lowered = stripped.casefold()
-    if "youtube music" not in lowered:
+    if any(lowered.endswith(suffix) for suffix in _BROWSER_TAB_SUFFIXES):
         return False
-    return not any(lowered.endswith(suffix) for suffix in _BROWSER_TAB_SUFFIXES)
+    if lowered == "youtube music":
+        return True
+    seps = (" | ", " - ", " \u2013 ", " \u2014 ")
+    if any(lowered.endswith(f"{sep}youtube music") for sep in seps):
+        return True
+    return any(lowered.startswith(f"youtube music{sep}") for sep in seps)
 
 
 _UIA_STATUS_SUFFIX_RE = re.compile(
@@ -353,7 +388,7 @@ def _is_on_target_playlist_url(
     if parsed is None:
         return False
     path, qs = parsed
-    if path.rstrip("/") != "/playlist":
+    if path.rstrip("/") != "/playlist" or not qs.get("list"):
         return False
     if is_liked:
         return qs.get("list") == ["LM"]
@@ -361,7 +396,12 @@ def _is_on_target_playlist_url(
     target_fold = target_name.strip().casefold()
     if not page_label or not target_fold:
         return False
-    return page_label == target_fold or page_label.startswith(f"{target_fold} ")
+    if page_label == target_fold:
+        return True
+    if page_label.startswith(f"{target_fold} "):
+        suffix = page_label[len(target_fold) :]
+        return not any(ch.isalnum() for ch in suffix)
+    return False
 
 
 def _is_playlist_url(url: str) -> bool:
@@ -378,6 +418,33 @@ def _is_search_url(url: str) -> bool:
         return False
     path, _qs = parsed
     return path.rstrip("/") == "/search"
+
+
+def _is_search_url_for_query(url: str, query: str) -> bool:
+    """Return True when `url` is https://music.youtube.com/search matching `query`."""
+    parsed = _parse_ytm_url(url)
+    if parsed is None:
+        return False
+    path, qs = parsed
+    if path.rstrip("/") != "/search":
+        return False
+    target = " ".join((query or "").split()).casefold()
+    if not target:
+        return False
+    return any(" ".join((val or "").split()).casefold() == target for val in qs.get("q", []))
+
+
+def _is_nav_destination_url(url: str, action: str) -> bool:
+    """Return True when `url` confirms the requested Home or Library destination."""
+    parsed = _parse_ytm_url(url)
+    if parsed is None:
+        return False
+    path = parsed[0].rstrip("/") or "/"
+    if action == "home":
+        return path == "/"
+    if action == "library":
+        return path == "/library" or path.startswith("/library/")
+    return False
 
 
 def _rank_search_play_button(name: str, query: str) -> int:
@@ -656,6 +723,39 @@ def _wait_for_playlist_url(
     return (url, title)
 
 
+def _wait_for_target_playlist_url(
+    hwnd: int,
+    target_name: str,
+    *,
+    is_liked: bool,
+    timeout_s: float = _PLAYLIST_LOAD_TIMEOUT_S,
+) -> tuple[str, str]:
+    """Poll `RootWebArea` until URL/title matches the requested playlist or timeout."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    url, title = _read_root_url_and_title(hwnd)
+    while (
+        not _is_on_target_playlist_url(url, target_name, is_liked=is_liked, page_title=title)
+        and time.monotonic() < deadline
+    ):
+        time.sleep(_ADAPTIVE_POLL_S)
+        url, title = _read_root_url_and_title(hwnd)
+    return (url, title)
+
+
+def _wait_for_nav_url(
+    hwnd: int,
+    action: str,
+    timeout_s: float = _NAV_LOAD_TIMEOUT_S,
+) -> tuple[str, str]:
+    """Poll `RootWebArea` until URL matches Home or Library destination or timeout."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    url, title = _read_root_url_and_title(hwnd)
+    while not _is_nav_destination_url(url, action) and time.monotonic() < deadline:
+        time.sleep(_ADAPTIVE_POLL_S)
+        url, title = _read_root_url_and_title(hwnd)
+    return (url, title)
+
+
 def _wait_for_search_url(hwnd: int, timeout_s: float = _SEARCH_LOAD_TIMEOUT_S) -> tuple[str, str]:
     """Poll `RootWebArea` until URL moves to `/search` or timeout expires."""
     deadline = time.monotonic() + max(0.0, timeout_s)
@@ -814,6 +914,42 @@ def _read_track_from_uia(hwnd: int) -> str:
     return track
 
 
+def _window_process_name(pid: int) -> str:
+    """Return lowercased executable basename for `pid` on Windows, or ''."""
+    if _OS != "Windows" or pid <= 0:
+        return ""
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        process_query_limited = 0x1000
+        handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return ""
+            path = buf.value
+            return path.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].casefold()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _is_verified_ytm_window(hwnd: int, pid: int, title: str) -> bool:
+    """Verify a candidate window is the YouTube Music PWA (not an unrelated editor)."""
+    if not _is_ytm_app_window_title(title):
+        return False
+    url, _doc_title = _read_root_url_and_title(hwnd)
+    if url:
+        return _parse_ytm_url(url) is not None
+    proc_name = _window_process_name(pid)
+    return proc_name in _YTM_HOST_PROCESS_NAMES
+
+
 def _find_ytm_window() -> YtmWindow | None:
     """Find an already-open standalone YouTube Music app window on Windows."""
     if _OS != "Windows":
@@ -842,6 +978,8 @@ def _find_ytm_window() -> YtmWindow | None:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
             pid = int(pid_val.value)
             if pid in own:
+                return True
+            if not _is_verified_ytm_window(int(hwnd), pid, title):
                 return True
             matches.append(YtmWindow(hwnd=int(hwnd), pid=pid, title=title))
             return True
@@ -1011,7 +1149,7 @@ def _send_transport_shortcut(action: str) -> None:
     """Send the YouTube Music web/PWA shortcut to the currently focused YTM window."""
     pyautogui.press("escape")
     time.sleep(_KEY_SETTLE_S)
-    if action in ("play_pause", "play", "pause", "stop"):
+    if action in ("play_pause", "play", "pause"):
         pyautogui.press(";")
     elif action == "next":
         pyautogui.hotkey("shift", "n")
@@ -1019,14 +1157,6 @@ def _send_transport_shortcut(action: str) -> None:
         pyautogui.hotkey("shift", "p")
     elif action == "mute":
         pyautogui.press("m")
-
-
-def _send_media_key_fallback(action: str) -> bool:
-    key = _MEDIA_KEY_FALLBACK.get(action)
-    if not key or not _PYAUTOGUI:
-        return False
-    pyautogui.press(key)
-    return True
 
 
 def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
@@ -1043,25 +1173,51 @@ def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
         ui = f"Already playing '{label}'." if label else "YouTube Music is already playing."
         return (
             ui,
-            outcome.done(
-                "youtube_music",
-                command="play",
-                playing=True,
-                already_playing=True,
-                track=before.title or None,
-                artist=before.artist or None,
+            _media_outcome(
+                outcome.done(
+                    "youtube_music",
+                    command="play",
+                    playing=True,
+                    already_playing=True,
+                ),
+                track=before.title,
+                artist=before.artist,
             ),
         )
 
-    if action in ("pause", "stop") and before.status in ("paused", "stopped"):
+    if action == "pause" and before.status in ("paused", "stopped"):
         return (
             "YouTube Music is already paused.",
             outcome.done("youtube_music", command=action, playing=False, already_paused=True),
         )
 
+    if action == "stop" and before.status == "stopped":
+        return (
+            "YouTube Music is already stopped.",
+            outcome.done("youtube_music", command="stop", playing=False, already_stopped=True),
+        )
+
     res = _ytm_smtc.send_command(app_id, cmd)
     if res is None or not res.found:
         return None
+    if res.dispatched and not res.ok:
+        return (
+            f"Sent {action.replace('_', ' ')} to YouTube Music, but the reply was lost; did not retry.",
+            outcome.unverified(
+                "youtube_music",
+                "command was dispatched but media session reply was lost",
+                command=action,
+            ),
+        )
+    if not res.ok:
+        return (
+            f"YouTube Music did not accept the {action.replace('_', ' ')} command.",
+            outcome.unverified(
+                "youtube_music",
+                "command was rejected by media session",
+                command=action,
+            ),
+        )
 
     if action == "play":
         after = _poll_smtc_status(app_id, expect=("playing",), timeout_s=_PLAY_VERIFY_TIMEOUT_S)
@@ -1070,12 +1226,14 @@ def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
             ui = f"Playing '{label}'." if label else "Playback resumed in YouTube Music."
             return (
                 ui,
-                outcome.done(
-                    "youtube_music",
-                    command="play",
-                    playing=True,
-                    track=after.title or None,
-                    artist=after.artist or None,
+                _media_outcome(
+                    outcome.done(
+                        "youtube_music",
+                        command="play",
+                        playing=True,
+                    ),
+                    track=after.title,
+                    artist=after.artist,
                 ),
             )
         reason = (
@@ -1088,7 +1246,24 @@ def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
             outcome.unverified("youtube_music", reason, command="play", playing=False),
         )
 
-    if action in ("pause", "stop"):
+    if action == "stop":
+        after = _poll_smtc_status(app_id, expect=("stopped",), timeout_s=_PAUSE_VERIFY_TIMEOUT_S)
+        if after is not None and after.status == "stopped":
+            return (
+                "Stopped YouTube Music.",
+                outcome.done("youtube_music", command="stop", playing=False),
+            )
+        reason = (
+            "playback paused; stop not confirmed"
+            if after is not None and after.status == "paused"
+            else "stop not confirmed"
+        )
+        return (
+            f"Sent stop to YouTube Music ({reason}).",
+            outcome.unverified("youtube_music", reason, command="stop"),
+        )
+
+    if action == "pause":
         after = _poll_smtc_status(
             app_id, expect=("paused", "stopped"), timeout_s=_PAUSE_VERIFY_TIMEOUT_S
         )
@@ -1115,12 +1290,14 @@ def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
             )
             return (
                 ui,
-                outcome.done(
-                    "youtube_music",
-                    command="play_pause",
-                    playing=playing_now,
-                    track=after.title or None,
-                    artist=after.artist or None,
+                _media_outcome(
+                    outcome.done(
+                        "youtube_music",
+                        command="play_pause",
+                        playing=playing_now,
+                    ),
+                    track=after.title,
+                    artist=after.artist,
                 ),
             )
         return (
@@ -1130,22 +1307,35 @@ def _run_transport_smtc(action: str, app_id: str) -> tuple[str, str] | None:
             ),
         )
 
-    # next / previous
-    after = _poll_smtc_track_change(app_id, before.title, timeout_s=_TRACK_CHANGE_TIMEOUT_S)
-    if after is not None and after.title and after.title.casefold() != before.title.casefold():
-        label = _format_track(after.title, after.artist)
-        verb = "Skipped to" if action == "next" else "Went back to"
+    # next / previous — require a known baseline title before confirming a change.
+    verb = "next" if action == "next" else "previous"
+    before_title = (before.title or "").strip()
+    if not before_title:
         return (
-            f"{verb} '{label}'.",
-            outcome.done(
+            f"Sent {verb} track to YouTube Music.",
+            outcome.unverified(
                 "youtube_music",
+                "baseline track unavailable; track change not confirmed",
                 command=action,
-                playing=(after.status == "playing"),
-                track=after.title,
-                artist=after.artist or None,
             ),
         )
-    verb = "next" if action == "next" else "previous"
+    after = _poll_smtc_track_change(app_id, before_title, timeout_s=_TRACK_CHANGE_TIMEOUT_S)
+    after_title = (after.title or "").strip() if after is not None else ""
+    if after_title and after_title.casefold() != before_title.casefold():
+        label = _format_track(after_title, after.artist if after is not None else "")
+        action_verb = "Skipped to" if action == "next" else "Went back to"
+        return (
+            f"{action_verb} '{label}'.",
+            _media_outcome(
+                outcome.done(
+                    "youtube_music",
+                    command=action,
+                    playing=(after is not None and after.status == "playing"),
+                ),
+                track=after_title,
+                artist=after.artist if after is not None else "",
+            ),
+        )
     return (
         f"Sent {verb} track to YouTube Music.",
         outcome.unverified("youtube_music", "track change not confirmed", command=action),
@@ -1167,6 +1357,16 @@ def _run_transport(action: str) -> tuple[str, str]:
         if smtc_result is not None:
             return smtc_result
 
+    if action == "stop":
+        return (
+            "Cannot stop YouTube Music without an active media session.",
+            outcome.unverified(
+                "youtube_music",
+                "stop shortcut unavailable without active media session",
+                command="stop",
+            ),
+        )
+
     if not _PYAUTOGUI:
         return (
             "Cannot control YouTube Music playback because pyautogui is not installed.",
@@ -1174,121 +1374,262 @@ def _run_transport(action: str) -> tuple[str, str]:
         )
 
     track_before, state_before = _read_uia_shell_info(win.hwnd)
-    if action == "play" and state_before is True:
-        ui = (
-            f"Already playing '{track_before}'."
-            if track_before
-            else "YouTube Music is already playing."
-        )
-        return (
-            ui,
-            outcome.done(
-                "youtube_music",
-                command="play",
-                playing=True,
-                already_playing=True,
-                track=track_before or None,
-            ),
-        )
-    if action in ("pause", "stop") and state_before is False:
-        return (
-            "YouTube Music is not currently playing.",
-            outcome.done("youtube_music", command=action, playing=False, already_paused=True),
-        )
-
-    prev_hwnd = _get_foreground_hwnd()
-    focused = _is_foreground(win.hwnd) or _focus_hwnd(win.hwnd)
-    if focused:
-        time.sleep(_KEY_SETTLE_S)
-        try:
-            _send_transport_shortcut(action)
-            time.sleep(_KEY_SETTLE_S)
-        finally:
-            if prev_hwnd and prev_hwnd != win.hwnd:
-                _focus_hwnd(prev_hwnd)
-
-        if action == "play":
-            track_after, state_after = _poll_playback_state(
-                win.hwnd, expect_playing=True, timeout_s=_PLAY_VERIFY_TIMEOUT_S
+    if action == "play":
+        if state_before is True:
+            ui = (
+                f"Already playing '{track_before}'."
+                if track_before
+                else "YouTube Music is already playing."
             )
-            if state_after is True:
-                ui = (
-                    f"Playing '{track_after}'."
-                    if track_after
-                    else "Playback resumed in YouTube Music."
-                )
-                return (
-                    ui,
+            return (
+                ui,
+                _media_outcome(
                     outcome.done(
                         "youtube_music",
                         command="play",
                         playing=True,
-                        track=track_after or None,
+                        already_playing=True,
                     ),
-                )
+                    track=track_before,
+                ),
+            )
+        if state_before is None:
             return (
-                "Sent play to YouTube Music, but audio is not playing yet.",
+                "Cannot confirm YouTube Music playback state; skipped toggling play.",
                 outcome.unverified(
-                    "youtube_music", "audio did not start", command="play", playing=False
+                    "youtube_music",
+                    "cannot confirm current playback state; skipped toggle",
+                    command="play",
+                    playing=False,
+                ),
+            )
+    if action == "pause":
+        if state_before is False:
+            return (
+                "YouTube Music is not currently playing.",
+                outcome.done("youtube_music", command=action, playing=False, already_paused=True),
+            )
+        if state_before is None:
+            return (
+                "Cannot confirm YouTube Music playback state; skipped toggling pause.",
+                outcome.unverified(
+                    "youtube_music",
+                    "cannot confirm current playback state; skipped toggle",
+                    command="pause",
                 ),
             )
 
-        if action in ("pause", "stop"):
-            _track_after, state_after = _poll_playback_state(
-                win.hwnd, expect_playing=False, timeout_s=_PAUSE_VERIFY_TIMEOUT_S
-            )
-            if state_after is False:
-                return (
-                    "Paused YouTube Music.",
-                    outcome.done("youtube_music", command=action, playing=False),
-                )
-            return (
-                "Sent pause to YouTube Music, but state could not be confirmed.",
-                outcome.unverified("youtube_music", "pause not confirmed", command=action),
-            )
+    prev_hwnd = _get_foreground_hwnd()
+    moved_focus = False
+    if _is_foreground(win.hwnd):
+        focused = True
+    else:
+        focused = _focus_hwnd(win.hwnd)
+        moved_focus = focused
+    if not focused:
+        return (
+            "Could not focus the YouTube Music window.",
+            outcome.failed("youtube_music", "could not focus YouTube Music window", command=action),
+        )
 
-        if action in ("next", "previous"):
-            track_after = _poll_track_change(win.hwnd, track_before)
-            if track_after and track_after.casefold() != track_before.casefold():
-                verb = "Skipped to" if action == "next" else "Went back to"
-                return (
-                    f"{verb} '{track_after}'.",
-                    outcome.done("youtube_music", command=action, track=track_after),
-                )
+    time.sleep(_KEY_SETTLE_S)
+    if not _is_foreground(win.hwnd):
+        return (
+            "YouTube Music lost focus before sending the playback command.",
+            outcome.failed("youtube_music", "window lost focus", command=action),
+        )
+
+    try:
+        pyautogui.press("escape")
+        time.sleep(_KEY_SETTLE_S)
+        if not _is_foreground(win.hwnd):
+            return (
+                "YouTube Music lost focus before sending the playback command.",
+                outcome.failed("youtube_music", "window lost focus", command=action),
+            )
+        if action in ("play_pause", "play", "pause"):
+            pyautogui.press(";")
+        elif action == "next":
+            pyautogui.hotkey("shift", "n")
+        elif action == "previous":
+            pyautogui.hotkey("shift", "p")
+        elif action == "mute":
+            pyautogui.press("m")
+        time.sleep(_KEY_SETTLE_S)
+    finally:
+        if moved_focus and prev_hwnd and prev_hwnd != win.hwnd and _is_foreground(win.hwnd):
+            _focus_hwnd(prev_hwnd)
+
+    if action == "play":
+        track_after, state_after = _poll_playback_state(
+            win.hwnd, expect_playing=True, timeout_s=_PLAY_VERIFY_TIMEOUT_S
+        )
+        if state_after is True:
+            ui = (
+                f"Playing '{track_after}'." if track_after else "Playback resumed in YouTube Music."
+            )
+            return (
+                ui,
+                _media_outcome(
+                    outcome.done(
+                        "youtube_music",
+                        command="play",
+                        playing=True,
+                    ),
+                    track=track_after,
+                ),
+            )
+        return (
+            "Sent play to YouTube Music, but audio is not playing yet.",
+            outcome.unverified(
+                "youtube_music", "audio did not start", command="play", playing=False
+            ),
+        )
+
+    if action == "pause":
+        _track_after, state_after = _poll_playback_state(
+            win.hwnd, expect_playing=False, timeout_s=_PAUSE_VERIFY_TIMEOUT_S
+        )
+        if state_after is False:
+            return (
+                "Paused YouTube Music.",
+                outcome.done("youtube_music", command=action, playing=False),
+            )
+        return (
+            "Sent pause to YouTube Music, but state could not be confirmed.",
+            outcome.unverified("youtube_music", "pause not confirmed", command=action),
+        )
+
+    if action in ("next", "previous"):
+        before_norm = (track_before or "").strip()
+        if not before_norm:
             return (
                 f"Sent {action} track to YouTube Music.",
-                outcome.unverified("youtube_music", "track change not confirmed", command=action),
+                outcome.unverified(
+                    "youtube_music",
+                    "baseline track unavailable; track change not confirmed",
+                    command=action,
+                ),
             )
-
-        if action == "mute":
+        track_after = _poll_track_change(win.hwnd, before_norm)
+        if track_after and track_after.strip().casefold() != before_norm.casefold():
+            verb = "Skipped to" if action == "next" else "Went back to"
             return (
-                "Toggled mute in YouTube Music.",
-                outcome.unverified("youtube_music", "mute state cannot be queried", command="mute"),
+                f"{verb} '{track_after}'.",
+                _media_outcome(
+                    outcome.done("youtube_music", command=action),
+                    track=track_after,
+                ),
             )
         return (
-            "Toggled play/pause in YouTube Music.",
-            outcome.unverified(
-                "youtube_music", "playback toggle not confirmed", command="play_pause"
-            ),
+            f"Sent {action} track to YouTube Music.",
+            outcome.unverified("youtube_music", "track change not confirmed", command=action),
         )
 
-    if _send_media_key_fallback(action):
+    if action == "mute":
         return (
-            f"Sent system media key for {action.replace('_', ' ')}.",
-            outcome.unverified(
-                "youtube_music",
-                "window could not be focused; used media key",
-                command=action,
-            ),
+            "Toggled mute in YouTube Music.",
+            outcome.unverified("youtube_music", "mute state cannot be queried", command="mute"),
         )
     return (
-        "Could not focus the YouTube Music window.",
-        outcome.failed("youtube_music", "could not focus YouTube Music window", command=action),
+        "Toggled play/pause in YouTube Music.",
+        outcome.unverified("youtube_music", "playback toggle not confirmed", command="play_pause"),
     )
+
+
+def _clipboard_has_non_text_windows() -> bool:
+    """Return True if the Windows clipboard holds any non-text format or cannot be opened."""
+    if _OS != "Windows":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if not user32.OpenClipboard(0):
+            return True
+        try:
+            fmt = 0
+            while True:
+                fmt = user32.EnumClipboardFormats(fmt)
+                if not fmt:
+                    return False
+                if int(fmt) not in _TEXT_CLIPBOARD_FORMATS:
+                    return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return True
+
+
+def _type_unicode_windows(text: str) -> bool:
+    """Type Unicode text via Win32 SendInput KEYEVENTF_UNICODE without touching clipboard."""
+    if _OS != "Windows" or not text:
+        return False
+    try:
+        from ctypes import wintypes
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class _HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [
+                ("mi", _MOUSEINPUT),
+                ("ki", _KEYBDINPUT),
+                ("hi", _HARDWAREINPUT),
+            ]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [
+                ("type", wintypes.DWORD),
+                ("union", _INPUT_UNION),
+            ]
+
+        input_keyboard = 1
+        keyeventf_keyup = 0x0002
+        keyeventf_unicode = 0x0004
+        raw = text.encode("utf-16-le")
+        code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+        arr = (_INPUT * (len(code_units) * 2))()
+        for idx, unit in enumerate(code_units):
+            down = arr[idx * 2]
+            down.type = input_keyboard
+            down.union.ki = _KEYBDINPUT(0, unit, keyeventf_unicode, 0, 0)
+            up = arr[idx * 2 + 1]
+            up.type = input_keyboard
+            up.union.ki = _KEYBDINPUT(0, unit, keyeventf_unicode | keyeventf_keyup, 0, 0)
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        sent = user32.SendInput(len(arr), arr, ctypes.sizeof(_INPUT))
+        return int(sent) == len(arr)
+    except Exception:
+        return False
 
 
 def _save_clipboard() -> tuple[bool, str]:
     if not _PYPERCLIP:
+        return (False, "")
+    if _clipboard_has_non_text_windows():
         return (False, "")
     try:
         value = pyperclip.paste()
@@ -1299,19 +1640,23 @@ def _save_clipboard() -> tuple[bool, str]:
     return (False, "")
 
 
-def _restore_clipboard(saved: bool, text: str) -> None:
-    if not saved or not _PYPERCLIP:
+def _restore_clipboard(saved: bool, text: str, *, written: str = "") -> None:
+    if not saved or not _PYPERCLIP or not written:
         return
     try:
-        pyperclip.copy(text)
+        current = pyperclip.paste()
+        if current == written:
+            pyperclip.copy(text)
     except Exception:
         pass
 
 
-def _paste_text(text: str) -> None:
-    if _PYPERCLIP:
+def _paste_text(text: str, *, allow_clipboard: bool = True) -> None:
+    if allow_clipboard and _PYPERCLIP:
         pyperclip.copy(text)
         pyautogui.hotkey("ctrl", "v")
+        time.sleep(_PASTE_SETTLE_S)
+    elif _type_unicode_windows(text):
         time.sleep(_PASTE_SETTLE_S)
     else:
         pyautogui.write(text, interval=0.02)
@@ -1330,12 +1675,29 @@ def _verify_playlist_playback(
     win: YtmWindow,
     app_id: str,
     target_name: str,
+    *,
+    prev_status: str = "",
+    prev_title: str = "",
+    prev_playing: bool | None = None,
+    prev_uia_track: str = "",
 ) -> tuple[str, str]:
     """Verify playback strictly via SMTC (preferred) or UIA shell fallback."""
     if app_id and _ytm_smtc.available():
-        st = _poll_smtc_status(app_id, expect=("playing",), timeout_s=_PLAY_VERIFY_TIMEOUT_S)
+        need_track_change = prev_status == "playing" and bool(prev_title.strip())
+        if need_track_change:
+            st = _poll_smtc_for_search(
+                app_id,
+                need_track_change=True,
+                prev_title=prev_title,
+                timeout_s=_PLAY_VERIFY_TIMEOUT_S,
+            )
+        else:
+            st = _poll_smtc_status(app_id, expect=("playing",), timeout_s=_PLAY_VERIFY_TIMEOUT_S)
         if st is not None and st.found:
-            if st.status == "playing":
+            cur_fold = (st.title or "").strip().casefold()
+            prev_fold = prev_title.strip().casefold()
+            switched = (not need_track_change) or (bool(cur_fold) and cur_fold != prev_fold)
+            if st.status == "playing" and switched:
                 label = _format_track(st.title, st.artist)
                 ui = (
                     f"Playing '{label}' from {target_name}."
@@ -1344,20 +1706,23 @@ def _verify_playlist_playback(
                 )
                 return (
                     ui,
-                    outcome.done(
-                        "youtube_music",
-                        command="play_playlist",
-                        playlist=target_name,
-                        playing=True,
-                        track=st.title or None,
-                        artist=st.artist or None,
+                    _media_outcome(
+                        outcome.done(
+                            "youtube_music",
+                            command="play_playlist",
+                            playlist=target_name,
+                            playing=True,
+                        ),
+                        track=st.title,
+                        artist=st.artist,
                     ),
                 )
-            reason = (
-                "track is still buffering"
-                if st.status == "changing"
-                else "playlist opened but audio did not start"
-            )
+            if st.status == "changing":
+                reason = "track is still buffering"
+            elif need_track_change and st.status == "playing":
+                reason = "clicked play but track did not switch to requested playlist"
+            else:
+                reason = "playlist opened but audio did not start"
             return (
                 f"Opened '{target_name}' ({reason}).",
                 outcome.unverified(
@@ -1369,10 +1734,24 @@ def _verify_playlist_playback(
                 ),
             )
 
-    track_after, state_after = _poll_playback_state(
-        win.hwnd, expect_playing=True, timeout_s=_PLAY_VERIFY_TIMEOUT_S
-    )
-    if state_after is True:
+    need_uia_change = prev_playing is True and bool(prev_uia_track.strip())
+    prev_uia_fold = prev_uia_track.strip().casefold()
+    if need_uia_change:
+        deadline = time.monotonic() + _PLAY_VERIFY_TIMEOUT_S
+        track_after, state_after = _read_uia_shell_info(win.hwnd)
+        while time.monotonic() < deadline:
+            cur_fold = (track_after or "").strip().casefold()
+            if state_after is True and cur_fold and cur_fold != prev_uia_fold:
+                break
+            time.sleep(_VERIFY_POLL_S)
+            track_after, state_after = _read_uia_shell_info(win.hwnd)
+    else:
+        track_after, state_after = _poll_playback_state(
+            win.hwnd, expect_playing=True, timeout_s=_PLAY_VERIFY_TIMEOUT_S
+        )
+    cur_fold = (track_after or "").strip().casefold()
+    switched = (not need_uia_change) or (bool(cur_fold) and cur_fold != prev_uia_fold)
+    if state_after is True and switched:
         ui = (
             f"Playing '{track_after}' from {target_name}."
             if track_after
@@ -1380,19 +1759,26 @@ def _verify_playlist_playback(
         )
         return (
             ui,
-            outcome.done(
-                "youtube_music",
-                command="play_playlist",
-                playlist=target_name,
-                playing=True,
-                track=track_after or None,
+            _media_outcome(
+                outcome.done(
+                    "youtube_music",
+                    command="play_playlist",
+                    playlist=target_name,
+                    playing=True,
+                ),
+                track=track_after,
             ),
         )
+    reason = (
+        "clicked play but track did not switch to requested playlist"
+        if need_uia_change and state_after is True
+        else "playlist opened but audio did not start"
+    )
     return (
         f"Opened '{target_name}', but playback did not start.",
         outcome.unverified(
             "youtube_music",
-            "playlist opened but audio did not start",
+            reason,
             command="play_playlist",
             playlist=target_name,
             playing=False,
@@ -1433,7 +1819,7 @@ def _open_library_item_in_app(
             outcome.failed("youtube_music", "window lost focus"),
         )
 
-    # Fast URL check (~18 ms): only skip Library nav when strictly on the target /playlist? page.
+    # Fast URL check (~18 ms): only skip Library nav when strictly on the target /playlist?list=... page.
     current_url, current_title = _read_root_url_and_title(win.hwnd)
     already_on_target = _is_on_target_playlist_url(
         current_url, target_name, is_liked=is_liked, page_title=current_title
@@ -1442,8 +1828,18 @@ def _open_library_item_in_app(
     opened_playlist = already_on_target
     if not already_on_target:
         # Escape blurs any focused search input so 'g' 'l' isn't typed as text.
+        if not _is_foreground(win.hwnd):
+            return (
+                "YouTube Music lost focus before opening Library.",
+                outcome.failed("youtube_music", "window lost focus"),
+            )
         pyautogui.press("escape")
         time.sleep(_KEY_SETTLE_S)
+        if not _is_foreground(win.hwnd):
+            return (
+                "YouTube Music lost focus before opening Library.",
+                outcome.failed("youtube_music", "window lost focus"),
+            )
         pyautogui.press("g")
         time.sleep(_CHORD_WAIT_S)
         if not _is_foreground(win.hwnd):
@@ -1461,11 +1857,16 @@ def _open_library_item_in_app(
             control_types=(50005, 50000),  # Hyperlink / Button
             timeout_s=_LIBRARY_LOAD_TIMEOUT_S,
         )
-        if opened_via_uia:
-            opened_playlist = True
-        else:
+        if not opened_via_uia:
+            # Recheck focus after UIA wait before sending Ctrl+F.
+            if not _is_foreground(win.hwnd):
+                return (
+                    "YouTube Music lost focus before looking up the playlist in Library.",
+                    outcome.failed("youtube_music", "window lost focus before find"),
+                )
             # Fallback: in-app Find (Ctrl+F). Edge hosts the Find bar in an owned popup HWND.
             saved, saved_text = _save_clipboard()
+            wrote_clipboard = False
             try:
                 pyautogui.hotkey("ctrl", "f")
                 time.sleep(_FIND_OPEN_WAIT_S)
@@ -1476,9 +1877,20 @@ def _open_library_item_in_app(
                     )
                 pyautogui.hotkey("ctrl", "a")
                 pyautogui.press("backspace")
-                _paste_text(target_name)
+                _paste_text(target_name, allow_clipboard=saved)
+                wrote_clipboard = saved
+                if not _is_foreground(win.hwnd, allow_owned_popup=True):
+                    return (
+                        "YouTube Music lost focus before submitting the find query.",
+                        outcome.failed("youtube_music", "window lost focus during find"),
+                    )
                 pyautogui.press("enter")
                 time.sleep(_FIND_MATCH_WAIT_S)
+                if not _is_foreground(win.hwnd, allow_owned_popup=True):
+                    return (
+                        "YouTube Music lost focus before closing Find.",
+                        outcome.failed("youtube_music", "window lost focus during find"),
+                    )
                 pyautogui.press("escape")
                 time.sleep(_KEY_SETTLE_S)
                 if not _is_foreground(win.hwnd, allow_owned_popup=True):
@@ -1489,10 +1901,19 @@ def _open_library_item_in_app(
                 pyautogui.press("enter")
                 time.sleep(_KEY_SETTLE_S)
             finally:
-                _restore_clipboard(saved, saved_text)
+                _restore_clipboard(
+                    saved, saved_text, written=target_name if wrote_clipboard else ""
+                )
 
-        new_url, _new_title = _wait_for_playlist_url(win.hwnd, timeout_s=_PLAYLIST_LOAD_TIMEOUT_S)
-        if _is_playlist_url(new_url):
+        new_url, new_title = _wait_for_target_playlist_url(
+            win.hwnd,
+            target_name,
+            is_liked=is_liked,
+            timeout_s=_PLAYLIST_LOAD_TIMEOUT_S,
+        )
+        if _is_on_target_playlist_url(
+            new_url, target_name, is_liked=is_liked, page_title=new_title
+        ):
             opened_playlist = True
 
     if autoplay:
@@ -1507,6 +1928,19 @@ def _open_library_item_in_app(
                     playing=False,
                 ),
             )
+        app_id = _discover_ytm_app_id() if _ytm_smtc.available() else ""
+        prev_status = ""
+        prev_title = ""
+        prev_playing: bool | None = None
+        prev_uia_track = ""
+        if app_id and _ytm_smtc.available():
+            prev_state = _ytm_smtc.get_state(app_id)
+            if prev_state is not None and prev_state.found:
+                prev_status = prev_state.status
+                prev_title = prev_state.title
+        else:
+            prev_uia_track, prev_playing = _read_uia_shell_info(win.hwnd)
+
         clicked_play = _wait_and_invoke_uia_control(
             win.hwnd,
             exact_names=(f"Play {target_name}", "Play", "Play all"),
@@ -1515,8 +1949,15 @@ def _open_library_item_in_app(
             timeout_s=_PLAYLIST_LOAD_TIMEOUT_S,
         )
         if clicked_play:
-            app_id = _discover_ytm_app_id() if _ytm_smtc.available() else ""
-            return _verify_playlist_playback(win, app_id, target_name)
+            return _verify_playlist_playback(
+                win,
+                app_id,
+                target_name,
+                prev_status=prev_status,
+                prev_title=prev_title,
+                prev_playing=prev_playing,
+                prev_uia_track=prev_uia_track,
+            )
         return (
             f"Opened '{target_name}', but could not press Play automatically.",
             outcome.unverified(
@@ -1584,6 +2025,11 @@ def _run_nav(action: str) -> tuple[str, str]:
 
     pyautogui.press("escape")
     time.sleep(_KEY_SETTLE_S)
+    if not _is_foreground(win.hwnd):
+        return (
+            "YouTube Music lost focus before navigating.",
+            outcome.failed("youtube_music", "window lost focus"),
+        )
     target_key = "h" if action == "home" else "l"
     pyautogui.press("g")
     time.sleep(_CHORD_WAIT_S)
@@ -1596,10 +2042,21 @@ def _run_nav(action: str) -> tuple[str, str]:
     time.sleep(_KEY_SETTLE_S)
 
     dest = "Home" if action == "home" else "Library"
-    prefix = "Opened YouTube Music and went to" if launched else "Navigated to"
+    nav_url, _nav_title = _wait_for_nav_url(win.hwnd, action, timeout_s=_NAV_LOAD_TIMEOUT_S)
+    if _is_nav_destination_url(nav_url, action):
+        prefix = "Opened YouTube Music and went to" if launched else "Navigated to"
+        return (
+            f"{prefix} {dest}.",
+            outcome.done("youtube_music", command=action, destination=dest),
+        )
     return (
-        f"{prefix} {dest}.",
-        outcome.done("youtube_music", command=action, destination=dest),
+        f"Sent navigation shortcut for {dest} in YouTube Music.",
+        outcome.unverified(
+            "youtube_music",
+            "navigation destination could not be confirmed",
+            command=action,
+            destination=dest,
+        ),
     )
 
 
@@ -1652,13 +2109,15 @@ def _verify_search_playback(
                 ui = f"Playing '{label}'." if label else f"Playing '{query}' in YouTube Music."
                 return (
                     ui,
-                    outcome.done(
-                        "youtube_music",
-                        command="play_song",
-                        query=query,
-                        playing=True,
-                        track=st.title or None,
-                        artist=st.artist or None,
+                    _media_outcome(
+                        outcome.done(
+                            "youtube_music",
+                            command="play_song",
+                            query=query,
+                            playing=True,
+                        ),
+                        track=st.title,
+                        artist=st.artist,
                     ),
                 )
             if st.status == "changing":
@@ -1696,12 +2155,14 @@ def _verify_search_playback(
         ui = f"Playing '{track_after}'." if track_after else f"Playing '{query}' in YouTube Music."
         return (
             ui,
-            outcome.done(
-                "youtube_music",
-                command="play_song",
-                query=query,
-                playing=True,
-                track=track_after or None,
+            _media_outcome(
+                outcome.done(
+                    "youtube_music",
+                    command="play_song",
+                    query=query,
+                    playing=True,
+                ),
+                track=track_after,
             ),
         )
     reason = (
@@ -1766,6 +2227,7 @@ def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) ->
             prev_uia_track, prev_playing = _read_uia_shell_info(win.hwnd)
 
     saved, saved_text = _save_clipboard()
+    wrote_clipboard = False
     try:
         pyautogui.press("/")
         time.sleep(_SEARCH_OPEN_WAIT_S)
@@ -1777,21 +2239,39 @@ def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) ->
 
         pyautogui.hotkey("ctrl", "a")
         pyautogui.press("backspace")
-        _paste_text(query)
+        _paste_text(query, allow_clipboard=saved)
+        wrote_clipboard = saved
+        if not _is_foreground(win.hwnd):
+            return (
+                "YouTube Music lost focus before submitting the search query.",
+                outcome.failed("youtube_music", "window lost focus"),
+            )
         pyautogui.press("enter")
         time.sleep(_KEY_SETTLE_S)
     finally:
-        _restore_clipboard(saved, saved_text)
+        _restore_clipboard(saved, saved_text, written=query if wrote_clipboard else "")
 
     prefix = "Opened YouTube Music and searched" if launched else "Searched"
+    search_url, _search_title = _wait_for_search_url(win.hwnd, timeout_s=_SEARCH_LOAD_TIMEOUT_S)
+    search_confirmed = _is_search_url_for_query(search_url, query)
+
     if playlist_search:
+        if search_confirmed:
+            return (
+                f"{prefix} for playlist '{query}' in YouTube Music.",
+                outcome.done("youtube_music", command="search_playlist", query=query),
+            )
         return (
-            f"{prefix} for playlist '{query}' in YouTube Music.",
-            outcome.done("youtube_music", command="search_playlist", query=query),
+            f"Submitted playlist search for '{query}' in YouTube Music.",
+            outcome.unverified(
+                "youtube_music",
+                "search query submission could not be confirmed",
+                command="search_playlist",
+                query=query,
+            ),
         )
     if for_play:
-        search_url, _search_title = _wait_for_search_url(win.hwnd, timeout_s=_SEARCH_LOAD_TIMEOUT_S)
-        if not _is_search_url(search_url):
+        if not search_confirmed:
             return (
                 f"{prefix} for '{query}' in YouTube Music, but could not confirm the search results page.",
                 outcome.unverified(
@@ -1825,9 +2305,19 @@ def _run_search(query: str, *, for_play: bool, playlist_search: bool = False) ->
             prev_playing=prev_playing,
             prev_uia_track=prev_uia_track,
         )
+    if search_confirmed:
+        return (
+            f"{prefix} for '{query}' in YouTube Music.",
+            outcome.done("youtube_music", command="search", query=query),
+        )
     return (
-        f"{prefix} for '{query}' in YouTube Music.",
-        outcome.done("youtube_music", command="search", query=query),
+        f"Submitted search for '{query}' in YouTube Music.",
+        outcome.unverified(
+            "youtube_music",
+            "search query submission could not be confirmed",
+            command="search",
+            query=query,
+        ),
     )
 
 
@@ -1849,13 +2339,15 @@ def _run_now_playing() -> tuple[str, str]:
                 verb = "Now playing" if playing else f"Current track ({st.status})"
                 return (
                     f"{verb}: {label}.",
-                    outcome.done(
-                        "youtube_music",
-                        command="now_playing",
-                        playing=playing,
-                        playback_status=st.status,
-                        track=st.title or None,
-                        artist=st.artist or None,
+                    _media_outcome(
+                        outcome.done(
+                            "youtube_music",
+                            command="now_playing",
+                            playing=playing,
+                            playback_status=st.status,
+                        ),
+                        track=st.title,
+                        artist=st.artist,
                     ),
                 )
 
@@ -1863,11 +2355,53 @@ def _run_now_playing() -> tuple[str, str]:
     if track:
         return (
             f"Currently showing '{track}' in YouTube Music.",
-            outcome.done("youtube_music", command="now_playing", track=track),
+            _media_outcome(outcome.done("youtube_music", command="now_playing"), track=track),
         )
     return (
         "YouTube Music is open, but no track is currently shown.",
         outcome.done("youtube_music", command="now_playing", playing=False),
+    )
+
+
+def _dispatch_cold_launch(player, action: str, work) -> str:
+    """Run a cold YouTube Music launch + action on a background thread when player is attached."""
+
+    def _worker() -> None:
+        try:
+            with _ACTION_LOCK:
+                ui, model = work()
+            _finish(player, ui, model)
+        except Exception as exc:
+            _LOG.warning(f"youtube_music background failed: {type(exc).__name__}")
+            _finish(
+                player,
+                "YouTube Music could not complete the request.",
+                outcome.failed("youtube_music", type(exc).__name__, command=action),
+            )
+
+    started_msg = _finish(
+        player,
+        "Opening YouTube Music in the background.",
+        outcome.started("youtube_music", command=action, launching=True),
+    )
+    threading.Thread(
+        target=_worker,
+        daemon=True,
+        name=f"ytm-{action}",
+    ).start()
+    return started_msg
+
+
+def _open_action_body() -> tuple[str, str]:
+    launched = _launch_ytm_app()
+    if launched is not None:
+        return (
+            "Opened the YouTube Music app.",
+            outcome.done("youtube_music", command="open"),
+        )
+    return (
+        "Could not find or launch the installed YouTube Music app.",
+        outcome.failed("youtube_music", "app launch failed", command="open"),
     )
 
 
@@ -1941,18 +2475,10 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                         "youtube_music", "already open; focus failed", command="open"
                     ),
                 )
-            launched = _launch_ytm_app()
-            if launched is not None:
-                return _finish(
-                    player,
-                    "Opened the YouTube Music app.",
-                    outcome.done("youtube_music", command="open"),
-                )
-            return _finish(
-                player,
-                "Could not find or launch the installed YouTube Music app.",
-                outcome.failed("youtube_music", "app launch failed", command="open"),
-            )
+            if player is not None:
+                return _dispatch_cold_launch(player, "open", _open_action_body)
+            ui, model = _open_action_body()
+            return _finish(player, ui, model)
 
         if action in _TRANSPORT_ACTIONS:
             with _ACTION_LOCK:
@@ -1960,11 +2486,19 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _finish(player, ui, model)
 
         if action in _NAV_ACTIONS:
+            if player is not None and _find_ytm_window() is None:
+                return _dispatch_cold_launch(player, action, lambda a=action: _run_nav(a))
             with _ACTION_LOCK:
                 ui, model = _run_nav(action)
             return _finish(player, ui, model)
 
         if action == "play_liked":
+            if player is not None and _find_ytm_window() is None:
+                return _dispatch_cold_launch(
+                    player,
+                    action,
+                    lambda: _open_library_item_in_app("Liked Music", is_liked=True, autoplay=True),
+                )
             with _ACTION_LOCK:
                 ui, model = _open_library_item_in_app("Liked Music", is_liked=True, autoplay=True)
             return _finish(player, ui, model)
@@ -1979,11 +2513,25 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                 )
             autoplay = action == "play_playlist" or bool(params.get("autoplay", False))
             if query.casefold() in ("liked", "liked music", "liked songs", "liked list", "likes"):
+                if player is not None and _find_ytm_window() is None:
+                    return _dispatch_cold_launch(
+                        player,
+                        action,
+                        lambda ap=autoplay: _open_library_item_in_app(
+                            "Liked Music", is_liked=True, autoplay=ap
+                        ),
+                    )
                 with _ACTION_LOCK:
                     ui, model = _open_library_item_in_app(
                         "Liked Music", is_liked=True, autoplay=autoplay
                     )
                 return _finish(player, ui, model)
+            if player is not None and _find_ytm_window() is None:
+                return _dispatch_cold_launch(
+                    player,
+                    action,
+                    lambda q=query, ap=autoplay: _open_library_item_in_app(q, autoplay=ap),
+                )
             with _ACTION_LOCK:
                 ui, model = _open_library_item_in_app(query, autoplay=autoplay)
             return _finish(player, ui, model)
@@ -2000,6 +2548,14 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                     player,
                     f"Tell me {label} to search for in YouTube Music.",
                     outcome.failed("youtube_music", "missing search query"),
+                )
+            if player is not None and _find_ytm_window() is None:
+                return _dispatch_cold_launch(
+                    player,
+                    action,
+                    lambda q=query, fp=(action == "play_song"), ps=(action == "search_playlist"): (
+                        _run_search(q, for_play=fp, playlist_search=ps)
+                    ),
                 )
             with _ACTION_LOCK:
                 ui, model = _run_search(

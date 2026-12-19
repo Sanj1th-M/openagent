@@ -489,7 +489,20 @@ def pause_video():      pyautogui.press("space")
 
 def _media(key: str, playerctl_cmd: str) -> None:
     if _OS == "Linux" and shutil.which("playerctl"):
-        subprocess.run(["playerctl", playerctl_cmd], capture_output=True, timeout=5)
+        res = subprocess.run(
+            ["playerctl", playerctl_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                f"playerctl {playerctl_cmd} failed (exit {res.returncode})"
+                + (f": {detail}" if detail else "")
+            )
         return
     pyautogui.press(key)
 
@@ -922,7 +935,7 @@ _ALIASES = {
     "shutdown":        ("power off", "turn off the computer", "switch off the pc"),
     "restart":         ("reboot", "restart the pc"),
     "unmute":          ("sound on", "unmute"),
-    "media_play_pause": ("play pause", "pause music", "resume music", "toggle playback"),
+    "media_play_pause": ("play pause", "toggle playback"),
     "media_next":      ("next song", "next track", "skip song"),
     "media_previous":  ("previous song", "previous track"),
 }

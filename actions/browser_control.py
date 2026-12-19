@@ -1177,13 +1177,15 @@ def _unknown_action(action: str) -> str:
 
 
 def _is_youtube_music_url(url: str) -> bool:
-    """Return True only when url points strictly to the music.youtube.com host."""
+    """Return True only when the normalized navigation URL targets music.youtube.com."""
     raw = (url or "").strip()
     if not raw:
         return False
-    candidate = raw if "://" in raw else f"https://{raw}"
+    normalized = _normalize_url(raw)
+    if not normalized or normalized == "about:blank":
+        return False
     try:
-        parsed = urlsplit(candidate)
+        parsed = urlsplit(normalized)
     except ValueError:
         return False
     host = (parsed.hostname or "").casefold().rstrip(".")
@@ -1230,7 +1232,7 @@ def browser_control(
     # opens here. The only exception: if an automation flow is already running,
     # navigation continues in that window (so multi-step tasks aren't split).
     if action in ("go_to", "search", "new_tab"):
-        if action in ("go_to", "new_tab") and not browser:
+        if action in ("go_to", "new_tab") and not browser and _OS == "Windows":
             requested_url = params.get("url", "")
             if _is_youtube_music_url(requested_url):
                 result = outcome.failed(
@@ -1361,14 +1363,16 @@ TOOL = {
         "browser first - doing both launches it twice, the second copy on a "
         "different profile with none of the user's sign-ins. 'Open Chrome and "
         "go to YouTube' or 'open youtube.com' is ONE call to this tool. "
-        "DO NOT use this tool for YouTube Music playback, search, Home, Library, "
-        "Liked Music, 'liked list', or playlists on music.youtube.com — always use "
-        "the youtube_music tool so it stays inside the installed YouTube Music app "
-        "window instead of opening a browser tab. "
+        "On Windows, DO NOT use this tool for opening, playback, search, Home, "
+        "Library, Liked Music, 'liked list', or playlists on music.youtube.com — "
+        "always use the youtube_music tool so it stays inside the installed "
+        "YouTube Music app window instead of opening a browser tab (pass "
+        "browser='<name>' only if the user explicitly asks for a web browser; "
+        "on macOS/Linux default-browser navigation remains available). "
         "DO NOT use this tool first when the user asks to open a desktop "
         "application or named service by name (e.g. 'open YouTube', 'open "
-        "YouTube Music', 'open Spotify', 'open Instagram') - call open_app "
-        "first so the installed desktop app opens instead of a browser tab. "
+        "Spotify', 'open Instagram') - call open_app first so the installed "
+        "desktop app opens instead of a browser tab. "
         "Do not call browser_control while open_app is still status=started; "
         "only use browser_control as a fallback for a named service after "
         "open_app reports desktop_app_found=false. "

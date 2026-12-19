@@ -27,6 +27,7 @@ _LOG = get_logger("ytm_smtc")
 _ALLOWED_CMDS = frozenset(
     {"state", "play", "pause", "toggle", "next", "previous", "stop", "ping", "quit"}
 )
+_IDEMPOTENT_CMDS = frozenset({"state", "ping"})
 _APP_ID_RE = re.compile(r"^[A-Za-z0-9._!-]{1,200}$")
 _VALID_STATUSES = frozenset(
     {"closed", "opened", "changing", "stopped", "playing", "paused", "unknown"}
@@ -48,10 +49,10 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
     $_.GetParameters().Count -eq 1 -and
     $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
 })[0]
-function AwaitOp($WinRtOp, $ResultType) {
+function AwaitOp($WinRtOp, $ResultType, $TimeoutMs = 1500) {
     $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
     $netTask = $asTask.Invoke($null, @($WinRtOp))
-    if (-not $netTask.Wait(2000)) {
+    if (-not $netTask.Wait($TimeoutMs)) {
         return $null
     }
     return $netTask.Result
@@ -131,7 +132,7 @@ while ($true) {
         }
     } catch {}
     try {
-        $props = AwaitOp ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+        $props = AwaitOp ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]) 500
         if ($null -ne $props) {
             $title = [string]$props.Title
             $artist = [string]$props.Artist
@@ -167,6 +168,7 @@ class SmtcState:
     album: str = ""
     app_id: str = ""
     ok: bool = False
+    dispatched: bool = False
 
 
 def _clean_field(value: object) -> str:
@@ -344,7 +346,7 @@ class _SmtcWorker:
                 except Exception as exc:
                     _LOG.warning(f"SMTC worker write failed: {type(exc).__name__}")
                     self._stop_locked(force=True)
-                    if attempt == 0:
+                    if attempt == 0 and cmd in _IDEMPOTENT_CMDS:
                         continue
                     return None
 
@@ -354,12 +356,16 @@ class _SmtcWorker:
                 except queue.Empty:
                     _LOG.warning(f"SMTC worker timed out (cmd={cmd})")
                     self._stop_locked(force=True)
+                    if cmd not in _IDEMPOTENT_CMDS:
+                        return SmtcState(found=True, ok=False, status="unknown", dispatched=True)
                     return None
 
                 if line is None:
                     self._stop_locked(force=True)
-                    if attempt == 0:
+                    if attempt == 0 and cmd in _IDEMPOTENT_CMDS:
                         continue
+                    if cmd not in _IDEMPOTENT_CMDS:
+                        return SmtcState(found=True, ok=False, status="unknown", dispatched=True)
                     return None
 
                 self._warmed = True
@@ -367,6 +373,8 @@ class _SmtcWorker:
                 if parsed is None:
                     _LOG.warning("SMTC worker returned invalid JSON")
                     self._stop_locked(force=True)
+                    if cmd not in _IDEMPOTENT_CMDS:
+                        return SmtcState(found=True, ok=False, status="unknown", dispatched=True)
                     return None
                 return parsed
         return None

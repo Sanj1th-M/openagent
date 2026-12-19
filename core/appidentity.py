@@ -494,6 +494,7 @@ class Match:
     score: int                             # bigger is a better match
     is_self: bool                          # part of the assistant's own tree
     titles: list[str] = field(default_factory=list)
+    prefer_titles: bool = False
 
     @property
     def label(self) -> str:
@@ -971,7 +972,7 @@ def focus(match: "Match") -> bool:
         hwnds = _hwnds_for(match.pid)
         if not hwnds:
             return False
-        if len(hwnds) > 1 and match.titles:
+        if len(hwnds) > 1 and match.prefer_titles and match.titles:
             hwnds = _rank_hwnds_by_titles(hwnds, match.titles)
         try:
             import ctypes

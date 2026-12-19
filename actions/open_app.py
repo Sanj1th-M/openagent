@@ -494,6 +494,7 @@ def open_app(parameters=None, response=None, player=None,
                         score=candidate.score,
                         is_self=candidate.is_self,
                         titles=preferred,
+                        prefer_titles=True,
                     )
             if appidentity.focus(target):
                 _log(player, f"{_get_asst_name(player)}: {candidate.label} brought to the front.")
@@ -545,15 +546,17 @@ TOOL = {
         "alone. Calling open_app for the browser first and browser_control "
         "after it launches the browser TWICE, the second copy on a different "
         "profile, which is what puts a 'Who's using Chrome?' picker on the "
-        "screen. For any named app or service ('open YouTube', 'open YouTube "
-        "Music', 'open Spotify', 'open Instagram'), call this tool FIRST to "
-        "search for and open the installed desktop app in the foreground."
+        "screen. On Windows, use the youtube_music tool (not open_app) to open "
+        "or control YouTube Music so it stays in the standalone desktop app. "
+        "For other named apps or services ('open YouTube', 'open Spotify', "
+        "'open Instagram'), call this tool FIRST to search for and open the "
+        "installed desktop app in the foreground."
     ),
     "brief": (
         "Opens an installed desktop application in the foreground by name "
-        "(including YouTube, YouTube Music, Spotify, etc.). Use before "
-        "browser_control unless the user explicitly asks for a browser or URL; "
-        "only fall back to browser_control after desktop launch fails."
+        "(e.g., YouTube, Spotify; on Windows use youtube_music for YouTube Music). "
+        "Use before browser_control unless the user explicitly asks for a browser "
+        "or URL; only fall back to browser_control after desktop launch fails."
     ),
     "tier": "core",
     "parameters": {
