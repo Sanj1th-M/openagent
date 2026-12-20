@@ -628,6 +628,13 @@ def _confirm_whatsapp_draft() -> str:
                     platform="WhatsApp",
                 )
             elapsed = time.monotonic() - draft.created_at
+            if elapsed < 0:
+                return outcome.failed(
+                    "send_message",
+                    "the pending WhatsApp draft has an invalid confirmation timestamp - nothing was sent",
+                    platform="WhatsApp",
+                    to=draft.receiver,
+                )
             if elapsed > _DRAFT_TIMEOUT_SECONDS:
                 return outcome.failed(
                     "send_message",
