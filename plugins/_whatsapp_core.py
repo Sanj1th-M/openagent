@@ -145,7 +145,7 @@ class CallsContactRow:
 
 pending_draft: PendingWhatsAppDraft | None = None
 active_chat: ActiveWhatsAppChat | None = None
-last_sent: LastSentRecord | None = None
+last_sent: dict[tuple[str, str], float] = {}
 state_lock = threading.Lock()
 ui_lock = threading.Lock()
 
@@ -184,7 +184,7 @@ def fold_receiver(name: str) -> str:
 
 def check_multiline_safe(message: str, label: str = "messages") -> str | None:
     """Block multiline typing when pyperclip is missing (write() turns \\n into Enter)."""
-    if "\n" in message and not _PYPERCLIP:
+    if ("\n" in message or "\r" in message) and not _PYPERCLIP:
         return (
             f"pyperclip is not installed, so multiline {label} cannot be safely "
             "typed without pressing Enter on newlines"
@@ -274,24 +274,28 @@ def can_reuse_active_chat(receiver_key: str, pid: int) -> bool:
 
 
 def is_recent_duplicate(receiver_key: str, msg_hash: str) -> bool:
-    global last_sent
+    key = (receiver_key, msg_hash)
+    now = time.monotonic()
     with state_lock:
-        if last_sent is None:
-            return False
-        if time.monotonic() - last_sent.sent_at > DUPLICATE_SEND_WINDOW_SECONDS:
-            last_sent = None
-            return False
-        return last_sent.receiver_key == receiver_key and last_sent.message_hash == msg_hash
+        expired = [
+            item for item, sent_at in last_sent.items()
+            if now - sent_at > DUPLICATE_SEND_WINDOW_SECONDS
+        ]
+        for item in expired:
+            del last_sent[item]
+        return key in last_sent
 
 
 def record_last_sent(receiver_key: str, msg_hash: str) -> None:
-    global last_sent
+    now = time.monotonic()
     with state_lock:
-        last_sent = LastSentRecord(
-            receiver_key=receiver_key,
-            message_hash=msg_hash,
-            sent_at=time.monotonic(),
-        )
+        expired = [
+            item for item, sent_at in last_sent.items()
+            if now - sent_at > DUPLICATE_SEND_WINDOW_SECONDS
+        ]
+        for item in expired:
+            del last_sent[item]
+        last_sent[(receiver_key, msg_hash)] = now
 
 
 def is_whatsapp_match(match: Any) -> bool:
@@ -1389,7 +1393,7 @@ def _focus_and_fill_calls_search(root_pid: int, edit: Any, contact: str) -> bool
     # If neither UIA ValuePattern nor clipboard read-back could read anything at all,
     # return False so we retry cleanly instead of falsely claiming contact not found.
     if val is None and box_text is None:
-        return True
+        return False
     return False
 
 
