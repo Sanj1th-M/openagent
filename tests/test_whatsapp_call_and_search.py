@@ -315,6 +315,47 @@ def test_focus_and_fill_calls_search_clicks_and_verifies(
     assert calls == ["click_input", "paste:Dad"]
 
 
+def test_check_multiline_safe_blocks_carriage_returns_without_pyperclip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wa, "_PYPERCLIP", False)
+    assert wa.check_multiline_safe("line1\\rline2", label="search queries") is not None
+
+
+def test_recent_duplicate_send_history_keeps_interleaved_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(wa.time, "monotonic", lambda: now[0])
+
+    wa.record_last_sent("a", wa.message_hash("Hi"))
+    now[0] = 105.0
+    wa.record_last_sent("b", wa.message_hash("Hello"))
+
+    assert wa.is_recent_duplicate("a", wa.message_hash("Hi")) is True
+    assert wa.is_recent_duplicate("b", wa.message_hash("Hello")) is True
+    assert wa.is_recent_duplicate("a", wa.message_hash("Other")) is False
+
+    now[0] = 116.0
+    assert wa.is_recent_duplicate("a", wa.message_hash("Hi")) is False
+    assert wa.is_recent_duplicate("b", wa.message_hash("Hello")) is True
+
+
+def test_focus_and_fill_calls_search_fails_when_both_readbacks_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    edit = _FakeCtrl("Search name, number or @username", 225, 194, 549, 229)
+    monkeypatch.setattr(wa, "is_whatsapp_foreground", lambda _pid: True)
+    monkeypatch.setattr(wa, "clear_and_paste", lambda text: events.append(f"paste:{text}"))
+    monkeypatch.setattr(wa, "_read_edit_value", lambda _edit: None)
+    monkeypatch.setattr(wa, "read_focused_box_text", lambda: None)
+    monkeypatch.setattr(wa.time, "sleep", lambda _seconds: None)
+
+    assert wa._focus_and_fill_calls_search(9120, edit, "Dad") is False
+    assert events == ["paste:Dad"]
+
+
 def test_search_calls_contact_retries_once_and_fails_honestly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -663,6 +704,58 @@ def test_search_contact_results_only_vs_open_chat(monkeypatch: pytest.MonkeyPatc
     assert active is not None and active.receiver_display == "Sanju"
 
 
+def test_search_without_contact_uses_current_chat_not_stale_cached_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, state = _patch_wa_env(monkeypatch)
+    wa.set_active_chat("Bob", 9120)
+    state["open_chat_name"] = "Sanju"
+
+    res = ws._search_in_chat("address", "", player=_FakePlayer())
+
+    assert res.startswith(f"status={outcome.DONE} ")
+    assert "ensure:Sanju" in events
+    assert "ensure:Bob" not in events
+    active = wa.get_live_active_chat()
+    assert active is not None and active.receiver_display == "Sanju"
+
+
+def test_call_duplicate_guard_uses_resolved_contact_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, state = _patch_wa_env(monkeypatch)
+    state["calls_visible_immediately"] = True
+    state["calls_matches"] = [
+        wa.CallsContactRow(
+            name="Sajith Poly",
+            name_key="sajithpoly",
+            has_video=True,
+            has_voice=True,
+            left=109,
+            top=342,
+            right=671,
+            bottom=465,
+        )
+    ]
+
+    prepared = wc._prepare_call("Sajith", "voice", player=_FakePlayer())
+    assert prepared.startswith("[AWAITING_CALL_CONFIRMATION]")
+    assert wc._pending_call is not None
+    assert wc._pending_call.receiver_key == "sajithpoly"
+
+    now = [100.0]
+    monkeypatch.setattr(wc.time, "monotonic", lambda: now[0])
+    now[0] = 103.0
+    confirmed = wc._confirm_call(player=_FakePlayer())
+    assert confirmed.startswith(f"status={outcome.DONE} ")
+
+    events.clear()
+    duplicate = wc._prepare_call("Sajith", "voice", player=_FakePlayer())
+    assert duplicate.startswith(f"status={outcome.ASK} ")
+    assert "Sajith Poly" in duplicate
+    assert not any(event.startswith("click_calls:") for event in events)
+
+
 def test_search_in_chat_clicks_header_icon_and_submits(monkeypatch: pytest.MonkeyPatch) -> None:
     events, _state = _patch_wa_env(monkeypatch)
     wa.set_active_chat("Sanju", 9120)
@@ -700,6 +793,7 @@ def test_search_nav_close_and_validation(monkeypatch: pytest.MonkeyPatch) -> Non
     assert ws.run({"query": "a" * 201}).startswith(f"status={outcome.FAILED} ")
     monkeypatch.setattr(wa, "_PYPERCLIP", False)
     assert ws.run({"query": "line1\nline2"}).startswith(f"status={outcome.FAILED} ")
+    assert ws.run({"query": "line1\rline2"}).startswith(f"status={outcome.FAILED} ")
     monkeypatch.setattr(wa, "_PYPERCLIP", True)
     state["uia"] = False
     assert ws.run({"scope": "chat", "query": "hi"}).startswith(f"status={outcome.FAILED} ")
