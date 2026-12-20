@@ -738,13 +738,13 @@ def test_call_duplicate_guard_uses_resolved_contact_key(
         )
     ]
 
+    now = [100.0]
+    monkeypatch.setattr(wc.time, "monotonic", lambda: now[0])
     prepared = wc._prepare_call("Sajith", "voice", player=_FakePlayer())
     assert prepared.startswith("[AWAITING_CALL_CONFIRMATION]")
     assert wc._pending_call is not None
     assert wc._pending_call.receiver_key == "sajithpoly"
 
-    now = [100.0]
-    monkeypatch.setattr(wc.time, "monotonic", lambda: now[0])
     now[0] = 103.0
     confirmed = wc._confirm_call(player=_FakePlayer())
     assert confirmed.startswith(f"status={outcome.DONE} ")
