@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from core import outcome, runtime_log
+from core import confirm, outcome, runtime_log
 from plugins import _whatsapp_core as wa
 
 _log = runtime_log.get_logger("whatsapp")
@@ -30,7 +30,6 @@ CallType = Literal["voice", "video"]
 CallSource = Literal["chat_header", "calls_tab"]
 
 _CALL_TIMEOUT_SECONDS = 60.0
-_MIN_CALL_CONFIRM_DELAY_SECONDS = 1.0
 _DUPLICATE_CALL_WINDOW_SECONDS = 30.0
 _CALLS_SEARCH_POLL_SECONDS = 2.5
 
@@ -134,7 +133,7 @@ def _poll_calls_matches(pid: int, contact: str) -> list[wa.CallsContactRow]:
 
 
 def _prepare_call(contact: str, call_type: CallType, player: Any = None) -> str:
-    """Resolve call path (Path A chat header or Path B Calls tab) and ask by voice."""
+    """Resolve call path (Path A chat header or Path B Calls tab) and request HUD approval."""
     global _pending_call
 
     if not wa.is_uia_available():
@@ -297,49 +296,53 @@ def _prepare_call(contact: str, call_type: CallType, player: Any = None) -> str:
             and existing.receiver_key == resolved_key
             and existing.call_type != call_type
         )
+        pending = _PendingCall(
+            contact=contact,
+            resolved_name=resolved_name,
+            receiver_key=resolved_key,
+            call_type=call_type,
+            source=source,
+            pid=pid,
+            created_at=time.monotonic(),
+        )
         with _call_lock:
-            _pending_call = _PendingCall(
-                contact=contact,
-                resolved_name=resolved_name,
-                receiver_key=wa.fold_receiver(resolved_name),
-                call_type=call_type,
-                source=source,
-                pid=pid,
-                created_at=time.monotonic(),
-            )
+            _pending_call = pending
 
         label = "video call" if call_type == "video" else "voice call"
-        question = (
-            f"Switched to a {label} with {resolved_name}. Should I start it?"
-            if switching_type
-            else f"Should I start a {label} with {resolved_name}?"
+        approval = confirm.request(
+            "whatsapp-call",
+            f"WhatsApp {label} with {resolved_name}",
+            f"Start this WhatsApp {label} with {resolved_name}?",
+            lambda: _confirm_call(pending, player=player),
+            on_cancel=lambda: _clear_pending_call(pending),
         )
-        print(
-            f"[WhatsAppCall] ready ({call_type}, source={source}, pid={pid}, "
-            f"{len(resolved_name)} chars)"
-        )
-        wa.write_log(
-            player,
-            f"[call] WhatsApp {label} ready for {resolved_name} ({source}) — awaiting confirmation",
-        )
+        if not approval.startswith("[CONFIRMATION_PENDING]"):
+            _clear_pending_call(pending)
+            return outcome.failed("whatsapp_call", approval, platform="WhatsApp", to=resolved_name)
+
+        question = f"Switched to a {label} with {resolved_name}. " if switching_type else ""
         wa.say(
             player,
-            f"You located {resolved_name} in WhatsApp and confirmed the {label} button is "
-            f"available, without calling yet. Ask the user out loud in one short sentence "
-            f"in their own language: '{question}' Do not mention any popup or button, and "
-            "do not claim the call has started.",
+            f"{question}Tell the user in one short sentence in their own language to approve "
+            f"the WhatsApp {label} with {resolved_name} on the HUD.",
         )
         return (
-            f"[AWAITING_CALL_CONFIRMATION] Ready to start a WhatsApp {label} with "
-            f"{resolved_name} (source={source}). Ask '{question}' and wait for the user's "
-            "spoken reply before calling whatsapp_call with mode='confirm' (or mode='cancel')."
+            f"[AWAITING_CALL_CONFIRMATION] {question}Ready for HUD approval for "
+            f"WhatsApp {label} with {resolved_name} (source={source})."
         )
     finally:
         wa.ui_lock.release()
 
 
-def _confirm_call(player: Any = None) -> str:
-    """Click the verified call button (Path A or Path B) after explicit voice confirmation."""
+def _clear_pending_call(expected: _PendingCall) -> None:
+    global _pending_call
+    with _call_lock:
+        if _pending_call is expected:
+            _pending_call = None
+
+
+def _confirm_call(pending: _PendingCall, player: Any = None) -> str:
+    """Dial only the specific pending call approved through the HUD."""
     global _pending_call
 
     if not wa.is_uia_available():
@@ -358,8 +361,7 @@ def _confirm_call(player: Any = None) -> str:
 
     try:
         with _call_lock:
-            pending = _pending_call
-            if pending is None:
+            if _pending_call is not pending:
                 return outcome.failed(
                     "whatsapp_call",
                     "there is no pending WhatsApp call to confirm",
@@ -371,13 +373,6 @@ def _confirm_call(player: Any = None) -> str:
                 return outcome.failed(
                     "whatsapp_call",
                     "the pending WhatsApp call confirmation expired - nothing was dialed",
-                    platform="WhatsApp",
-                    to=pending.resolved_name,
-                )
-            if elapsed < _MIN_CALL_CONFIRM_DELAY_SECONDS:
-                return outcome.ask(
-                    "whatsapp_call",
-                    "wait for the user to actually reply before confirming the WhatsApp call",
                     platform="WhatsApp",
                     to=pending.resolved_name,
                 )
@@ -411,7 +406,20 @@ def _confirm_call(player: Any = None) -> str:
             )
 
         if pending.source == "chat_header":
-            clicked, click_err = wa.click_header_button(pid, pending.call_type)
+            current_name = wa.get_open_chat_name(pid)
+            if (
+                wa.fold_receiver(current_name) != pending.receiver_key
+                or current_name.casefold() != pending.resolved_name.casefold()
+            ):
+                return outcome.failed(
+                    "whatsapp_call",
+                    "the WhatsApp chat changed or could not be verified - nothing was dialed",
+                    platform="WhatsApp",
+                    to=pending.resolved_name,
+                )
+            clicked, click_err = wa.click_header_button(
+                pid, pending.call_type, expected_chat=pending.resolved_name
+            )
         else:
             clicked, click_err = wa.click_calls_contact_button(
                 pid, pending.resolved_name, pending.call_type
@@ -624,7 +632,17 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if mode == "cancel":
             return _cancel_call(player=player)
         if mode == "confirm":
-            return _confirm_call(player=player)
+            if _get_live_pending_call() is None:
+                return outcome.failed(
+                    "whatsapp_call",
+                    "there is no pending WhatsApp call to confirm",
+                    platform="WhatsApp",
+                )
+            return outcome.ask(
+                "whatsapp_call",
+                "approve the pending call on the HUD to dial",
+                platform="WhatsApp",
+            )
         if mode == "end":
             return _active_call_action("end", player=player)
         if mode == "mute":
@@ -696,7 +714,7 @@ PLUGIN = {
     "name": "whatsapp_call",
     "description": (
         "Starts and controls WhatsApp Desktop voice and video calls using a safe "
-        "voice-only confirmation flow (NO popup window): "
+        "HUD confirmation flow: "
         "- Starting a call: checks visible Calls tab first (clicks inline Voice/Video "
         "button directly without opening chat), else chat header if that exact chat is "
         "open, else opens Calls tab and searches the contact. "
@@ -705,14 +723,13 @@ PLUGIN = {
         "do NOT call this tool and do NOT reuse a previous chat — ask who to call first. "
         "1) First call with mode='call' (default), explicit contact, and call_type "
         "('voice' or 'video'). Wait for confirmation prompt. "
-        "2) ONLY after the user explicitly replies yes, call whatsapp_call(mode='confirm'). "
+        "2) The user must approve the specific call on the HUD. "
         "3) To abort a pending unplaced call, use mode='cancel' (never close WhatsApp). "
         "4) Active call controls (no contact needed): "
         "   - mode='end' (cut / hang up / disconnect the active call) "
         "   - mode='mute' / mode='unmute' (microphone toggle, idempotent when labeled) "
         "   - mode='share_screen' (click Share screen / stop sharing in the active call) "
         "5) Call mode='status' to inspect pending call / active chat state. "
-        "Never call mode='confirm' in the same turn as mode='call'. "
         "Report status=done with verified=true plainly; on status=failed say why; on "
         "status=unverified be honest that the control was clicked without confirmation."
     ),
@@ -734,7 +751,7 @@ PLUGIN = {
             "mode": {
                 "type": "STRING",
                 "description": (
-                    "'call' (default), 'confirm', 'cancel', 'end' (cut/hang up active call), "
+                    "'call' (default), 'cancel', 'end' (cut/hang up active call), "
                     "'mute', 'unmute', 'share_screen', or 'status'."
                 ),
             },

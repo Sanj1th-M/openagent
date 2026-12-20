@@ -192,15 +192,15 @@ def check_multiline_safe(message: str, label: str = "messages") -> str | None:
     return None
 
 
-def get_live_draft() -> PendingWhatsAppDraft | None:
-    global pending_draft
+def get_live_draft(*, include_expired: bool = False) -> PendingWhatsAppDraft | None:
+    """Keep expired drafts for compose cleanup; never return them as sendable."""
     with state_lock:
-        if pending_draft is None:
-            return None
-        if time.monotonic() - pending_draft.created_at > DRAFT_TIMEOUT_SECONDS:
-            pending_draft = None
-            return None
-        return pending_draft
+        draft = pending_draft
+        if draft is not None and (
+            include_expired or time.monotonic() - draft.created_at <= DRAFT_TIMEOUT_SECONDS
+        ):
+            return draft
+        return None
 
 
 def get_pending_draft_receiver() -> str:
@@ -212,14 +212,6 @@ def set_pending_draft(draft: PendingWhatsAppDraft | None) -> None:
     global pending_draft
     with state_lock:
         pending_draft = draft
-
-
-def pop_pending_draft() -> PendingWhatsAppDraft | None:
-    global pending_draft
-    with state_lock:
-        draft = pending_draft
-        pending_draft = None
-        return draft
 
 
 def get_live_active_chat() -> ActiveWhatsAppChat | None:
@@ -669,29 +661,79 @@ def _select_header_button_from_list(buttons: list[Any], kind: HeaderButtonKind) 
     return aligned[idx]
 
 
+_COMPOSE_LABEL = "type a message to "
+
+
+def _chat_controls(win: Any, control_type: str, prefix: str) -> list[tuple[Any, str]]:
+    controls = []
+    for ctrl in win.descendants(control_type=control_type):
+        name = (ctrl.element_info.name or "").strip()
+        if name.casefold().startswith(prefix) and ctrl.is_visible():
+            controls.append((ctrl, name[len(prefix) :].strip()))
+    return controls
+
+
 def get_open_chat_name(root_pid: int) -> str:
     """Read the currently open WhatsApp chat contact name via UIA, or '' if unknown."""
     if not is_uia_available():
         return ""
     hwnds = find_webview_hwnds(root_pid)
-    if not hwnds:
+    if len(hwnds) != 1:
         return ""
     with _com_apartment():
         win = _uia_window(hwnds[0])
         if win is None:
             return ""
         try:
-            for ctrl in win.descendants(control_type="Edit"):
-                nm = (ctrl.element_info.name or "").strip()
-                if nm.lower().startswith("type a message to "):
-                    return nm[len("type a message to ") :].strip()
-            for ctrl in win.descendants(control_type="Button"):
-                nm = (ctrl.element_info.name or "").strip()
-                if nm.lower().startswith("contact info "):
-                    return nm[len("contact info ") :].strip()
+            controls = _chat_controls(win, "Edit", _COMPOSE_LABEL)
+            if not controls:
+                controls = _chat_controls(win, "Button", "contact info ")
+            return controls[0][1] if len(controls) == 1 else ""
         except Exception:
             return ""
-    return ""
+
+
+def read_chat_compose(
+    root_pid: int, receiver: str, *, take_focus: bool = False
+) -> str | None:
+    """Read the uniquely identified, focused compose control for this exact chat."""
+    return _read_chat_edit(root_pid, _COMPOSE_LABEL, receiver, take_focus=take_focus)
+
+
+def read_global_chat_search(root_pid: int) -> str | None:
+    """Read the focused Chats search box, never the in-chat or Calls search."""
+    return _read_chat_edit(root_pid, "search or start a new chat", "")
+
+
+def _read_chat_edit(
+    root_pid: int, prefix: str, suffix: str, *, take_focus: bool = False
+) -> str | None:
+    if not is_uia_available() or not is_whatsapp_foreground(root_pid):
+        return None
+    hwnds = find_webview_hwnds(root_pid)
+    if len(hwnds) != 1:
+        return None
+    with _com_apartment():
+        win = _uia_window(hwnds[0])
+        if win is None:
+            return None
+        try:
+            controls = _chat_controls(win, "Edit", prefix)
+            if len(controls) != 1:
+                return None
+            edit, name = controls[0]
+            if name.casefold() != suffix.strip().casefold() or not edit.is_enabled():
+                return None
+            if take_focus and not edit.has_keyboard_focus():
+                edit.set_focus()
+            if not edit.has_keyboard_focus() or not is_whatsapp_foreground(root_pid):
+                return None
+            value = _read_edit_value(edit)
+            if value is not None:
+                return value.replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            return None
+    return None
 
 
 def find_header_button_info(root_pid: int, kind: HeaderButtonKind) -> tuple[bool, str]:
@@ -714,7 +756,9 @@ def find_header_button_info(root_pid: int, kind: HeaderButtonKind) -> tuple[bool
         return True, ""
 
 
-def click_header_button(root_pid: int, kind: HeaderButtonKind) -> tuple[bool, str]:
+def click_header_button(
+    root_pid: int, kind: HeaderButtonKind, *, expected_chat: str | None = None
+) -> tuple[bool, str]:
     """Verify foreground focus, locate the exact header button, and invoke/click it."""
     if not is_uia_available():
         return False, "Windows UI Automation (pywinauto/pywin32) is not available"
@@ -733,12 +777,21 @@ def click_header_button(root_pid: int, kind: HeaderButtonKind) -> tuple[bool, st
             return False, f"UIA lookup failed ({type(exc).__name__})"
         if btn is None:
             return False, f"could not find an enabled '{kind}' button in this chat header"
-        if not is_whatsapp_foreground(root_pid):
-            return False, "WhatsApp lost foreground focus before clicking the button"
+
+        def can_activate() -> bool:
+            return (
+                expected_chat is None
+                or get_open_chat_name(root_pid).casefold() == expected_chat.casefold()
+            ) and is_whatsapp_foreground(root_pid)
+
+        if not can_activate():
+            return False, "WhatsApp lost focus or changed chats before clicking the button"
         try:
             btn.invoke()
             return True, ""
         except Exception:
+            if not can_activate():
+                return False, "WhatsApp lost focus or changed chats before clicking the button"
             try:
                 btn.click_input()
                 return True, ""

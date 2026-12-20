@@ -20,7 +20,7 @@ THE DESIGN HERE
       1. An action calls `request(...)` with a callable that does the real work.
       2. This module hands the UI a banner with CONFIRM / CANCEL and returns
          IMMEDIATELY with a sentence for the model to say out loud.
-      3. If — and only if — the user presses CONFIRM, the UI calls `resolve()`,
+      3. If — and only if — the user presses CONFIRM, the UI runs the callback for that banner,
          which runs the stored callable off the Qt thread.
 
     Nothing blocks. The model keeps talking while the banner is up, so this
@@ -48,21 +48,22 @@ TIMEOUT_SECONDS = 90.0
 
 @dataclass
 class _Pending:
-    key:     str
-    title:   str
-    detail:  str
-    run:     Callable[[], str]
-    at:      float
+    key: str
+    title: str
+    detail: str
+    run: Callable[[], str]
+    at: float
+    on_cancel: Callable[[], None] | None
 
 
 _pending: Optional[_Pending] = None
 _lock = threading.Lock()
 
-# Set once at startup by main.py. Signature: (title, detail) -> None for show,
+# Set once at startup by main.py. Signature: (title, detail, answer) -> None for show,
 # and () -> None for hide. Both are marshalled onto the Qt thread by the UI.
-_show_cb: Optional[Callable[[str, str], None]] = None
+_show_cb: Optional[Callable[[str, str, Callable[[bool], None]], None]] = None
 _hide_cb: Optional[Callable[[], None]] = None
-_log_cb:  Optional[Callable[[str], None]] = None
+_log_cb: Optional[Callable[[str], None]] = None
 
 
 def bind(show, hide, log=None) -> None:
@@ -79,7 +80,14 @@ def _log(msg: str) -> None:
             pass
 
 
-def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
+def request(
+    key: str,
+    title: str,
+    detail: str,
+    run: Callable[[], str],
+    *,
+    on_cancel: Callable[[], None] | None = None,
+) -> str:
     """Park an irreversible action behind the on-screen gate.
 
     Returns the sentence the tool should hand back to the model — phrased as an
@@ -90,18 +98,23 @@ def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
     if _show_cb is None:
         # No interface bound (headless, or a very early call). Refuse rather
         # than silently performing something irreversible.
-        return (f"I cannot confirm '{title}' right now because the interface is "
-                f"not available, so I have not done it.")
+        return (
+            f"I cannot confirm '{title}' right now because the interface is "
+            f"not available, so I have not done it."
+        )
 
+    pending = _Pending(
+        key=key, title=title, detail=detail, run=run, at=time.monotonic(), on_cancel=on_cancel
+    )
     with _lock:
-        _pending = _Pending(key=key, title=title, detail=detail,
-                            run=run, at=time.monotonic())
+        _pending = pending
 
     try:
-        _show_cb(title, detail)
+        _show_cb(title, detail, lambda accepted: resolve(accepted, pending))
     except Exception as e:
         with _lock:
-            _pending = None
+            if _pending is pending:
+                _pending = None
         return f"Could not ask for confirmation: {e}. Nothing was done."
 
     _log(f"SYS: Awaiting confirmation — {title}")
@@ -112,7 +125,7 @@ def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
     )
 
 
-def resolve(accepted: bool) -> None:
+def resolve(accepted: bool, expected: _Pending) -> None:
     """Called by the UI when the user presses CONFIRM or CANCEL.
 
     Runs the stored callable on a worker thread — this is invoked from the Qt
@@ -121,7 +134,9 @@ def resolve(accepted: bool) -> None:
     global _pending
 
     with _lock:
-        p, _pending = _pending, None
+        if _pending is not expected:
+            return
+        p, _pending = expected, None
 
     if _hide_cb:
         try:
@@ -129,10 +144,11 @@ def resolve(accepted: bool) -> None:
         except Exception:
             pass
 
-    if p is None:
-        return
+    expired = time.monotonic() - p.at > TIMEOUT_SECONDS
+    if (expired or not accepted) and p.on_cancel is not None:
+        p.on_cancel()
 
-    if time.monotonic() - p.at > TIMEOUT_SECONDS:
+    if expired:
         _log(f"SYS: Confirmation expired — {p.title}")
         return
 
@@ -147,8 +163,7 @@ def resolve(accepted: bool) -> None:
         except Exception as e:
             _log(f"ERR: {p.title} failed — {e}")
 
-    threading.Thread(target=_worker, daemon=True,
-                     name=f"confirm-{p.key}").start()
+    threading.Thread(target=_worker, daemon=True, name=f"confirm-{p.key}").start()
 
 
 def pending_title() -> str:

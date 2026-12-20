@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,7 +48,7 @@ def _require_pyautogui():
         raise RuntimeError("PyAutoGUI not installed. Run: pip install pyautogui")
 
 
-def _paste_text(text: str) -> None:
+def _paste_text(text: str, *, ready: Callable[[], bool] | None = None) -> bool:
     _require_pyautogui()
 
     os_name = _get_os()
@@ -57,10 +57,15 @@ def _paste_text(text: str) -> None:
     if _PYPERCLIP:
         pyperclip.copy(text)
         time.sleep(0.15)
+        if ready is not None and not ready():
+            return False
         pyautogui.hotkey(*paste_hotkey)
         time.sleep(0.1)
     else:
+        if ready is not None and not ready():
+            return False
         pyautogui.write(text, interval=0.03)
+    return True
 
 
 def _clear_and_paste(text: str) -> None:
@@ -170,7 +175,7 @@ def _fold_receiver(name: str) -> str:
 
 def _check_multiline_safe(message: str) -> str | None:
     """Block multiline typing when pyperclip is missing (write() turns \\n into Enter)."""
-    if "\n" in message and not _PYPERCLIP:
+    if ("\n" in message or "\r" in message) and not _PYPERCLIP:
         return (
             "pyperclip is not installed, so multiline messages cannot be safely "
             "drafted without pressing Enter on newlines"
@@ -200,10 +205,6 @@ def _clear_active_chat() -> None:
 
 def _invalidate_if_pid_changed(current_pid: int | None) -> None:
     wa.invalidate_if_pid_changed(current_pid)
-
-
-def _can_reuse_active_chat(receiver_key: str, pid: int) -> bool:
-    return wa.can_reuse_active_chat(receiver_key, pid)
 
 
 def _is_recent_duplicate(receiver_key: str, msg_hash: str) -> bool:
@@ -335,15 +336,60 @@ def _refocus_app(app_name: str) -> bool:
     return _focus_app_pid(app_name) is not None
 
 
-def _clear_text_box() -> None:
-    """Select all and delete text in the currently focused input box."""
+def _clear_verified_text(read: Callable[[], str | None], expected: str) -> bool:
+    """Clear the identified input only while it still contains the expected text."""
+    if read() != expected:
+        return False
+    if expected:
+        select_all = ("command", "a") if _get_os() == "mac" else ("ctrl", "a")
+        pyautogui.hotkey(*select_all)
+        if read() != expected:
+            return False
+        pyautogui.press("delete")
+    return read() == ""
+
+
+def _clear_compose(pid: int, receiver: str, expected: str) -> bool:
+    return _clear_verified_text(lambda: wa.read_chat_compose(pid, receiver), expected)
+
+
+def _select_whatsapp_chat(pid: int, receiver: str) -> bool:
     _require_pyautogui()
-    os_name = _get_os()
-    select_all = ("command", "a") if os_name == "mac" else ("ctrl", "a")
-    pyautogui.hotkey(*select_all)
-    time.sleep(0.1)
-    pyautogui.press("delete")
-    time.sleep(0.1)
+    if not _is_whatsapp_foreground(pid) or "\n" in receiver or "\r" in receiver:
+        return False
+
+    def read_search() -> str | None:
+        return wa.read_global_chat_search(pid)
+
+    search_hotkey = ("command", "f") if _get_os() == "mac" else ("ctrl", "f")
+    pyautogui.hotkey(*search_hotkey)
+    time.sleep(0.5)
+    before = read_search()
+    if before is None or not _clear_verified_text(read_search, before):
+        return False
+    query = receiver.strip()
+    if not _paste_text(query, ready=lambda: read_search() == ""):
+        return False
+    time.sleep(1.0)
+    if read_search() != query:
+        return False
+    pyautogui.press("enter")
+    time.sleep(0.8)
+    return True
+
+
+def _compose_failure(receiver: str) -> str:
+    return outcome.failed(
+        "send_message",
+        "could not verify the expected WhatsApp chat, focused compose box, and text; "
+        "open the chat and check the message box before trying again",
+        platform="WhatsApp",
+        to=receiver,
+    )
+
+
+def _compose_text(message: str) -> str:
+    return message.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _say(player, prompt: str) -> None:
@@ -381,202 +427,63 @@ def _whatsapp_status() -> str:
     )
 
 
-def _read_focused_box_text() -> str | None:
-    """Read text from the focused input box via sentinel clipboard probe.
-
-    Returns:
-      - `""` when the box is empty (clipboard still holds sentinel after Ctrl+C).
-      - the copied text when non-empty.
-      - `None` when pyperclip is unavailable or clipboard access fails.
-    Restores the user's previous clipboard contents in `finally`.
-    """
-    if not _PYPERCLIP:
-        return None
+def _refocus_and_send(draft: _PendingWhatsAppDraft) -> tuple[str, int | None]:
+    """Submit only the recorded text in the verified recipient's compose box."""
     _require_pyautogui()
-    try:
-        prev_clip = pyperclip.paste()
-    except Exception:
-        prev_clip = None
-
-    sentinel = f"__OA_PROBE_{uuid.uuid4().hex}__"
-    os_name = _get_os()
-    select_all = ("command", "a") if os_name == "mac" else ("ctrl", "a")
-    copy_key = ("command", "c") if os_name == "mac" else ("ctrl", "c")
-
-    try:
-        pyperclip.copy(sentinel)
-        time.sleep(0.06)
-        pyautogui.hotkey(*select_all)
-        time.sleep(0.08)
-        pyautogui.hotkey(*copy_key)
-        time.sleep(0.12)
-        val = pyperclip.paste()
-        if val == sentinel:
-            return ""
-        return str(val)
-    except Exception:
-        return None
-    finally:
-        if prev_clip is not None:
-            try:
-                pyperclip.copy(prev_clip)
-            except Exception:
-                pass
-
-
-def _refocus_and_send(
-    app_name: str,
-    receiver: str,
-    expected_pid: int | None = None,
-    expected_text: str | None = None,
-) -> tuple[str, int | None]:
-    """Refocus the target messaging app, press Enter, and verify the box emptied.
-
-    For WhatsApp, runs a sentinel clipboard read-back BEFORE and AFTER pressing
-    Enter so we return:
-      - `status=done (verified=true)` when the compose box had text and emptied
-        after pressing Enter (message actually left the box).
-      - `status=failed` when the box was empty/not focused, focus was lost, or
-        the exact same draft is still sitting in the box after pressing Enter.
-      - `status=unverified` only if clipboard read-back is unavailable or ambiguous.
-    """
-    _require_pyautogui()
-    is_wa = app_name.lower().strip() == "whatsapp"
-    pid = _focus_app_pid(app_name)
+    receiver = draft.receiver
+    pid = _focus_app_pid("WhatsApp")
     if pid is None:
-        return (
-            outcome.failed(
-                "send_message",
-                f"could not refocus {app_name} to send the draft - nothing was sent; "
-                f"the draft may still be in the text box",
-                platform=app_name,
-                to=receiver,
-            ),
-            None,
-        )
-    if expected_pid is not None and pid != expected_pid:
+        return _focus_lost_failure("sending the draft", receiver), None
+    if draft.pid is not None and pid != draft.pid:
         _invalidate_if_pid_changed(pid)
-        return (
-            outcome.failed(
-                "send_message",
-                f"{app_name} appears to have restarted since drafting - nothing was sent",
-                platform=app_name,
-                to=receiver,
-            ),
-            pid,
-        )
+        return outcome.failed(
+            "send_message",
+            "WhatsApp appears to have restarted since drafting - nothing was sent",
+            platform="WhatsApp",
+            to=receiver,
+        ), pid
 
     time.sleep(0.35)
-    if is_wa and not _is_whatsapp_foreground(pid):
-        return (
-            outcome.failed(
-                "send_message",
-                "WhatsApp lost foreground focus before pressing Send - nothing was sent; "
-                "the draft may still be in the text box",
-                platform=app_name,
-                to=receiver,
-            ),
-            pid,
-        )
+    expected = _compose_text(draft.message)
+    if not expected.strip() or wa.read_chat_compose(pid, receiver) != expected:
+        return _compose_failure(receiver), pid
 
-    before: str | None = None
-    if is_wa:
-        before = _read_focused_box_text()
-        if before is not None:
-            if not before.strip():
-                return (
-                    outcome.failed(
-                        "send_message",
-                        "the WhatsApp message box was empty or not focused, so nothing was sent",
-                        platform=app_name,
-                        to=receiver,
-                    ),
-                    pid,
-                )
-            if (
-                expected_text
-                and expected_text.strip() not in before
-                and len(before) > len(expected_text) * 2 + 40
-            ):
-                return (
-                    outcome.failed(
-                        "send_message",
-                        "the focused WhatsApp element does not look like the draft message box, "
-                        "so nothing was sent",
-                        platform=app_name,
-                        to=receiver,
-                    ),
-                    pid,
-                )
-
-    if is_wa and not _is_whatsapp_foreground(pid):
-        return (
-            outcome.failed(
-                "send_message",
-                "WhatsApp lost foreground focus before pressing Send - nothing was sent; "
-                "the draft may still be in the text box",
-                platform=app_name,
-                to=receiver,
-            ),
-            pid,
-        )
+    if time.monotonic() - draft.created_at > _DRAFT_TIMEOUT_SECONDS:
+        return outcome.failed(
+            "send_message",
+            "the WhatsApp draft expired before sending",
+            platform="WhatsApp",
+            to=receiver,
+        ), pid
 
     pyautogui.press("enter")
-
-    if not is_wa:
-        time.sleep(0.3)
-        return (
-            outcome.unverified(
-                "send_message",
-                f"the draft was submitted in {app_name} after refocusing, but delivery "
-                f"cannot be confirmed automatically",
-                platform=app_name,
-                to=receiver,
-            ),
-            pid,
-        )
-
-    # Verify the compose box actually emptied (retry once for slow UI settling).
-    after: str | None = None
+    after = None
     for delay in (0.45, 0.45):
         time.sleep(delay)
-        if not _is_whatsapp_foreground(pid):
-            break
-        after = _read_focused_box_text()
-        if after is None or not after.strip():
+        after = wa.read_chat_compose(pid, receiver)
+        if after in ("", None):
             break
 
-    if before is not None and before.strip() and after is not None and not after.strip():
-        return (
-            outcome.done(
-                "send_message",
-                platform=app_name,
-                to=receiver,
-                verified=True,
-            ),
-            pid,
-        )
-
-    if after is not None and before is not None and after.strip() == before.strip():
-        return (
-            outcome.failed(
-                "send_message",
-                "the message was NOT sent - the draft is still in the WhatsApp message box",
-                platform=app_name,
-                to=receiver,
-            ),
-            pid,
-        )
-
-    return (
-        outcome.unverified(
+    if after == "":
+        return outcome.done(
             "send_message",
-            "Enter was pressed in WhatsApp, but the message box could not be verified empty",
-            platform=app_name,
+            platform="WhatsApp",
             to=receiver,
-        ),
-        pid,
-    )
+            verified=True,
+        ), pid
+    if after == expected:
+        return outcome.failed(
+            "send_message",
+            "the message was NOT sent - the draft is still in the WhatsApp message box",
+            platform="WhatsApp",
+            to=receiver,
+        ), pid
+    return outcome.unverified(
+        "send_message",
+        "Enter was pressed in WhatsApp, but the message box could not be verified empty",
+        platform="WhatsApp",
+        to=receiver,
+    ), pid
 
 
 def _draft_whatsapp(receiver: str, message: str, player=None) -> str:
@@ -597,7 +504,7 @@ def _draft_whatsapp(receiver: str, message: str, player=None) -> str:
         receiver_key = _fold_receiver(receiver)
         existing = _get_live_draft()
         if existing is not None:
-            if existing.receiver_key == receiver_key:
+            if existing.receiver.strip().casefold() == receiver.strip().casefold():
                 return _edit_whatsapp_draft_locked(message, player=player)
             return outcome.ask(
                 "send_message",
@@ -617,58 +524,57 @@ def _draft_whatsapp(receiver: str, message: str, player=None) -> str:
                 to=receiver,
             )
 
-        pid = _focus_whatsapp_strict()
-        if pid is not None:
-            _invalidate_if_pid_changed(pid)
-            open_name = wa.get_open_chat_name(pid)
-            header_matches = bool(open_name and _fold_receiver(open_name) == receiver_key)
-            can_tier1 = (header_matches or _can_reuse_active_chat(receiver_key, pid)) and (
-                not open_name or header_matches
+        expired = wa.get_live_draft(include_expired=True)
+        if expired is not None and expired.receiver.strip().casefold() != receiver.strip().casefold():
+            return outcome.ask(
+                "send_message",
+                f"the expired WhatsApp draft for {expired.receiver} may still be in the "
+                "message box; open that chat and cancel it before drafting for another recipient",
+                platform="WhatsApp",
+                to=receiver,
             )
-            if can_tier1:
-                # Tier 1 (fast): same WhatsApp PID and verified/active chat already open.
-                tier = 1
-                time.sleep(0.25)
-                if not _is_whatsapp_foreground(pid):
-                    return _focus_lost_failure("typing the draft", receiver)
-                _paste_text(message)
-                time.sleep(0.2)
-            else:
-                # Tier 2 (switch): WhatsApp already open, different chat / expired / restarted.
-                tier = 2
-                time.sleep(0.35)
-                if not _is_whatsapp_foreground(pid):
-                    return _focus_lost_failure("searching for the contact", receiver)
-                _search_in_app(receiver)
-                pyautogui.press("enter")
-                time.sleep(0.8)
-                if not _is_whatsapp_foreground(pid):
-                    return _focus_lost_failure("typing the draft", receiver)
-                _paste_text(message)
-                time.sleep(0.2)
-        else:
-            # Tier 3 (cold or tray-hidden): wake/launch WhatsApp and wait until verified foreground.
+
+        if not wa.is_uia_available():
+            return outcome.failed(
+                "send_message",
+                "verifying the WhatsApp compose box requires Windows UI Automation",
+                platform="WhatsApp",
+                to=receiver,
+            )
+
+        pid = _focus_whatsapp_strict()
+        tier = 2
+        if pid is None:
             tier = 3
-            _invalidate_if_pid_changed(None)
             pid = _launch_and_focus_whatsapp()
             if pid is None:
-                return outcome.failed(
-                    "send_message",
-                    "WhatsApp could not be brought to the foreground, so nothing was typed "
-                    "and no message was sent",
-                    platform="WhatsApp",
-                    to=receiver,
-                )
-            time.sleep(0.5)
-            if not _is_whatsapp_foreground(pid):
                 return _focus_lost_failure("searching for the contact", receiver)
-            _search_in_app(receiver)
-            pyautogui.press("enter")
-            time.sleep(0.8)
-            if not _is_whatsapp_foreground(pid):
-                return _focus_lost_failure("typing the draft", receiver)
-            _paste_text(message)
-            time.sleep(0.2)
+        else:
+            open_name = wa.get_open_chat_name(pid)
+            if open_name.casefold() == receiver.strip().casefold():
+                tier = 1
+        _invalidate_if_pid_changed(pid)
+
+        if tier != 1 and not _select_whatsapp_chat(pid, receiver):
+            return outcome.failed(
+                "send_message",
+                "could not verify the WhatsApp contact search field or its text",
+                platform="WhatsApp",
+                to=receiver,
+            )
+
+        before = wa.read_chat_compose(pid, receiver, take_focus=tier != 1)
+        if before != "":
+            if (
+                before is None
+                or expired is None
+                or before != _compose_text(expired.message)
+                or not _clear_compose(pid, receiver, before)
+            ):
+                return _compose_failure(receiver)
+
+        if not _paste_text(message, ready=lambda: wa.read_chat_compose(pid, receiver) == ""):
+            return _compose_failure(receiver)
 
         _set_active_chat(receiver, pid)
         wa.set_pending_draft(
@@ -723,7 +629,6 @@ def _confirm_whatsapp_draft() -> str:
                 )
             elapsed = time.monotonic() - draft.created_at
             if elapsed > _DRAFT_TIMEOUT_SECONDS:
-                wa.pending_draft = None
                 return outcome.failed(
                     "send_message",
                     "the pending WhatsApp draft confirmation expired - nothing was sent",
@@ -737,26 +642,13 @@ def _confirm_whatsapp_draft() -> str:
                     platform="WhatsApp",
                     to=draft.receiver,
                 )
-            # Atomically clear before pressing Enter so duplicate confirms cannot double-send.
-            wa.pending_draft = None
-
-        result, pid = _refocus_and_send(
-            "WhatsApp",
-            draft.receiver,
-            expected_pid=draft.pid,
-            expected_text=draft.message,
-        )
+        result, pid = _refocus_and_send(draft)
         if not result.startswith(f"status={outcome.FAILED} "):
+            wa.set_pending_draft(None)
             _record_last_sent(draft.receiver_key, draft.message_hash)
             _set_active_chat(draft.receiver, pid)
-        else:
-            if pid is None:
-                _clear_active_chat()
-            elif "still in the WhatsApp message box" in result:
-                # Proven NOT sent — restore draft so the user can retry or discard.
-                with _draft_lock:
-                    if wa.pending_draft is None:
-                        wa.pending_draft = draft
+        elif pid is None:
+            _clear_active_chat()
         return result
     finally:
         _ui_lock.release()
@@ -796,10 +688,10 @@ def _edit_whatsapp_draft_locked(new_message: str, player=None) -> str:
         )
 
     time.sleep(0.35)
-    if not _is_whatsapp_foreground(pid):
-        return _focus_lost_failure("editing the draft", draft.receiver)
-    _clear_and_paste(new_message)
-    time.sleep(0.2)
+    if not _clear_compose(pid, draft.receiver, _compose_text(draft.message)):
+        return _compose_failure(draft.receiver)
+    if not _paste_text(new_message, ready=lambda: wa.read_chat_compose(pid, draft.receiver) == ""):
+        return _compose_failure(draft.receiver)
 
     _set_active_chat(draft.receiver, pid)
     wa.set_pending_draft(
@@ -855,7 +747,7 @@ def _cancel_whatsapp_draft() -> str:
         )
 
     try:
-        draft = wa.pop_pending_draft()
+        draft = wa.get_live_draft(include_expired=True)
 
         if draft is None:
             return outcome.failed(
@@ -870,8 +762,7 @@ def _cancel_whatsapp_draft() -> str:
             _clear_active_chat()
             return outcome.failed(
                 "send_message",
-                "the draft was discarded from memory, but WhatsApp could not be "
-                "refocused to clear the text box - please clear it manually",
+                "WhatsApp could not be refocused to clear the draft - please open the chat",
                 platform="WhatsApp",
                 to=draft.receiver,
             )
@@ -885,9 +776,14 @@ def _cancel_whatsapp_draft() -> str:
             )
 
         time.sleep(0.35)
-        if not _is_whatsapp_foreground(pid):
-            return _focus_lost_failure("clearing the draft", draft.receiver)
-        _clear_text_box()
+        before = wa.read_chat_compose(pid, draft.receiver)
+        if before != "" and (
+            before is None
+            or before != _compose_text(draft.message)
+            or not _clear_compose(pid, draft.receiver, before)
+        ):
+            return _compose_failure(draft.receiver)
+        wa.set_pending_draft(None)
         _set_active_chat(draft.receiver, pid)
 
         return outcome.done(
@@ -1148,7 +1044,7 @@ def send_message(
     if _is_whatsapp_platform(platform):
         existing = _get_live_draft()
         if existing is not None:
-            if existing.receiver_key == _fold_receiver(receiver):
+            if existing.receiver.strip().casefold() == receiver.strip().casefold():
                 return _edit_whatsapp_draft(message_text, player=player)
             return outcome.ask(
                 "send_message",

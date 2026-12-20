@@ -58,10 +58,26 @@ def _patch_desktop(monkeypatch: pytest.MonkeyPatch, pids: list[int] | None = Non
         "fg_pid": None,
         "children": {},
         "matches": None,  # optional explicit list[_FakeMatch]
-        "box_reads": ["Hi", ""],  # pre-send non-empty, post-send empty
+        "box_reads": [],
+        "box": "",
+        "chat": "",
+        "compose_focused": True,
+        "submitted": [],
     }
+
+    def _press(key: str) -> None:
+        events.append(f"press:{key}")
+        if key == "delete":
+            state["box"] = ""
+        if key == "enter":
+            if "search_target" in state:
+                state["chat"] = state.pop("search_target")
+            elif state["compose_focused"]:
+                state["submitted"].append(state["box"])
+                state["box"] = ""
+
     fake_pyautogui = SimpleNamespace(
-        press=lambda key: events.append(f"press:{key}"),
+        press=_press,
         hotkey=lambda *keys: events.append(f"hotkey:{'+'.join(keys)}"),
         write=lambda text, **_kw: events.append(f"write:{text}"),
     )
@@ -100,11 +116,36 @@ def _patch_desktop(monkeypatch: pytest.MonkeyPatch, pids: list[int] | None = Non
         out.update(state["children"].get(int(root_pid), ()))
         return out
 
-    def _read_box() -> str | None:
+    def _read_box(pid: int, receiver: str, *, take_focus: bool = False) -> str | None:
+        if (
+            not sm._is_whatsapp_foreground(pid)
+            or state["chat"].casefold() != receiver.strip().casefold()
+        ):
+            return None
+        if take_focus:
+            state["compose_focused"] = True
+        if not state["compose_focused"]:
+            return None
         reads = state["box_reads"]
-        if reads:
-            return reads.pop(0)
-        return ""
+        return reads.pop(0) if reads else state["box"]
+
+    def _search(query: str) -> None:
+        events.append(f"search:{query}")
+        state["search_target"] = query.strip()
+
+    def _select(pid: int, query: str) -> bool:
+        if not sm._is_whatsapp_foreground(pid):
+            return False
+        _search(query)
+        _press("enter")
+        return True
+
+    def _paste(text: str, *, ready=None) -> bool:
+        if ready is not None and not ready():
+            return False
+        events.append(f"paste:{text}")
+        state["box"] += text
+        return True
 
     monkeypatch.setattr(sm, "_PYAUTOGUI", True)
     monkeypatch.setattr(sm, "_PYPERCLIP", True)
@@ -113,15 +154,52 @@ def _patch_desktop(monkeypatch: pytest.MonkeyPatch, pids: list[int] | None = Non
     monkeypatch.setattr(sm.time, "sleep", lambda _s: None)
     monkeypatch.setattr(sm, "_open_app", _open)
     monkeypatch.setattr(sm, "_trigger_whatsapp_launch", _trigger_launch)
-    monkeypatch.setattr(sm, "_search_in_app", lambda q: events.append(f"search:{q}"))
-    monkeypatch.setattr(sm, "_paste_text", lambda t: events.append(f"paste:{t}"))
+    monkeypatch.setattr(sm, "_search_in_app", _search)
+    monkeypatch.setattr(sm, "_select_whatsapp_chat", _select)
+    monkeypatch.setattr(sm, "_paste_text", _paste)
     monkeypatch.setattr(sm.appidentity, "running", _running)
     monkeypatch.setattr(sm.appidentity, "focus", _focus)
     monkeypatch.setattr(sm.screenview, "foreground_pid", _fg_pid)
     monkeypatch.setattr(sm, "_whatsapp_allowed_pids", _allowed_pids)
-    monkeypatch.setattr(sm, "_read_focused_box_text", _read_box)
-    monkeypatch.setattr(wa, "get_open_chat_name", lambda _pid: "")
+    monkeypatch.setattr(wa, "is_uia_available", lambda: True)
+    monkeypatch.setattr(wa, "read_chat_compose", _read_box)
+    monkeypatch.setattr(wa, "get_open_chat_name", lambda _pid: state["chat"])
     return events, state
+
+
+def test_search_hotkey_does_not_clear_or_press_enter_in_compose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    select = sm._select_whatsapp_chat
+    events, state = _patch_desktop(monkeypatch, pids=[2002])
+    state.update(fg_pid=2002, box="Do not send")
+    monkeypatch.setattr(wa, "read_global_chat_search", lambda _pid: None)
+
+    assert not select(2002, "Abhi")
+    assert events == ["hotkey:ctrl+f"]
+    assert state["box"] == "Do not send"
+
+
+def test_uia_compose_requires_exact_chat_and_keyboard_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compose = MagicMock()
+    compose.element_info.name = "Type a message to San-ju"
+    compose.get_value.return_value = "Hi"
+    search = MagicMock()
+    search.element_info.name = "Search or start a new chat"
+    win = SimpleNamespace(descendants=lambda **_kwargs: [compose, search])
+    monkeypatch.setattr(wa, "is_uia_available", lambda: True)
+    monkeypatch.setattr(wa, "is_whatsapp_foreground", lambda _pid: True)
+    monkeypatch.setattr(wa, "find_webview_hwnds", lambda _pid: [1])
+    monkeypatch.setattr(wa, "_uia_window", lambda _hwnd: win)
+
+    compose.has_keyboard_focus.return_value = False
+    assert wa.read_chat_compose(1, "San-ju") is None
+    compose.get_value.assert_not_called()
+    compose.has_keyboard_focus.return_value = True
+    assert wa.read_chat_compose(1, "Sanju") is None
+    assert wa.read_chat_compose(1, "San-ju") == "Hi"
 
 
 def test_is_whatsapp_match_rejects_antigravity_and_browser_tabs() -> None:
@@ -357,7 +435,7 @@ def test_pid_change_invalidates_active_chat_and_pending_draft(
     sm._draft_whatsapp("Sanju", "Hi", player=player)
     now[0] = 103.0
 
-    state["pids"] = [3003]
+    state.update(pids=[3003], chat="", box="")
     events.clear()
     confirm_res = sm.send_message({"platform": "whatsapp", "mode": "confirm"})
     assert confirm_res.startswith(f"status={outcome.FAILED} ")
@@ -372,7 +450,7 @@ def test_pid_change_invalidates_active_chat_and_pending_draft(
     assert "launch:WhatsApp" not in events
 
 
-def test_active_chat_ttl_expiry_forces_tier2_research(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verified_open_chat_reuses_chat_after_cache_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
     events, _state = _patch_desktop(monkeypatch, pids=[2002])
     now = [100.0]
     monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
@@ -385,8 +463,8 @@ def test_active_chat_ttl_expiry_forces_tier2_research(monkeypatch: pytest.Monkey
     events.clear()
     now[0] = 103.0 + sm._ACTIVE_CHAT_TTL_SECONDS + 1.0
     res2 = sm._draft_whatsapp("Sanju", "Still there?", player=player)
-    assert "tier=2" in res2
-    assert "search:Sanju" in events
+    assert "tier=1" in res2
+    assert "search:Sanju" not in events
     assert "launch:WhatsApp" not in events
 
 
@@ -565,76 +643,91 @@ def test_send_aborts_if_wrong_large_element_focused(monkeypatch: pytest.MonkeyPa
     assert "press:enter" not in events
 
 
-def test_send_returns_unverified_when_clipboard_probe_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("reads", "status", "enter_count"),
+    [
+        ([None], outcome.FAILED, 0),
+        (["Hi", None], outcome.UNVERIFIED, 1),
+        (["Hi plus extra"], outcome.FAILED, 0),
+    ],
+)
+def test_send_requires_exact_readback_before_enter(
+    monkeypatch: pytest.MonkeyPatch, reads: list[str | None], status: str, enter_count: int
 ) -> None:
-    _events, state = _patch_desktop(monkeypatch, pids=[2002])
+    events, state = _patch_desktop(monkeypatch, pids=[2002])
     now = [100.0]
     monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+    sm._draft_whatsapp("Sanju", "Hi")
+    events.clear()
 
-    sm._draft_whatsapp("Sanju", "Hi", player=_FakePlayer())
     now[0] = 103.0
-    state["box_reads"] = [None, None]
-
+    state["box_reads"] = reads
     res = sm.send_message({"platform": "whatsapp", "mode": "confirm"})
-    assert res.startswith(f"status={outcome.UNVERIFIED} ")
+    assert res.startswith(f"status={status} ")
+    assert events.count("press:enter") == enter_count
 
 
-def test_send_stays_unverified_when_pre_read_fails_but_post_read_is_empty(
+@pytest.mark.parametrize("wrong_chat", [True, False])
+def test_draft_operations_require_recipient_and_focused_compose(
+    monkeypatch: pytest.MonkeyPatch, wrong_chat: bool
+) -> None:
+    events, state = _patch_desktop(monkeypatch, pids=[2002])
+    now = [100.0]
+    monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+    sm._draft_whatsapp("Sanju", "Hi")
+    events.clear()
+    now[0] = 103.0
+    if wrong_chat:
+        state["chat"] = "Someone else"
+    else:
+        state["compose_focused"] = False
+    for mode in ("confirm", "edit", "cancel"):
+        result = sm.send_message({"platform": "whatsapp", "mode": mode, "message_text": "Other"})
+        assert result.startswith(f"status={outcome.FAILED} ")
+    assert state["box"] == "Hi"
+    assert wa.get_live_draft() is not None
+    assert all(event.startswith(("running:", "focus:")) for event in events)
+
+
+def test_expired_draft_is_replaced_and_only_new_text_is_submitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events, state = _patch_desktop(monkeypatch, pids=[2002])
     now = [100.0]
     monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+    assert "tier=2" in sm._draft_whatsapp("Sanju", "Expired")
+    now[0] += sm._DRAFT_TIMEOUT_SECONDS + 1
+    assert wa.get_live_draft() is None
+    assert "expired" in sm.send_message({"platform": "whatsapp", "mode": "confirm"})
+    assert not state["submitted"]
 
-    sm._draft_whatsapp("Sanju", "Hi", player=_FakePlayer())
+    state["compose_focused"] = False
     events.clear()
-    now[0] = 103.0
-    # The pre-read is unavailable; an empty post-read alone cannot prove a send.
-    state["box_reads"] = [None, ""]
+    assert sm._draft_whatsapp("Sanju", "New").startswith(f"status={outcome.FAILED} ")
+    assert "press:delete" not in events
+    assert "paste:New" not in events
+    assert state["box"] == "Expired"
 
-    res = sm.send_message({"platform": "whatsapp", "mode": "confirm"})
-    assert res.startswith(f"status={outcome.UNVERIFIED} ")
-    assert "verified=true" not in res
-    assert events.count("press:enter") == 1
-
-
-def test_read_focused_box_text_sentinel_and_clipboard_restore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    clip = {"val": "original clipboard"}
-    fake_clip = SimpleNamespace(
-        paste=lambda: clip["val"],
-        copy=lambda v: clip.__setitem__("val", v),
+    state["compose_focused"] = True
+    assert "tier=1" in sm._draft_whatsapp("Sanju", "New")
+    now[0] += 3
+    assert sm.send_message({"platform": "whatsapp", "mode": "confirm"}).startswith(
+        f"status={outcome.DONE} "
     )
-    hotkeys: list[tuple[str, ...]] = []
-    fake_gui = SimpleNamespace(
-        hotkey=lambda *keys: hotkeys.append(keys),
-    )
-    monkeypatch.setattr(sm, "_PYPERCLIP", True)
-    monkeypatch.setattr(sm, "_PYAUTOGUI", True)
-    monkeypatch.setattr(sm, "_get_os", lambda: "windows")
-    monkeypatch.setattr(sm, "pyperclip", fake_clip)
-    monkeypatch.setattr(sm, "pyautogui", fake_gui)
-    monkeypatch.setattr(sm.time, "sleep", lambda _s: None)
+    assert state["submitted"] == ["New"]
 
-    # Empty box: Ctrl+C leaves the sentinel untouched -> returns "" and restores clipboard.
-    assert sm._read_focused_box_text() == ""
-    assert clip["val"] == "original clipboard"
-    assert hotkeys == [("ctrl", "a"), ("ctrl", "c")]
 
-    # Non-empty box: Ctrl+C overwrites clipboard with box text -> returns it and restores.
-    hotkeys.clear()
+def test_unverified_search_result_receives_no_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    events, state = _patch_desktop(monkeypatch, pids=[2002])
 
-    def _hotkey_copy(*keys: str) -> None:
-        hotkeys.append(keys)
-        if keys == ("ctrl", "c"):
-            clip["val"] = "ഹായ്"
+    def wrong_result(_pid: int, _query: str) -> bool:
+        state["chat"] = "Other"
+        return True
 
-    fake_gui_copy = SimpleNamespace(hotkey=_hotkey_copy)
-    monkeypatch.setattr(sm, "pyautogui", fake_gui_copy)
-    assert sm._read_focused_box_text() == "ഹായ്"
-    assert clip["val"] == "original clipboard"
+    monkeypatch.setattr(sm, "_select_whatsapp_chat", wrong_result)
+    assert sm._draft_whatsapp("Sanju", "Hi").startswith(f"status={outcome.FAILED} ")
+    assert "paste:Hi" not in events
+    assert wa.get_live_draft() is None
 
 
 def test_duplicate_send_guard_blocks_identical_message_within_15s(
@@ -665,11 +758,6 @@ def test_refocus_failure_does_not_press_enter_or_clear(monkeypatch: pytest.Monke
     events, state = _patch_desktop(monkeypatch, pids=[2002])
     state["focus_ok"] = False
 
-    res, pid = sm._refocus_and_send("WhatsApp", "Sanju")
-    assert res.startswith(f"status={outcome.FAILED} ")
-    assert pid is None
-    assert "press:enter" not in events
-
     with wa.state_lock:
         wa.pending_draft = wa.PendingWhatsAppDraft(
             receiver="Sanju",
@@ -679,6 +767,9 @@ def test_refocus_failure_does_not_press_enter_or_clear(monkeypatch: pytest.Monke
             pid=2002,
             created_at=100.0,
         )
+    res = sm.send_message({"platform": "whatsapp", "mode": "confirm"})
+    assert res.startswith(f"status={outcome.FAILED} ")
+    assert "press:enter" not in events
     events.clear()
     res_cancel = sm.send_message({"platform": "whatsapp", "mode": "cancel"})
     assert res_cancel.startswith(f"status={outcome.FAILED} ")

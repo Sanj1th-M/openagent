@@ -196,12 +196,12 @@ class JarvisUI:
             return
         self._win._screen_share_sig.emit(bool(active))
 
-    def show_confirm(self, title: str, detail: str) -> None:
+    def show_confirm(self, title: str, detail: str, answer) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
         if self._is_closing():
             return
-        self._win._confirm_sig.emit(str(title)[:120], str(detail)[:300])
+        self._win._confirm_sig.emit(str(title)[:120], str(detail)[:300], answer)
 
     def hide_confirm(self) -> None:
         """Thread-safe: take the gate down."""

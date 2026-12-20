@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from core import outcome, plugin_loader
+from core import confirm, outcome, plugin_loader
 from plugins import _whatsapp_core as wa
 from plugins import whatsapp_call as wc
 from plugins import whatsapp_search as ws
@@ -145,7 +145,7 @@ def _patch_wa_env(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], dict[str,
         wa.set_active_chat(contact, state["pid"])
         return state["pid"], state["tier"], None
 
-    def _click_header(pid: int, kind: str):
+    def _click_header(pid: int, kind: str, *, expected_chat: str | None = None):
         events.append(f"click_header:{pid}:{kind}")
         if not state["btn_found"]:
             return False, state["btn_err"] or "missing"
@@ -210,7 +210,22 @@ def _patch_wa_env(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], dict[str,
     monkeypatch.setattr(wa, "clear_and_paste", lambda q: events.append(f"clear_and_paste:{q}"))
     monkeypatch.setattr(wa, "find_in_chat_search_input", lambda _pid: None)
     monkeypatch.setattr(wa, "click_in_chat_nav", _nav)
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(
+        confirm, "_show_cb", lambda _title, _detail, answer: state.update(answer=answer)
+    )
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", lambda message: state.update(confirm_log=message))
     return events, state
+
+
+def _approve(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> str:
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            confirm.threading, "Thread", lambda *, target, **_: SimpleNamespace(start=target)
+        )
+        state["answer"](True)
+    return str(state.get("confirm_log", ""))
 
 
 # ── Plugin loader checks ─────────────────────────────────────────────────────
@@ -238,6 +253,22 @@ def test_select_header_button_exact_live_names() -> None:
     assert wa._select_header_button_from_list(buttons, "voice") is buttons[1]
     assert wa._select_header_button_from_list(buttons, "search") is buttons[2]
     assert wa._select_header_button_from_list(buttons, "menu") is buttons[3]
+
+
+def test_header_click_rechecks_chat_after_button_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    invoked = []
+    btn = SimpleNamespace(invoke=lambda: invoked.append(True))
+    monkeypatch.setattr(wa, "is_uia_available", lambda: True)
+    monkeypatch.setattr(wa, "is_whatsapp_foreground", lambda _pid: True)
+    monkeypatch.setattr(wa, "find_webview_hwnds", lambda _pid: [1])
+    monkeypatch.setattr(wa, "_uia_window", lambda _hwnd: object())
+    monkeypatch.setattr(wa, "_chat_header_buttons", lambda _win: [])
+    monkeypatch.setattr(wa, "_select_header_button_from_list", lambda *_args: btn)
+    monkeypatch.setattr(wa, "get_open_chat_name", lambda _pid: "Other")
+
+    clicked, _ = wa.click_header_button(1, "voice", expected_chat="Sanju")
+    assert not clicked
+    assert invoked == []
 
 
 def test_select_header_button_localized_row_fallback() -> None:
@@ -474,10 +505,46 @@ def test_call_path_a_uses_chat_header_when_same_chat_open(
     assert not any(e.startswith("search_calls:") for e in events)
 
     now[0] = 103.0
-    ok = wc.run({"mode": "confirm"}, player=player)
-    assert ok.startswith(f"status={outcome.DONE} ")
+    ok = _approve(monkeypatch, state)
+    assert f"status={outcome.DONE} " in ok
     assert "source=chat_header" in ok
     assert events.count("click_header:9120:voice") == 1
+
+
+@pytest.mark.parametrize("current_chat", ["Other", "", "San-ju"])
+def test_approved_call_refuses_changed_or_unknown_chat(
+    monkeypatch: pytest.MonkeyPatch, current_chat: str
+) -> None:
+    events, state = _patch_wa_env(monkeypatch)
+    assert "source=chat_header" in wc._prepare_call("Sanju", "voice")
+    state["open_chat_name"] = current_chat
+    assert f"status={outcome.FAILED} " in _approve(monkeypatch, state)
+    assert not any(event.startswith("click_") for event in events)
+
+
+def test_stale_hud_approval_cannot_dial_a_replacement_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    events, state = _patch_wa_env(monkeypatch)
+    wc._prepare_call("Sanju", "voice")
+    old_answer = state["answer"]
+    wc._prepare_call("Sanju", "video")
+    new_answer = state["answer"]
+
+    state["answer"] = old_answer
+    _approve(monkeypatch, state)
+    assert not any(event.startswith("click_") for event in events)
+
+    state["answer"] = new_answer
+    assert f"status={outcome.DONE} " in _approve(monkeypatch, state)
+    assert "click_header:9120:video" in events
+
+
+def test_call_without_hud_cannot_be_model_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    events, _ = _patch_wa_env(monkeypatch)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    assert wc._prepare_call("Sanju", "voice").startswith(f"status={outcome.FAILED} ")
+    wc.run({"mode": "confirm"})
+    assert wc._pending_call is None
+    assert not any(event.startswith("click_") for event in events)
 
 
 def test_call_path_b_uses_calls_tab_when_no_chat_open(
@@ -497,23 +564,21 @@ def test_call_path_b_uses_calls_tab_when_no_chat_open(
     assert not any(e.startswith("find_header:") for e in events)
     assert not any(e.startswith("click_calls:") for e in events)
 
-    # Too soon (< 1.0s) -> refused and kept pending.
-    now[0] = 100.2
+    # An elapsed delay and a model tool call still cannot authorize dialing.
+    now[0] = 110.0
     early = wc.run({"mode": "confirm"}, player=player)
     assert early.startswith(f"status={outcome.ASK} ")
     assert not any(e.startswith("click_calls:") for e in events)
 
     # After user confirms -> clicks inline Voice call button in Calls tab once.
-    now[0] = 103.0
-    ok = wc.run({"mode": "confirm"}, player=player)
-    assert ok.startswith(f"status={outcome.DONE} ")
+    ok = _approve(monkeypatch, state)
+    assert f"status={outcome.DONE} " in ok
     assert "source=calls_tab" in ok
     assert "verified=true" in ok
     assert events.count("click_calls:9120:Dad:voice") == 1
 
     # Duplicate confirm -> idempotent refusal, never clicks twice.
-    dup = wc.run({"mode": "confirm"}, player=player)
-    assert dup.startswith(f"status={outcome.FAILED} ")
+    _approve(monkeypatch, state)
     assert events.count("click_calls:9120:Dad:voice") == 1
 
 
@@ -546,9 +611,8 @@ def test_call_path_b_reuses_visible_calls_row_without_searching(
     assert not any(e.startswith("search_calls:") for e in events)
     assert not any(e.startswith("find_header:") for e in events)
 
-    now[0] = 103.0
-    ok = wc.run({"mode": "confirm"}, player=player)
-    assert ok.startswith(f"status={outcome.DONE} ")
+    ok = _approve(monkeypatch, state)
+    assert f"status={outcome.DONE} " in ok
     assert "source=calls_tab" in ok
     assert events.count("click_calls:9120:Dad:voice") == 1
 
@@ -608,8 +672,8 @@ def test_call_unverified_when_call_ui_not_observed(monkeypatch: pytest.MonkeyPat
 
     wc._prepare_call("Sanju", "voice", player=_FakePlayer())
     now[0] = 103.0
-    res = wc.run({"mode": "confirm"}, player=_FakePlayer())
-    assert res.startswith(f"status={outcome.UNVERIFIED} ")
+    res = _approve(monkeypatch, state)
+    assert f"status={outcome.UNVERIFIED} " in res
 
 
 def test_call_switches_voice_to_video_for_same_contact(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -692,14 +756,13 @@ def test_call_expired_cancel_status_and_non_uia(monkeypatch: pytest.MonkeyPatch)
     wc._prepare_call("Sanju", "voice", player=_FakePlayer())
     assert "Sanju" in wc.run({"mode": "status"})
 
-    cancelled = wc.run({"mode": "cancel"}, player=_FakePlayer())
-    assert cancelled.startswith(f"status={outcome.DONE} ")
+    state["answer"](False)
     assert wc._pending_call is None
 
     wc._prepare_call("Sanju", "voice", player=_FakePlayer())
     now[0] = 100.0 + wc._CALL_TIMEOUT_SECONDS + 1.0
-    expired = wc.run({"mode": "confirm"})
-    assert expired.startswith(f"status={outcome.FAILED} ")
+    expired = _approve(monkeypatch, state)
+    assert f"status={outcome.FAILED} " in expired
     assert not any(e.startswith("click_header:") for e in events)
 
     state["uia"] = False
@@ -771,8 +834,8 @@ def test_call_duplicate_guard_uses_resolved_contact_key(
     assert wc._pending_call.receiver_key == "sajithpoly"
 
     now[0] = 103.0
-    confirmed = wc._confirm_call(player=_FakePlayer())
-    assert confirmed.startswith(f"status={outcome.DONE} ")
+    confirmed = _approve(monkeypatch, state)
+    assert f"status={outcome.DONE} " in confirmed
 
     events.clear()
     duplicate = wc._prepare_call("Sajith", "voice", player=_FakePlayer())
