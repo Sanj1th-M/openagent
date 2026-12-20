@@ -364,7 +364,7 @@ def test_focus_and_fill_calls_search_fails_when_both_readbacks_unavailable(
     monkeypatch.setattr(wa.time, "sleep", lambda _seconds: None)
 
     assert wa._focus_and_fill_calls_search(9120, edit, "Dad") is False
-    assert events == ["paste:Dad"]
+    assert events == ["click_input", "paste:Dad"]
 
 
 def test_search_calls_contact_retries_once_and_fails_honestly(
@@ -660,7 +660,21 @@ def test_call_guards_active_call_duplicate_missing_btn_and_draft(
     assert res_active.startswith(f"status={outcome.FAILED} ")
     state["call_active"] = False
 
-    # 30s duplicate-dial guard.
+    # 30s duplicate-dial guard. The resolved contact must be visible before
+    # the duplicate key can be compared with the recorded full contact name.
+    state["calls_visible_immediately"] = True
+    state["calls_matches"] = [
+        wa.CallsContactRow(
+            name="Sanju",
+            name_key="sanju",
+            has_video=True,
+            has_voice=True,
+            left=109,
+            top=342,
+            right=671,
+            bottom=465,
+        )
+    ]
     wc._record_last_call("sanju", "voice")
     res_dup = wc._prepare_call("Sanju", "voice")
     assert res_dup.startswith(f"status={outcome.ASK} ")
@@ -775,6 +789,7 @@ def test_search_in_chat_clicks_header_icon_and_submits(monkeypatch: pytest.Monke
     res = ws._search_in_chat("address", "", player=player)
     assert res.startswith(f"status={outcome.DONE} ")
     assert events == [
+        "focus_strict",
         "ensure:Sanju",
         "click_header:9120:search",
         "clear_and_paste:address",
