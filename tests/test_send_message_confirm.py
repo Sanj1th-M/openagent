@@ -580,6 +580,25 @@ def test_send_returns_unverified_when_clipboard_probe_unavailable(
     assert res.startswith(f"status={outcome.UNVERIFIED} ")
 
 
+def test_send_stays_unverified_when_pre_read_fails_but_post_read_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, state = _patch_desktop(monkeypatch, pids=[2002])
+    now = [100.0]
+    monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+
+    sm._draft_whatsapp("Sanju", "Hi", player=_FakePlayer())
+    events.clear()
+    now[0] = 103.0
+    # The pre-read is unavailable; an empty post-read alone cannot prove a send.
+    state["box_reads"] = [None, ""]
+
+    res = sm.send_message({"platform": "whatsapp", "mode": "confirm"})
+    assert res.startswith(f"status={outcome.UNVERIFIED} ")
+    assert "verified=true" not in res
+    assert events.count("press:enter") == 1
+
+
 def test_read_focused_box_text_sentinel_and_clipboard_restore(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
