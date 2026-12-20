@@ -145,7 +145,7 @@ class CallsContactRow:
 
 pending_draft: PendingWhatsAppDraft | None = None
 active_chat: ActiveWhatsAppChat | None = None
-last_sent: dict[tuple[str, str], float] = {}
+last_sent: dict[tuple[str, str], float] | None = None
 state_lock = threading.Lock()
 ui_lock = threading.Lock()
 
@@ -276,7 +276,10 @@ def can_reuse_active_chat(receiver_key: str, pid: int) -> bool:
 def is_recent_duplicate(receiver_key: str, msg_hash: str) -> bool:
     key = (receiver_key, msg_hash)
     now = time.monotonic()
+    global last_sent
     with state_lock:
+        if last_sent is None:
+            return False
         expired = [
             item for item, sent_at in last_sent.items()
             if now - sent_at > DUPLICATE_SEND_WINDOW_SECONDS
@@ -287,8 +290,11 @@ def is_recent_duplicate(receiver_key: str, msg_hash: str) -> bool:
 
 
 def record_last_sent(receiver_key: str, msg_hash: str) -> None:
+    global last_sent
     now = time.monotonic()
     with state_lock:
+        if last_sent is None:
+            last_sent = {}
         expired = [
             item for item, sent_at in last_sent.items()
             if now - sent_at > DUPLICATE_SEND_WINDOW_SECONDS
