@@ -110,16 +110,22 @@ def _search_in_chat(query: str, contact: str, player: Any = None) -> str:
     try:
         target = contact
         if not target:
-            active = wa.get_live_active_chat()
-            if active is not None:
-                target = active.receiver_display
-            else:
-                pid_now = wa.focus_whatsapp_strict()
-                if pid_now is not None:
-                    open_name = wa.get_open_chat_name(pid_now)
-                    if open_name:
-                        target = open_name
-                        wa.set_active_chat(open_name, pid_now)
+            pid_now = wa.focus_whatsapp_strict()
+            if pid_now is None:
+                return outcome.failed(
+                    "whatsapp_search",
+                    "could not identify the currently open WhatsApp chat because WhatsApp is not focused",
+                    platform="WhatsApp",
+                )
+            open_name = wa.get_open_chat_name(pid_now)
+            if not open_name:
+                return outcome.failed(
+                    "whatsapp_search",
+                    "could not identify the currently open WhatsApp chat; provide a contact name",
+                    platform="WhatsApp",
+                )
+            target = open_name
+            wa.set_active_chat(open_name, pid_now)
 
         if target:
             draft = wa.get_live_draft()
