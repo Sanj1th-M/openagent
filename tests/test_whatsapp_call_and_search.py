@@ -319,7 +319,7 @@ def test_check_multiline_safe_blocks_carriage_returns_without_pyperclip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(wa, "_PYPERCLIP", False)
-    assert wa.check_multiline_safe("line1\\rline2", label="search queries") is not None
+    assert wa.check_multiline_safe("line1\rline2", label="search queries") is not None
 
 
 def test_recent_duplicate_send_history_keeps_interleaved_messages(
@@ -345,10 +345,21 @@ def test_focus_and_fill_calls_search_fails_when_both_readbacks_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
-    edit = _FakeCtrl("Search name, number or @username", 225, 194, 549, 229)
+
+    class _UnreadableEdit:
+        def click_input(self) -> None:
+            events.append("click_input")
+
+        def set_focus(self) -> None:
+            events.append("set_focus")
+
+        def get_value(self) -> str:
+            raise RuntimeError("ValuePattern unavailable")
+
+    edit = _UnreadableEdit()
     monkeypatch.setattr(wa, "is_whatsapp_foreground", lambda _pid: True)
     monkeypatch.setattr(wa, "clear_and_paste", lambda text: events.append(f"paste:{text}"))
-    monkeypatch.setattr(wa, "_read_edit_value", lambda _edit: None)
+    monkeypatch.setattr(wa, "read_focused_box_text", lambda: None)
     monkeypatch.setattr(wa, "read_focused_box_text", lambda: None)
     monkeypatch.setattr(wa.time, "sleep", lambda _seconds: None)
 
