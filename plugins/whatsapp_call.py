@@ -178,15 +178,6 @@ def _prepare_call(contact: str, call_type: CallType, player: Any = None) -> str:
                 to=contact,
             )
 
-        if _is_recent_duplicate_call(receiver_key, call_type):
-            return outcome.ask(
-                "whatsapp_call",
-                f"I just started a {call_type} call to {contact} a moment ago - "
-                "ask the user to wait a few seconds before dialing again",
-                platform="WhatsApp",
-                to=contact,
-            )
-
         pid = wa.focus_whatsapp_strict()
         if pid is not None:
             wa.invalidate_if_pid_changed(pid)
@@ -291,9 +282,19 @@ def _prepare_call(contact: str, call_type: CallType, player: Any = None) -> str:
                     )
                 resolved_name = chosen.name
 
+        resolved_key = wa.fold_receiver(resolved_name)
+        if _is_recent_duplicate_call(resolved_key, call_type):
+            return outcome.ask(
+                "whatsapp_call",
+                f"I just started a {call_type} call to {resolved_name} a moment ago - "
+                "ask the user to wait a few seconds before dialing again",
+                platform="WhatsApp",
+                to=resolved_name,
+            )
+
         switching_type = (
             existing is not None
-            and existing.receiver_key == receiver_key
+            and existing.receiver_key == resolved_key
             and existing.call_type != call_type
         )
         with _call_lock:
