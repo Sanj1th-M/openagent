@@ -196,10 +196,12 @@ def get_live_draft(*, include_expired: bool = False) -> PendingWhatsAppDraft | N
     """Keep expired drafts for compose cleanup; never return them as sendable."""
     with state_lock:
         draft = pending_draft
-        if draft is not None and (
-            include_expired or time.monotonic() - draft.created_at <= DRAFT_TIMEOUT_SECONDS
-        ):
-            return draft
+        if draft is not None:
+            elapsed = time.monotonic() - draft.created_at
+            if elapsed >= 0 and (
+                include_expired or elapsed <= DRAFT_TIMEOUT_SECONDS
+            ):
+                return draft
         return None
 
 
