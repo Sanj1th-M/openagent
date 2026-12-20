@@ -546,7 +546,7 @@ def _refocus_and_send(
         if after is None or not after.strip():
             break
 
-    if after is not None and not after.strip():
+    if before is not None and before.strip() and after is not None and not after.strip():
         return (
             outcome.done(
                 "send_message",
