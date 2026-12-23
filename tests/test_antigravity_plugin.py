@@ -43,6 +43,7 @@ def _make_git_repo(tmp_path: Path) -> Path:
     git = shutil.which("git")
     if not git:
         pytest.skip("git is not installed")
+    assert git is not None
     subprocess.run([git, "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(
         [git, "config", "user.email", "test@example.com"],
@@ -1311,16 +1312,20 @@ def test_find_project_matches_and_list_filtering(monkeypatch: pytest.MonkeyPatch
 
 
 def test_switch_project_exact_ambiguous_missing_and_empty(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from plugins import _antigravity_voice as ag_voice
 
     ag_voice.clear_pending_project_create()
+    proj_root = tmp_path / "PROJECT"
+    proj_root.mkdir()
     win = _fake_win()
     invoked: list[dict[str, object]] = []
     chords: list[str] = []
 
     monkeypatch.setattr(ag_core, "_OS", "Windows")
+    monkeypatch.setattr(ag_core, "default_projects_dir", lambda: proj_root)
     monkeypatch.setattr(ag_core, "ensure_window", lambda _t: (win, False))
     monkeypatch.setattr(ag_core, "focus_and_verify", lambda _w: True)
     monkeypatch.setattr(
