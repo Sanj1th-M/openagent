@@ -1,0 +1,629 @@
+"""Thread-safe standby state and stop-phrase matcher for Antigravity native mic control.
+
+Tracks an active Antigravity ``Record voice memo`` (``Ctrl+M``) session so that:
+- ``main.py`` suppresses speaker output and blocks unrelated tool calls while the
+  user dictates directly into Antigravity.
+- A deterministic, ReDoS-safe matcher catches ``"that's all <assistant>"`` (and
+  variants) on ``sc.input_transcription`` while requiring the assistant's name so
+  normal prose spoken to Antigravity never false-triggers.
+- An atomic ``claim_finish()`` prevents simultaneous LLM + transcript triggers from
+  double-toggling ``Ctrl+M``.
+- Transcript text and prompts are never logged.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Literal
+
+from plugins._antigravity_prompt import PromptMode
+
+MAX_RECORDING_S = 300.0
+_TAIL_WORDS = 10
+_TAIL_CHARS = 220
+
+# Disjoint linear-time regexes (no nested quantifiers; ReDoS-safe / CWE-1333).
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_EDGE_PUNCT = ' .,!?;:"`()[]{}…-–—/\\|~'
+_TOKEN_RE = re.compile(r"[^\s]+")
+
+_ELONGATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\by[ea]+h+\b"), "yeah"),
+    (re.compile(r"\by+e+s+\b"), "yes"),
+    (re.compile(r"\by+a+\b"), "yeah"),
+    (re.compile(r"\bo+k+a*y*\b"), "ok"),
+    (re.compile(r"\ba+l{2,}\b"), "all"),
+    (re.compile(r"\bi+t+\b"), "it"),
+    (re.compile(r"\bd+o+n+e+\b"), "done"),
+    (re.compile(r"\bf+i+n+i+s+h+e+d+\b"), "finished"),
+    (re.compile(r"\bt+h+a+t+s+\b"), "that's"),
+    (re.compile(r"\bi+t+s+\b"), "it's"),
+    (re.compile(r"\bj+a+r+v+i+s+\b"), "jarvis"),
+)
+
+# Common non-Latin transliterations for default assistant name "Jarvis".
+_NAME_ALIASES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "jarvis": (("jarvis",), ("ജാർവിസ്",), ("ജാര്വിസ്",)),
+}
+
+_SUBMIT_TIMEOUT_S = 45.0
+_SUBMIT_YES_PHRASES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "send",
+        "send it",
+        "yes send",
+        "yes send it",
+        "yeah send it",
+        "ok send",
+        "ok send it",
+        "okay send",
+        "okay send it",
+        "submit",
+        "submit it",
+        "yes submit",
+        "yes submit it",
+        "confirm",
+        "go ahead",
+        "do it",
+        "അതെ",
+        "അയക്കൂ",
+        "അയക്ക്",
+        "അയച്ചോളൂ",
+        "സെൻഡ്",
+    }
+)
+_PROJECT_CREATE_YES_PHRASES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "ok",
+        "okay",
+        "confirm",
+        "go ahead",
+        "do it",
+        "create",
+        "create it",
+        "create one",
+        "create a new one",
+        "yes create",
+        "yes create it",
+        "yes create a new one",
+        "yeah create it",
+        "yeah create a new one",
+        "yeah you can create a new one",
+        "yes you can create a new one",
+        "you can create a new one",
+        "you can create one",
+        "please create it",
+        "please create a new one",
+        "make a new one",
+        "അതെ",
+        "ഉണ്ടാക്കൂ",
+        "ഉണ്ടാക്ക്",
+        "ചെയ്യൂ",
+    }
+)
+_PROJECT_CREATE_NO_SUBSTRINGS: tuple[str, ...] = (
+    "don't create",
+    "dont create",
+    "do not create",
+    "no thanks",
+    "never mind",
+    "nevermind",
+    "cancel",
+)
+_SUBMIT_NO_PHRASES: frozenset[str] = frozenset(
+    {
+        "no",
+        "nope",
+        "no wait",
+        "wait",
+        "hold on",
+        "don't send",
+        "dont send",
+        "do not send",
+        "cancel",
+        "cancel it",
+        "stop",
+        "never mind",
+        "nevermind",
+        "no thanks",
+        "വേണ്ട",
+        "അയക്കണ്ട",
+        "അയയ്ക്കണ്ട",
+        "നിർത്തൂ",
+        "റദ്ദാക്കൂ",
+    }
+)
+
+_TRAILING_FILLERS = frozenset({"ok", "okay", "please", "thanks", "thank you", "now"})
+_LEADING_FILLERS = ("yeah", "yes", "ok", "okay")
+
+
+@dataclass(frozen=True)
+class VoiceSession:
+    generation: int
+    target: Literal["app", "ide"]
+    hwnd: int
+    exe: str
+    mode: PromptMode
+    assistant_name: str
+    started_at: float
+    max_duration_s: float = MAX_RECORDING_S
+    finishing: bool = False
+
+
+@dataclass(frozen=True)
+class PendingSubmit:
+    generation: int
+    target: Literal["app", "ide"]
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PendingProjectCreate:
+    generation: int
+    target: Literal["app", "ide"]
+    project_name: str
+    parent_dir: str = ""
+    expires_at: float = 0.0
+
+
+_lock = threading.Lock()
+_active: VoiceSession | None = None
+_pending_submit: PendingSubmit | None = None
+_pending_project_create: PendingProjectCreate | None = None
+_gen_seq = 0
+_submit_gen_seq = 0
+_project_create_gen_seq = 0
+_tail_text = ""
+
+
+def _normalize_word(word: str) -> str:
+    low = str(word or "").strip().lower().strip(_EDGE_PUNCT).strip("'")
+    if not low:
+        return ""
+    for pat, repl in _ELONGATION_RULES:
+        low = pat.sub(repl, low)
+    return low
+
+
+def _assistant_token_variants(assistant_name: str) -> tuple[tuple[str, ...], ...]:
+    toks = [_normalize_word(m.group(0)) for m in _TOKEN_RE.finditer(assistant_name or "Jarvis")]
+    cleaned = tuple(t for t in toks if t) or ("jarvis",)
+    if len(cleaned) == 1 and cleaned[0] in _NAME_ALIASES:
+        return _NAME_ALIASES[cleaned[0]]
+    raw_low = str(assistant_name or "").strip().lower()
+    if raw_low in _NAME_ALIASES:
+        return _NAME_ALIASES[raw_low]
+    return (cleaned, ("ജാർവിസ്",)) if cleaned == ("jarvis",) else (cleaned,)
+
+
+def _tokenize_with_spans(text: str) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
+    for m in _TOKEN_RE.finditer(text):
+        norm = _normalize_word(m.group(0))
+        if norm:
+            out.append((norm, m.start(), m.end()))
+    return out
+
+
+def _trim_trailing_fillers(tokens: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    end = len(tokens)
+    while end > 0 and tokens[end - 1][0] in _TRAILING_FILLERS:
+        end -= 1
+    return tokens[:end]
+
+
+def _build_phrases(
+    name: tuple[str, ...],
+    cores: tuple[tuple[str, ...], ...],
+) -> list[tuple[str, ...]]:
+    """Build both ``<core> <name>`` and ``<name> <core>`` patterns (longest first)."""
+    patterns: list[tuple[str, ...]] = []
+    for core in cores:
+        patterns.append(core + name)
+        patterns.append(name + core)
+        for lead in _LEADING_FILLERS:
+            patterns.append((lead,) + core + name)
+            patterns.append(name + (lead,) + core)
+    # Longest first so "yeah that's all jarvis" strips "yeah" too.
+    unique = set(patterns)
+    return sorted(unique, key=len, reverse=True)
+
+
+_STOP_CORES: tuple[tuple[str, ...], ...] = (
+    ("that's", "all"),
+    ("that", "is", "all"),
+    ("that's", "it"),
+    ("that", "is", "it"),
+    ("it's", "finished"),
+    ("it", "is", "finished"),
+    ("i'm", "finished"),
+    ("i", "am", "finished"),
+    ("stop", "recording"),
+    ("prompt", "finished"),
+    ("finished",),
+    ("done",),
+)
+
+_CANCEL_CORES: tuple[tuple[str, ...], ...] = (
+    ("cancel", "prompt"),
+    ("cancel", "recording"),
+    ("abort", "prompt"),
+    ("never", "mind", "cancel"),
+)
+
+
+def _match_suffix(
+    text: str,
+    assistant_name: str,
+    cores: tuple[tuple[str, ...], ...],
+) -> tuple[bool, str]:
+    """Match an end-anchored command phrase requiring ``assistant_name``."""
+    raw = _CTRL_RE.sub("", str(text or "")).strip()
+    if not raw:
+        return (False, "")
+
+    tail_slice = raw[-_TAIL_CHARS:]
+    tail_offset = len(raw) - len(tail_slice)
+    tokens = _tokenize_with_spans(tail_slice)
+    if len(tokens) > _TAIL_WORDS:
+        tokens = tokens[-_TAIL_WORDS:]
+    trimmed = _trim_trailing_fillers(tokens)
+    norm_words = [t[0] for t in trimmed]
+    name_variants = _assistant_token_variants(assistant_name)
+
+    all_phrases: list[tuple[str, ...]] = []
+    for variant in name_variants:
+        all_phrases.extend(_build_phrases(variant, cores))
+    ordered = sorted(set(all_phrases), key=len, reverse=True)
+
+    for phrase in ordered:
+        n = len(phrase)
+        if len(norm_words) >= n and tuple(norm_words[-n:]) == phrase:
+            cut_pos = tail_offset + trimmed[-n][1]
+            stripped = raw[:cut_pos].rstrip(" ,.;:-\n\t")
+            return (True, stripped)
+    return (False, raw)
+
+
+def match_voice_command(
+    text: str,
+    assistant_name: str = "Jarvis",
+) -> Literal["none", "finish", "cancel"]:
+    """Classify whether the tail of ``text`` ends with a stop or cancel phrase."""
+    if _match_suffix(text, assistant_name, _CANCEL_CORES)[0]:
+        return "cancel"
+    if _match_suffix(text, assistant_name, _STOP_CORES)[0]:
+        return "finish"
+    return "none"
+
+
+def strip_trailing_stop_phrase(text: str, assistant_name: str = "Jarvis") -> str:
+    """Remove trailing ``"that's all <assistant>"`` artifacts typed by Antigravity."""
+    cleaned = _CTRL_RE.sub("", str(text or "")).strip()
+    matched, stripped = _match_suffix(cleaned, assistant_name, _STOP_CORES)
+    return stripped if matched else cleaned
+
+
+def _clear_if_expired_locked() -> VoiceSession | None:
+    global _active, _tail_text
+    if _active is None:
+        return None
+    if (time.monotonic() - _active.started_at) > _active.max_duration_s:
+        _active = None
+        _tail_text = ""
+        return None
+    return _active
+
+
+def begin(
+    target: Literal["app", "ide"],
+    hwnd: int,
+    exe: str,
+    *,
+    mode: PromptMode = "detailed",
+    assistant_name: str = "Jarvis",
+    max_duration_s: float = MAX_RECORDING_S,
+) -> VoiceSession | None:
+    """Start tracking an active Antigravity native mic recording session."""
+    global _active, _gen_seq, _tail_text
+    with _lock:
+        if _clear_if_expired_locked() is not None:
+            return None
+        _gen_seq += 1
+        sess = VoiceSession(
+            generation=_gen_seq,
+            target=target,
+            hwnd=int(hwnd),
+            exe=str(exe),
+            mode=mode,
+            assistant_name=str(assistant_name or "Jarvis").strip() or "Jarvis",
+            started_at=time.monotonic(),
+            max_duration_s=max(10.0, min(MAX_RECORDING_S, float(max_duration_s))),
+        )
+        _active = sess
+        _tail_text = ""
+        return sess
+
+
+def active_session() -> VoiceSession | None:
+    with _lock:
+        return _clear_if_expired_locked()
+
+
+def is_active() -> bool:
+    with _lock:
+        return _clear_if_expired_locked() is not None
+
+
+def claim_finish(expected_gen: int | None = None) -> VoiceSession | None:
+    """Atomically mark the active session as ``finishing`` WITHOUT releasing mute.
+
+    Keeping ``is_active() == True`` until the caller finishes toggling
+    Antigravity's mic OFF guarantees Jarvis stays completely silent while the
+    red recording button is still active (preventing Jarvis's reply from leaking
+    into Antigravity's prompt box). Call ``release_session(sess.generation)``
+    once the mic has stopped.
+    """
+    global _active, _tail_text
+    with _lock:
+        sess = _clear_if_expired_locked()
+        if sess is None or sess.finishing:
+            return None
+        if expected_gen is not None and sess.generation != expected_gen:
+            return None
+        finishing_sess = VoiceSession(
+            generation=sess.generation,
+            target=sess.target,
+            hwnd=sess.hwnd,
+            exe=sess.exe,
+            mode=sess.mode,
+            assistant_name=sess.assistant_name,
+            started_at=sess.started_at,
+            max_duration_s=sess.max_duration_s,
+            finishing=True,
+        )
+        _active = finishing_sess
+        _tail_text = ""
+        return finishing_sess
+
+
+def release_session(expected_gen: int | None = None) -> VoiceSession | None:
+    """Release the active session (restoring Jarvis speech and tools)."""
+    global _active, _tail_text
+    with _lock:
+        sess = _clear_if_expired_locked()
+        if sess is None:
+            return None
+        if expected_gen is not None and sess.generation != expected_gen:
+            return None
+        _active = None
+        _tail_text = ""
+        return sess
+
+
+def cancel(expected_gen: int | None = None) -> VoiceSession | None:
+    """Atomically release session on cancel / sleep / shutdown."""
+    return release_session(expected_gen=expected_gen)
+
+
+def feed_transcript_chunk(
+    chunk: str,
+    assistant_name: str = "",
+) -> tuple[Literal["none", "finish", "cancel"], int]:
+    """Append a bounded transcription chunk and check for finish/cancel commands.
+
+    Returns ``(command, generation)``. Returns ``("none", 0)`` if no session is active.
+    """
+    global _tail_text
+    cleaned = _CTRL_RE.sub("", str(chunk or "")).strip()
+    if not cleaned:
+        return ("none", 0)
+    with _lock:
+        sess = _clear_if_expired_locked()
+        if sess is None or sess.finishing:
+            return ("none", 0)
+        combined = f"{_tail_text} {cleaned}".strip() if _tail_text else cleaned
+        words = combined.split()
+        if len(words) > _TAIL_WORDS:
+            combined = " ".join(words[-_TAIL_WORDS:])
+        _tail_text = combined[-_TAIL_CHARS:]
+        name = assistant_name.strip() or sess.assistant_name
+        gen = sess.generation
+        window = _tail_text
+    return (match_voice_command(window, name), gen)
+
+
+def _clear_submit_if_expired_locked() -> PendingSubmit | None:
+    global _pending_submit
+    if _pending_submit is None:
+        return None
+    if time.monotonic() > _pending_submit.expires_at:
+        _pending_submit = None
+        return None
+    return _pending_submit
+
+
+def arm_pending_submit(
+    target: Literal["app", "ide"],
+    *,
+    timeout_s: float = _SUBMIT_TIMEOUT_S,
+) -> PendingSubmit:
+    """Arm a short-lived voice confirmation gate for submitting the drafted prompt."""
+    global _pending_submit, _submit_gen_seq
+    with _lock:
+        _submit_gen_seq += 1
+        pending = PendingSubmit(
+            generation=_submit_gen_seq,
+            target=target,
+            expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
+        )
+        _pending_submit = pending
+        return pending
+
+
+def is_submit_pending() -> bool:
+    with _lock:
+        return _clear_submit_if_expired_locked() is not None
+
+
+def claim_pending_submit(expected_gen: int | None = None) -> PendingSubmit | None:
+    global _pending_submit
+    with _lock:
+        p = _clear_submit_if_expired_locked()
+        if p is None:
+            return None
+        if expected_gen is not None and p.generation != expected_gen:
+            return None
+        _pending_submit = None
+        return p
+
+
+def clear_pending_submit() -> None:
+    global _pending_submit
+    with _lock:
+        _pending_submit = None
+
+
+def match_submit_reply(text: str) -> Literal["none", "confirm", "cancel"]:
+    """Classify a short spoken yes/no confirmation reply for ``submit_prompt``."""
+    raw = _CTRL_RE.sub("", str(text or "")).strip().lower()
+    if not raw:
+        return "none"
+    # Keep Unicode letters (e.g. Malayalam) while stripping edge punctuation.
+    cleaned = raw.strip(" .,!?;:\"'`()[]{}…")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned or len(cleaned.split()) > 5:
+        return "none"
+    if cleaned in _SUBMIT_NO_PHRASES:
+        return "cancel"
+    if cleaned in _SUBMIT_YES_PHRASES:
+        return "confirm"
+    # Normalized elongation check for English tokens (e.g., "yeahh send it").
+    norm = " ".join(t for t in (_normalize_word(w) for w in cleaned.split()) if t)
+    if norm in _SUBMIT_NO_PHRASES:
+        return "cancel"
+    if norm in _SUBMIT_YES_PHRASES:
+        return "confirm"
+    return "none"
+
+
+def evaluate_pending_submit_chunk(
+    chunk: str,
+) -> tuple[Literal["none", "confirm", "cancel"], int, Literal["app", "ide"] | None]:
+    """Check a live user transcript chunk against an active pending-submit gate."""
+    with _lock:
+        pending = _clear_submit_if_expired_locked()
+        if pending is None:
+            return ("none", 0, None)
+        gen = pending.generation
+        target = pending.target
+    verdict = match_submit_reply(chunk)
+    return (verdict, gen, target)
+
+
+def _clear_project_create_if_expired_locked() -> PendingProjectCreate | None:
+    global _pending_project_create
+    if _pending_project_create is None:
+        return None
+    if time.monotonic() > _pending_project_create.expires_at:
+        _pending_project_create = None
+        return None
+    return _pending_project_create
+
+
+def arm_pending_project_create(
+    target: Literal["app", "ide"],
+    project_name: str = "",
+    parent_dir: str = "",
+    *,
+    timeout_s: float = _SUBMIT_TIMEOUT_S,
+) -> PendingProjectCreate:
+    """Arm a short-lived voice confirmation gate for Antigravity ``New Project``."""
+    global _pending_project_create, _project_create_gen_seq
+    safe_name = _CTRL_RE.sub("", str(project_name or "")).strip()[:120]
+    safe_parent = _CTRL_RE.sub("", str(parent_dir or "")).strip()[:500]
+    with _lock:
+        _project_create_gen_seq += 1
+        pending = PendingProjectCreate(
+            generation=_project_create_gen_seq,
+            target=target,
+            project_name=safe_name,
+            parent_dir=safe_parent,
+            expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
+        )
+        _pending_project_create = pending
+        return pending
+
+
+def is_project_create_pending() -> bool:
+    with _lock:
+        return _clear_project_create_if_expired_locked() is not None
+
+
+def claim_pending_project_create(expected_gen: int | None = None) -> PendingProjectCreate | None:
+    global _pending_project_create
+    with _lock:
+        p = _clear_project_create_if_expired_locked()
+        if p is None:
+            return None
+        if expected_gen is not None and p.generation != expected_gen:
+            return None
+        _pending_project_create = None
+        return p
+
+
+def clear_pending_project_create() -> None:
+    global _pending_project_create
+    with _lock:
+        _pending_project_create = None
+
+
+def match_project_create_reply(text: str) -> Literal["none", "confirm", "cancel"]:
+    """Classify a short spoken yes/no reply for Antigravity ``New Project``."""
+    raw = _CTRL_RE.sub("", str(text or "")).strip().lower()
+    if not raw:
+        return "none"
+    cleaned = re.sub(r"[,;]+", " ", raw.strip(" .,!?;:\"'`()[]{}…"))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or len(cleaned.split()) > 8:
+        return "none"
+    if cleaned in _SUBMIT_NO_PHRASES or any(
+        sub in cleaned for sub in _PROJECT_CREATE_NO_SUBSTRINGS
+    ):
+        return "cancel"
+    if cleaned in _PROJECT_CREATE_YES_PHRASES:
+        return "confirm"
+    norm = " ".join(t for t in (_normalize_word(w) for w in cleaned.split()) if t)
+    if norm in _SUBMIT_NO_PHRASES or any(
+        sub in norm for sub in _PROJECT_CREATE_NO_SUBSTRINGS
+    ):
+        return "cancel"
+    if norm in _PROJECT_CREATE_YES_PHRASES:
+        return "confirm"
+    return "none"
+
+
+def evaluate_pending_project_create_chunk(
+    chunk: str,
+) -> tuple[Literal["none", "confirm", "cancel"], int, str]:
+    """Check a live user transcript chunk against a pending project-create gate."""
+    with _lock:
+        pending = _clear_project_create_if_expired_locked()
+        if pending is None:
+            return ("none", 0, "")
+        gen = pending.generation
+        name = pending.project_name
+    verdict = match_project_create_reply(chunk)
+    return (verdict, gen, name)

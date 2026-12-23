@@ -317,6 +317,8 @@ def test_reliability_memory_growth_detection() -> None:
             run_task = asyncio.create_task(jarvis.run())
             await _wait_until(lambda: len(streams) > 0 and streams[-1].active)
             await _finish_and_await(jarvis, run_task)
+            assert all(s.closed for s in streams)
+            streams.clear()
 
     async def scenario() -> int:
         tracemalloc.start()

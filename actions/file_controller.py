@@ -1,8 +1,9 @@
 import os
-import shutil
 import platform
-from pathlib import Path
+import shutil
+import threading
 from datetime import datetime
+from pathlib import Path
 
 try:
     import send2trash
@@ -10,6 +11,7 @@ try:
 except ImportError:
     _SEND2TRASH = False
 
+from core import file_confirm, outcome
 from core.undo import push_undo
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
@@ -645,6 +647,94 @@ def get_file_info(path: str, name: str = "") -> str:
     except Exception as e:
         return f"Could not get file info: {e}"
 
+_PROTECTED_DIRS = (
+    _get_desktop,
+    _get_downloads,
+    _get_documents,
+    _get_pictures,
+    _get_music,
+    _get_videos,
+    Path.home,
+)
+_GATED_ACTIONS = frozenset({"create_folder", "create_file", "write", "delete"})
+_EXPLICIT_PATH_ACTIONS = _GATED_ACTIONS | frozenset({"move", "copy", "rename"})
+
+
+def _log_ui(player, message: str) -> None:
+    if player is None:
+        return
+    try:
+        player.write_log(message)
+    except Exception:
+        pass
+
+
+def _say(player, instruction: str) -> None:
+    if player is None or not hasattr(player, "request_say"):
+        return
+    try:
+        player.request_say(instruction)
+    except Exception:
+        pass
+
+
+def _run_confirmed_file_op(pending: file_confirm.PendingFileOp) -> str:
+    """Execute one exact, previously validated file operation after voice approval."""
+    target = Path(pending.resolved_path)
+    if not _is_safe_path(target):
+        return f"Access denied: {target}"
+    if pending.action == "create_folder":
+        return create_folder(str(target))
+    if pending.action == "create_file":
+        return create_file(str(target), content=pending.content)
+    if pending.action == "write":
+        return write_file(str(target), content=pending.content, append=pending.append)
+    if pending.action == "delete":
+        return delete_file(str(target))
+    return f"Unknown confirmed file action: {pending.action}"
+
+
+def execute_confirmed_file_op_async(
+    player=None,
+    *,
+    expected_gen: int | None = None,
+) -> str:
+    """Run a gated file operation strictly after Python verified a spoken 'yes'."""
+    pending = file_confirm.claim_pending(expected_gen=expected_gen)
+    if pending is None:
+        return outcome.done("file_controller", already_resolved=True, verified=True)
+
+    def _runner() -> None:
+        try:
+            result = _run_confirmed_file_op(pending)
+            _log_ui(player, f"File: {result}")
+            _say(player, f"Tell the user briefly the result: {result}")
+        except Exception as exc:
+            msg = f"File action failed ({type(exc).__name__})."
+            _log_ui(player, f"File: {msg}")
+            _say(player, f"Tell the user briefly: {msg}")
+
+    threading.Thread(
+        target=_runner, daemon=True, name=f"file-op-{pending.action}"
+    ).start()
+    return outcome.started("file_controller", op=pending.action)
+
+
+def _default_project_dir() -> Path | None:
+    """Return ``Path.home() / 'PROJECT'`` if it exists and is a safe directory."""
+    try:
+        home = Path.home().resolve()
+        candidate = home / "PROJECT"
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        if resolved.is_dir() and resolved.is_relative_to(home):
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
 def file_controller(
     parameters: dict = None,
     response=None,
@@ -652,25 +742,78 @@ def file_controller(
     session_memory=None,
 ) -> str:
     params = parameters or {}
-    action = params.get("action", "").lower().strip()
-    path   = params.get("path", "desktop")
-    name   = params.get("name", "")
+    action = str(params.get("action") or "").lower().strip()
+    raw_path = params.get("path")
+    has_explicit_path = isinstance(raw_path, str) and bool(raw_path.strip())
+    name = str(params.get("name") or "")
+
+    # Never silently default to Desktop for mutating actions.
+    if action in _EXPLICIT_PATH_ACTIONS and not has_explicit_path:
+        default_dir = _default_project_dir() if action == "create_folder" else None
+        if default_dir is not None:
+            label = f"'{name}'" if name else "the new folder"
+            return outcome.ask(
+                "file_controller",
+                f"No folder path was specified for creating {label}. Ask the user out loud "
+                f"where to create it — suggest the default PROJECT folder '{default_dir}' "
+                "(or ask if they prefer another folder). NEVER default to the Desktop. "
+                "If this is for an Antigravity project, use the 'antigravity' tool instead.",
+                op=action,
+                default_parent=str(default_dir),
+            )
+        return outcome.ask(
+            "file_controller",
+            f"No path was specified for '{action}'. Ask the user which exact folder path "
+            "they want — NEVER default to the Desktop. If the user meant a folder or project "
+            "inside Antigravity, use the 'antigravity' tool (switch_project / create_project) instead.",
+            op=action,
+        )
+
+    path = raw_path.strip() if has_explicit_path else "desktop"
 
     if player:
         print(f"[File] {action} {name or path}")  # terminal, not the HUD
 
     try:
+        if action in _GATED_ACTIONS:
+            base = _resolve_path(path)
+            target = (base / name) if name else base
+            if not _is_safe_path(target):
+                return f"Access denied: {target}"
+            resolved = target.resolve()
+            if action == "delete":
+                if not resolved.exists():
+                    return f"Not found: {resolved.name}"
+                protected = {fn().resolve() for fn in _PROTECTED_DIRS}
+                if resolved in protected:
+                    return f"Protected directory, cannot delete: {resolved.name}"
+
+            pending = file_confirm.arm_pending(
+                action,  # type: ignore[arg-type]
+                str(resolved),
+                content=str(params.get("content") or ""),
+                append=bool(params.get("append", False)),
+            )
+            verb_map = {
+                "create_folder": "create folder",
+                "create_file": "create file",
+                "write": "edit/write file",
+                "delete": "move to Trash / delete",
+            }
+            verb = verb_map[action]
+            _log_ui(player, f"File: awaiting voice permission to {verb} '{resolved}'.")
+            return outcome.ask(
+                "file_controller",
+                f"Ask the user out loud for permission before proceeding: "
+                f"\"Can I {verb} at '{resolved}'?\" Do NOT retry this tool — Python will "
+                "execute it only when the user clearly says yes.",
+                op=action,
+                target_path=str(resolved),
+                file_confirm_gen=pending.generation,
+            )
+
         if action == "list":
             return list_files(path)
-
-        elif action == "create_file":
-            return create_file(path, name=name, content=params.get("content", ""))
-
-        elif action == "create_folder":
-            return create_folder(path, name=name)
-
-        elif action == "delete":
-            return delete_file(path, name=name)
 
         elif action == "move":
             return move_file(path, name=name, destination=params.get("destination", ""))
@@ -683,13 +826,6 @@ def file_controller(
 
         elif action == "read":
             return read_file(path, name=name)
-
-        elif action == "write":
-            return write_file(
-                path, name=name,
-                content=params.get("content", ""),
-                append=params.get("append", False)
-            )
 
         elif action == "find":
             return find_files(
@@ -724,7 +860,12 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": (
+        "Manages local files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage. "
+        "NEVER use file_controller for selecting or creating projects/folders inside Antigravity — use the 'antigravity' tool instead. "
+        "Mutating actions (create_folder, create_file, write, delete, move, copy, rename) require an explicit 'path' and NEVER default to Desktop. "
+        "create_folder, create_file, write, and delete always ask the user for spoken permission before running."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -734,7 +875,7 @@ TOOL = {
             },
             "path": {
                 "type": "STRING",
-                "description": "File/folder path or shortcut: desktop, downloads, documents, home"
+                "description": "Explicit file/folder path or shortcut (desktop, downloads, documents, home). Required for create/edit/delete/move/copy/rename — never defaults to desktop."
             },
             "destination": {
                 "type": "STRING",

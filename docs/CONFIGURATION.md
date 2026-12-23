@@ -100,6 +100,14 @@ openagent supports modular local and third-party models alongside Gemini Live:
 - **`dashboard_https`** *(boolean)*: When `true`, enables TLS on `SECURE_PORT` 8001 with auto-generated self-signed certificates and AES-256-GCM command payload encryption, while running an HTTP-to-HTTPS redirector on port 8000. When `false` (default) or if certificate generation fails, the dashboard serves plain HTTP on port 8000.
 - **Pairing Authentication**: An 8-character ephemeral pairing code is generated per session and strengthened with PBKDF2 (200,000 iterations). Authentication tokens expire automatically, and failed login attempts are rate-limited.
 
+### F. Optional Antigravity Plugin Settings (`plugin_config.antigravity`)
+Configured via `memory/config_manager.py` (`get_plugin_config("antigravity")` / `save_plugin_config("antigravity", ...)`):
+- **`app_exe`** / **`ide_exe`** *(string, optional)*: Canonical path override to `Antigravity.exe` (must be a non-symlink `.exe` inside `%LOCALAPPDATA%\Programs`, `%ProgramFiles%`, or `%ProgramFiles(x86)%`).
+- **`enable_uia_launch`** *(boolean, default `false`)*: When `true`, passes `--force-renderer-accessibility` only when launching a fresh Antigravity process (never restarts an already-running session automatically).
+- **`shortcuts`** *(object, optional)*: Validated shortcut overrides globally or scoped under `"app"` / `"ide"` (defaults match `antigravity.google/docs/cheatsheet.md`, e.g., `send_message: "enter"` can be overridden to `"ctrl+enter"` if changed in Antigravity Settings > General > Send message).
+- **`default_project_dir`** *(string, optional)*: Default parent directory for `create_project` (defaults to `~/PROJECT` when it exists; Desktop is always refused).
+- **`search_roots`** *(list of strings, optional, up to 8)*: Extra existing non-symlink directories (e.g., on another drive) searched by `verify_project_path` Tier 1 lookup after `~/PROJECT` (Desktop is always refused).
+
 ---
 
 ## 4. Environment Variables

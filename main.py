@@ -234,6 +234,8 @@ from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
+from core                      import file_confirm as _file_confirm
+from plugins                   import _antigravity_voice as _ag_voice
 from core                      import audio_devices
 from core                      import runtime_log
 from core.action_loader        import discover_actions
@@ -1540,6 +1542,8 @@ class JarvisLive:
             if require_idle_s is not None:
                 if getattr(self, "_ptt_held", False):
                     return False
+                if _ag_voice.is_active():
+                    return False
                 if getattr(self, "session", None) is None:
                     return False
                 with self._lock_ctx("_speaking_lock"):
@@ -1560,6 +1564,10 @@ class JarvisLive:
         with self._lock_ctx("_ptt_lock"):
             self._advance_ptt_generation_locked()
         if self._is_wake_seq_current(seq, False):
+            _ag_voice.cancel()
+            _ag_voice.clear_pending_submit()
+            _ag_voice.clear_pending_project_create()
+            _file_confirm.clear_pending()
             self.stop_screen_sharing(reason="assistant asleep")
         with self._lock_ctx("_wake_detector_lock"):
             detector = getattr(self, "_wake_detector", None)
@@ -2128,6 +2136,10 @@ class JarvisLive:
         if prebuf is not None:
             prebuf.clear()
         self.stop_screen_sharing(reason="shutdown")
+        _ag_voice.cancel()
+        _ag_voice.clear_pending_submit()
+        _ag_voice.clear_pending_project_create()
+        _file_confirm.clear_pending()
         sup = getattr(self, "_mic_supervisor", None)
         if sup is not None:
             sup.request_stop()
@@ -2689,9 +2701,14 @@ class JarvisLive:
         if not getattr(self, "_shutdown_requested", False):
             self._sync_ui_state()
 
-    def interrupt(self) -> None:
+    def interrupt(self, *, cancel_ag_voice: bool = False) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
+        if cancel_ag_voice:
+            _ag_voice.cancel()
+            _ag_voice.clear_pending_submit()
+            _ag_voice.clear_pending_project_create()
+            _file_confirm.clear_pending()
         # This marks a capture boundary before the voice-loop drain runs, so a
         # PortAudio callback already scheduled on that loop cannot refill it.
         with self._lock_ctx("_ptt_lock"):
@@ -3039,6 +3056,29 @@ class JarvisLive:
     async def _execute_tool_body(
         self, fc, name: str, args: dict[str, Any]
     ) -> tuple[types.FunctionResponse, str]:
+        # Hard standby guard while Antigravity's native Record voice memo mic is ON:
+        # block ALL LLM-initiated tool calls (including finish_voice_prompt!) so
+        # Gemini Live's 550 ms pause detection can NEVER turn off Antigravity's mic
+        # early. Only Python's deterministic transcript matcher for "that's all
+        # <assistant>" can stop recording.
+        if _ag_voice.is_active():
+            rlog = getattr(self, "_rlog", None)
+            if rlog is not None:
+                safe_name = (
+                    self._safe_tool_log_name(name)
+                    if hasattr(self, "_safe_tool_log_name")
+                    else "tool"
+                )
+                rlog.info(f"Blocked tool call during Antigravity voice standby (name={safe_name})")
+            return (
+                _types().FunctionResponse(
+                    id=fc.id,
+                    name=name,
+                    response={"result": "silent_standby", "silent": True},
+                ),
+                "ok",
+            )
+
         if name == "save_memory":
             category = args.get("category", "notes")
             key      = args.get("key", "")
@@ -4050,8 +4090,8 @@ class JarvisLive:
                             self._resume_handle = _sru.new_handle
 
                     if response.data:
-                        if self._interrupted:
-                            pass  # discard: interrupted
+                        if self._interrupted or _ag_voice.is_active():
+                            pass  # discard: interrupted or Antigravity native mic active
                         else:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 self._turn_done_event.clear()
@@ -4086,7 +4126,7 @@ class JarvisLive:
                             # out_buf had been flushed and emptied, the repeat
                             # sailed straight back in, which logged the answer
                             # twice AND made the avatar mouth it twice.
-                            if txt and not _is_repeat_chunk(txt, out_buf):
+                            if not _ag_voice.is_active() and txt and not _is_repeat_chunk(txt, out_buf):
                                 out_buf.append(txt)
                                 # Hand the words to the mouth as they arrive, so
                                 # the avatar can form the consonants the audio
@@ -4097,8 +4137,79 @@ class JarvisLive:
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
-                                in_buf.append(txt)
-                                self._note_user_speech()
+                                if _ag_voice.is_active():
+                                    cmd, v_gen = _ag_voice.feed_transcript_chunk(
+                                        txt, getattr(self, "_asst_name", "Jarvis")
+                                    )
+                                    if cmd == "finish":
+                                        rlog = getattr(self, "_rlog", None)
+                                        if rlog is not None:
+                                            rlog.info(
+                                                f"Antigravity voice stop phrase matched (gen={v_gen})"
+                                            )
+                                        from plugins import antigravity as _ag_plugin
+
+                                        _ag_plugin.finish_voice_prompt_async(
+                                            self.ui, expected_gen=v_gen
+                                        )
+                                    elif cmd == "cancel":
+                                        rlog = getattr(self, "_rlog", None)
+                                        if rlog is not None:
+                                            rlog.info(
+                                                f"Antigravity voice cancel phrase matched (gen={v_gen})"
+                                            )
+                                        from plugins import antigravity as _ag_plugin
+
+                                        _ag_plugin.cancel_voice_prompt_async(
+                                            self.ui, expected_gen=v_gen
+                                        )
+                                    self._note_user_speech()
+                                else:
+                                    if _ag_voice.is_submit_pending():
+                                        verdict, s_gen, _s_target = (
+                                            _ag_voice.evaluate_pending_submit_chunk(txt)
+                                        )
+                                        if verdict == "confirm":
+                                            from plugins import antigravity as _ag_plugin
+
+                                            _ag_plugin.execute_confirmed_submit_async(
+                                                self.ui, expected_gen=s_gen
+                                            )
+                                        elif verdict == "cancel":
+                                            _ag_voice.clear_pending_submit()
+                                            self.ui.write_log(
+                                                "Antigravity: submit cancelled by voice."
+                                            )
+                                    elif _ag_voice.is_project_create_pending():
+                                        verdict, p_gen, _p_name = (
+                                            _ag_voice.evaluate_pending_project_create_chunk(txt)
+                                        )
+                                        if verdict == "confirm":
+                                            from plugins import antigravity as _ag_plugin
+
+                                            _ag_plugin.execute_confirmed_project_create_async(
+                                                self.ui, expected_gen=p_gen
+                                            )
+                                        elif verdict == "cancel":
+                                            _ag_voice.clear_pending_project_create()
+                                            self.ui.write_log(
+                                                "Antigravity: project creation cancelled by voice."
+                                            )
+                                    elif _file_confirm.is_pending():
+                                        verdict, f_gen = _file_confirm.evaluate_chunk(txt)
+                                        if verdict == "confirm":
+                                            from actions import file_controller as _fc
+
+                                            _fc.execute_confirmed_file_op_async(
+                                                self.ui, expected_gen=f_gen
+                                            )
+                                        elif verdict == "cancel":
+                                            _file_confirm.clear_pending()
+                                            self.ui.write_log(
+                                                "File: operation cancelled by voice."
+                                            )
+                                    in_buf.append(txt)
+                                    self._note_user_speech()
 
                         if sc.turn_complete:
                             if self._turn_done_event:
