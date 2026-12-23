@@ -93,6 +93,7 @@ Audits installed packages against known CVE vulnerability advisories:
 ```bash
 pip-audit -r requirements.txt
 ```
+> **Temporary CI exception:** Both `.github/workflows/ci.yml` and `.github/workflows/security.yml` currently pass `--ignore-vuln CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`, Pillow `<=13.0.0`, no fixed release on PyPI yet). `openagent` does not use `PIL.ImageMath`. Remove the flag and bump the `pillow` floor in `requirements.txt` once Pillow `13.1.0` ships.
 
 ---
 
