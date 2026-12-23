@@ -165,6 +165,7 @@ def test_open_app_ide_does_not_focus_running_app(
     local_app_data, app_exe, ide_exe = _make_fake_programs(tmp_path)
     monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
     monkeypatch.setattr(open_app, "_SYSTEM", "Windows")
+    monkeypatch.setattr(appidentity, "_OS", "Windows")
 
     app_match = appidentity.Match(
         pid=200,
