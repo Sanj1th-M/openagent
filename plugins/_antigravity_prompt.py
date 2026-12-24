@@ -60,7 +60,7 @@ def _ensure_grill_me_suffix(text: str) -> str:
     body = text.strip()
     if not body:
         return ""
-    if body.lower().endswith("/grill-me") or "/grill-me" in body.lower().splitlines()[-1]:
+    if body.lower().endswith("/grill-me"):
         return body[:_MAX_DRAFT_LEN]
     suffix = "\n\n/grill-me"
     max_body = _MAX_DRAFT_LEN - len(suffix)
