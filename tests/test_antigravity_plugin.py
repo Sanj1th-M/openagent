@@ -1819,7 +1819,6 @@ def test_resolve_project_paths_locally_and_instant_tier1_lookup(
     assert "<<<UNTRUSTED source=antigravity_paths>>>" in res_dup
 
 
-
 def test_git_invocation_ignores_inherited_repository_selectors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
