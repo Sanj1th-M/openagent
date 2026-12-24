@@ -11,6 +11,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -61,6 +62,10 @@ def _run_git(repo: Path, args: list[str], *, timeout_s: int = _GIT_TIMEOUT_S) ->
     if not git_bin:
         return None
     try:
+        # Prevent inherited selectors from overriding the explicit -C repository.
+        env = os.environ.copy()
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
         return subprocess.run(
             [git_bin, "-C", str(repo), *args],
             shell=False,
@@ -68,6 +73,7 @@ def _run_git(repo: Path, args: list[str], *, timeout_s: int = _GIT_TIMEOUT_S) ->
             text=True,
             timeout=timeout_s,
             check=False,
+            env=env,
         )
     except Exception as exc:
         _LOG.warning(f"Git invocation failed ({type(exc).__name__})")
