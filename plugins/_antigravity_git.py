@@ -111,7 +111,7 @@ def inspect_repo(repo_path: str) -> RepoStatus:
     head_res = _run_git(repo, ["branch", "--show-current"])
     current = head_res.stdout.strip() if (head_res and head_res.returncode == 0) else ""
 
-    list_res = _run_git(repo, ["branch", "--list", "--format=%(refname:lstrip=2)"])
+    list_res = _run_git(repo, ["branch", "--list", "--format=%(refname:short)"])
     branches = (
         [b.strip() for b in list_res.stdout.splitlines() if b.strip()]
         if (list_res and list_res.returncode == 0)
