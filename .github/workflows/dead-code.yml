@@ -1,0 +1,61 @@
+name: Dead Code Analysis
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vulture:
+    name: Vulture Dead-Code Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Vulture
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "vulture==2.15"
+
+      - name: Analyze Python source and tests
+        shell: bash
+        run: |
+          set +e
+          vulture actions core gui memory plugins providers main.py ui.py setup.py tests --sort-by-size 2>&1 | tee vulture-report.txt
+          vulture_status=${PIPESTATUS[0]}
+          set -e
+
+          # Vulture exits with 3 when it finds dead code. Keep this workflow
+          # report-only while still failing on invalid input or CLI errors.
+          if [ "$vulture_status" -eq 3 ]; then
+            echo "Vulture reported potential dead code. Review the report; no code was changed."
+          elif [ "$vulture_status" -ne 0 ]; then
+            exit "$vulture_status"
+          else
+            echo "Vulture found no potential dead code."
+          fi
+
+      - name: Publish Vulture report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulture-dead-code-report
+          path: vulture-report.txt
+          if-no-files-found: warn
