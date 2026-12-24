@@ -1167,6 +1167,7 @@ def _run_finish_voice_prompt(
                         op="finish_voice_prompt",
                         target=sess.target,
                         used_fallback=draft.used_fallback,
+                        paste_ok=False,
                         sent=False,
                     ),
                     f"Draft ready in HUD; paste failed ({paste_method}).",
@@ -1183,6 +1184,7 @@ def _run_finish_voice_prompt(
                         toggle_method=toggle_method,
                         paste_method=paste_method,
                         used_fallback=True,
+                        paste_ok=True,
                         sent=False,
                     ),
                     "Gemini unavailable; kept raw dictated prompt in Antigravity (not sent).",
@@ -1260,7 +1262,7 @@ def execute_confirmed_submit_async(
         try:
             res, note = _run_submit_prompt_confirmed(pending.target)
             _log_ui(player, f"Antigravity: {note}")
-            if "failed" in res:
+            if "failed" in res or res.startswith("status=unverified"):
                 _say(player, f"Tell the user briefly: {note}")
             else:
                 _say(
@@ -1294,7 +1296,7 @@ def finish_voice_prompt_async(player: Any = None, *, expected_gen: int | None = 
                     player,
                     f"Tell the user in one short sentence that their detailed prompt is pasted in {label}, and ask whether they want you to send it now.",
                 )
-            elif "used_fallback=true" in res:
+            elif "used_fallback=true" in res and "paste_ok=true" in res:
                 tgt_fb: core.TargetApp = "ide" if "target=ide" in res else "app"
                 label_fb = "Antigravity IDE" if tgt_fb == "ide" else "Antigravity App"
                 ag_voice.arm_pending_submit(tgt_fb)

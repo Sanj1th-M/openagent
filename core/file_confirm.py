@@ -158,10 +158,16 @@ def arm_pending(
     content: str = "",
     append: bool = False,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
-) -> PendingFileOp:
-    """Arm a short-lived voice confirmation gate for one exact file operation."""
+) -> PendingFileOp | None:
+    """Arm a short-lived voice confirmation gate for one exact file operation.
+
+    Returns ``None`` if another operation is still awaiting confirmation so an
+    in-flight prompt cannot be silently swapped out.
+    """
     global _pending, _gen_seq
     with _lock:
+        if _clear_if_expired_locked() is not None:
+            return None
         _gen_seq += 1
         pending = PendingFileOp(
             generation=_gen_seq,
