@@ -22,6 +22,9 @@ def _isolate_file_confirm() -> Iterator[None]:
 def _patch_safe_root(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     monkeypatch.setattr(fc, "_SAFE_ROOTS", [root])
     monkeypatch.setattr(fc.Path, "home", classmethod(lambda _cls: root))
+    for key in ("XDG_DESKTOP_DIR", "XDG_DOWNLOAD_DIR", "XDG_DOCUMENTS_DIR",
+                "XDG_PICTURES_DIR", "XDG_MUSIC_DIR", "XDG_VIDEOS_DIR"):
+        monkeypatch.delenv(key, raising=False)
 
 
 def test_mutating_actions_refuse_missing_path_instead_of_desktop(
