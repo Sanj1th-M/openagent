@@ -1069,8 +1069,8 @@ def _run_finish_voice_prompt(
             "Voice recording was already stopped.",
         )
 
-    # Phase 1: mark finishing while KEEPING standby mute active so Jarvis cannot
-    # speak into Antigravity's open mic before we toggle it OFF.
+    # Keep standby active until the original native microphone is confirmed stopped.
+    mic_stopped = False
     try:
         with core.action_lock() as locked:
             if not locked:
@@ -1113,6 +1113,16 @@ def _run_finish_voice_prompt(
             )
             if not toggled:
                 _LOG.warning(f"Antigravity Record voice memo stop failed ({toggle_method})")
+                return (
+                    outcome.failed(
+                        "antigravity",
+                        f"could not stop Antigravity Record voice memo ({toggle_method})",
+                        op="finish_voice_prompt",
+                        target=sess.target,
+                    ),
+                    f"Could not stop Antigravity recording ({toggle_method}); standby remains active.",
+                )
+            mic_stopped = True
 
             if _VOICE_SETTLE_S > 0:
                 time.sleep(_VOICE_SETTLE_S)
@@ -1214,8 +1224,10 @@ def _run_finish_voice_prompt(
                 "Detailed prompt pasted into Antigravity (not sent).",
             )
     finally:
-        # Phase 3: release standby mute ONLY AFTER the mic stop attempt completed.
-        ag_voice.release_session(expected_gen=sess.generation)
+        if mic_stopped:
+            ag_voice.release_session(expected_gen=sess.generation)
+        else:
+            ag_voice.restore_finishing_session(sess.generation)
 
 
 def _run_cancel_voice_prompt(
