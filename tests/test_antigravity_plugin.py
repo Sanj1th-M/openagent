@@ -1837,9 +1837,9 @@ def test_coderabbit_minor_regressions_for_project_matching_and_effort() -> None:
 
 def test_coderabbit_minor_prompt_and_vision_whitespace_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ag_prompt._ensure_grill_me_suffix("Document /grill-me usage.") == (
-        "Document /grill-me usage.\\n\\n/grill-me"
+        "Document /grill-me usage.\n\n/grill-me"
     )
-    assert ag_prompt._ensure_grill_me_suffix("Please refine\\n/grill-me") == (
+    assert ag_prompt._ensure_grill_me_suffix("Please refine\n/grill-me") == (
         "Please refine\\n/grill-me"
     )
 
