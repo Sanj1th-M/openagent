@@ -681,8 +681,6 @@ def _say(player, instruction: str) -> None:
 def _run_confirmed_file_op(pending: file_confirm.PendingFileOp) -> str:
     """Execute one exact, previously validated file operation after voice approval."""
     target = Path(pending.resolved_path)
-    if target.is_symlink() or target.resolve() != target:
-        return f"Aborted: destination changed during confirmation wait: {target}"
     if not _is_safe_path(target):
         return f"Access denied: {target}"
     if pending.action == "create_folder":
@@ -796,12 +794,6 @@ def file_controller(
                 content=str(params.get("content") or ""),
                 append=bool(params.get("append", False)),
             )
-            if pending is None:
-                return outcome.failed(
-                    "file_controller",
-                    "another file operation is already awaiting confirmation; confirm or cancel it first",
-                    op=action,
-                )
             verb_map = {
                 "create_folder": "create folder",
                 "create_file": "create file",
