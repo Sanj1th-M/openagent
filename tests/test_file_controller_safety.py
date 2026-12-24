@@ -150,3 +150,26 @@ def test_file_confirm_expiry_and_reply_matching(tmp_path: Path) -> None:
         )
     assert not file_confirm.is_pending()
     assert file_confirm.claim_pending() is None
+
+
+
+def test_new_file_operation_cannot_replace_existing_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_safe_root(monkeypatch, tmp_path)
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+
+    first_result = fc.file_controller({"action": "create_file", "path": str(first)})
+    assert first_result.startswith("status=ask ")
+    verdict, generation = file_confirm.evaluate_chunk("yes")
+    assert verdict == "confirm"
+
+    second_result = fc.file_controller({"action": "create_file", "path": str(second)})
+    assert "already awaiting permission" in second_result
+    still_pending = file_confirm.claim_pending(expected_gen=generation)
+    assert still_pending is not None
+    assert still_pending.resolved_path == str(first.resolve())
+    assert not first.exists()
+    assert not second.exists()
