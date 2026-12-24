@@ -1564,7 +1564,8 @@ class JarvisLive:
         with self._lock_ctx("_ptt_lock"):
             self._advance_ptt_generation_locked()
         if self._is_wake_seq_current(seq, False):
-            _ag_voice.cancel()
+            from plugins import antigravity as _ag_plugin
+            _ag_plugin.stop_voice_prompt_for_lifecycle()
             _ag_voice.clear_pending_submit()
             _ag_voice.clear_pending_project_create()
             _file_confirm.clear_pending()
@@ -2136,7 +2137,8 @@ class JarvisLive:
         if prebuf is not None:
             prebuf.clear()
         self.stop_screen_sharing(reason="shutdown")
-        _ag_voice.cancel()
+        from plugins import antigravity as _ag_plugin
+        _ag_plugin.stop_voice_prompt_for_lifecycle()
         _ag_voice.clear_pending_submit()
         _ag_voice.clear_pending_project_create()
         _file_confirm.clear_pending()
@@ -2705,7 +2707,8 @@ class JarvisLive:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
         if cancel_ag_voice:
-            _ag_voice.cancel()
+            from plugins import antigravity as _ag_plugin
+            _ag_plugin.stop_voice_prompt_for_lifecycle()
             _ag_voice.clear_pending_submit()
             _ag_voice.clear_pending_project_create()
             _file_confirm.clear_pending()
