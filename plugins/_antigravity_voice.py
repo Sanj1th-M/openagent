@@ -435,8 +435,8 @@ def release_session(expected_gen: int | None = None) -> VoiceSession | None:
 
 
 def cancel(expected_gen: int | None = None) -> VoiceSession | None:
-    """Claim the session for cancellation; release only after native mic stops."""
-    return claim_finish(expected_gen=expected_gen)
+    """Atomically release session on cancel / sleep / shutdown."""
+    return release_session(expected_gen=expected_gen)
 
 
 def feed_transcript_chunk(
