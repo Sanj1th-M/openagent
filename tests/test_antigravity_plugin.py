@@ -1816,3 +1816,30 @@ def test_resolve_project_paths_locally_and_instant_tier1_lookup(
     res_dup = antigravity.run({"action": "verify_project_path", "project": "shared_nested"})
     assert res_dup.startswith("status=ask ")
     assert "<<<UNTRUSTED source=antigravity_paths>>>" in res_dup
+
+
+
+def test_git_invocation_ignores_inherited_repository_selectors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from plugins import _antigravity_git as ag_git
+
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(ag_git.shutil, "which", lambda _name: "git")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "wrong.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "wrong-worktree"))
+
+    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args=["git"], returncode=0)
+
+    monkeypatch.setattr(ag_git.subprocess, "run", fake_run)
+    ag_git._run_git(tmp_path, ["status"])
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "GIT_DIR" not in env
+    assert "GIT_WORK_TREE" not in env
+    assert env.get("PATH") == os.environ.get("PATH")
