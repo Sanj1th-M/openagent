@@ -86,6 +86,8 @@ _EFFORT_UI_LABELS: dict[str, tuple[str, ...]] = {
 
 def _effort_matches_label(effort: str, folded_label: str) -> bool:
     # Match a complete trailing effort token; Extra High must not match High.
+    if effort == "high" and folded_label.endswith(("extrahigh", "xhigh")):
+        return False
     candidates = tuple(appidentity.fold(c) for c in _EFFORT_UI_LABELS.get(effort, (effort,)))
     return any(bool(candidate) and folded_label.endswith(candidate) for candidate in candidates)
 
