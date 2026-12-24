@@ -1820,3 +1820,54 @@ def test_resolve_project_paths_locally_and_instant_tier1_lookup(
     res_dup = antigravity.run({"action": "verify_project_path", "project": "shared_nested"})
     assert res_dup.startswith("status=ask ")
     assert "<<<UNTRUSTED source=antigravity_paths>>>" in res_dup
+
+
+def test_coderabbit_minor_regressions_for_project_matching_and_effort() -> None:
+    labels = ["my-app", "my_app", "other"]
+    assert ag_core.find_project_matches(labels, "my-app") == ("my-app", ["my-app"])
+    assert ag_core.find_project_matches(labels, "my_app") == ("my_app", ["my_app"])
+    exact, ambiguous = ag_core.find_project_matches(labels, "myapp")
+    assert exact is None
+    assert ambiguous == ["my-app", "my_app"]
+
+    assert antigravity._effort_matches_label("xhigh", "geminiheliumextrahigh")
+    assert not antigravity._effort_matches_label("high", "geminiheliumextrahigh")
+    assert antigravity._effort_matches_label("high", "geminiheliumhigh")
+
+
+def test_coderabbit_minor_prompt_and_vision_whitespace_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ag_prompt._ensure_grill_me_suffix("Document /grill-me usage.") == (
+        "Document /grill-me usage.\\n\\n/grill-me"
+    )
+    assert ag_prompt._ensure_grill_me_suffix("Please refine\\n/grill-me") == (
+        "Please refine\\n/grill-me"
+    )
+
+    monkeypatch.setattr(ag_vision, "_build_image_part", lambda _b: object())
+    monkeypatch.setattr(
+        ag_vision.gemini,
+        "as_json",
+        lambda *_a, **_kw: {
+            "terminal_open": True,
+            "path": r"C:\\Users\\Jane  Doe\\PROJECT\\demo",
+            "project_name": "demo",
+            "confidence": 0.95,
+        },
+    )
+    result = ag_vision.read_terminal_path(b"png")
+    assert result.path == r"C:\\Users\\Jane  Doe\\PROJECT\\demo"
+
+
+def test_coderabbit_minor_project_lookup_accepts_unicode_existing_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    project_root = home / "PROJECT"
+    existing = project_root / "café"
+    existing.mkdir(parents=True)
+    (project_root / "foo..bar").mkdir()
+    monkeypatch.setattr(ag_core.Path, "home", classmethod(lambda _cls: home))
+    monkeypatch.setattr(ag_core, "load_plugin_settings", lambda: {})
+    monkeypatch.setattr(ag_core, "_OS", "Windows")
+    assert ag_core.resolve_project_paths_locally("café") == [str(existing.resolve())]
+    assert ag_core.resolve_project_paths_locally("foo..bar") == [str((project_root / "foo..bar").resolve())]
