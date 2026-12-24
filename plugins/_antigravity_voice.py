@@ -399,6 +399,27 @@ def claim_finish(expected_gen: int | None = None) -> VoiceSession | None:
         return finishing_sess
 
 
+def restore_finishing_session(expected_gen: int) -> bool:
+    """Return a claimed session to standby after a failed native-mic stop."""
+    global _active
+    with _lock:
+        sess = _active
+        if sess is None or sess.generation != expected_gen or not sess.finishing:
+            return False
+        _active = VoiceSession(
+            generation=sess.generation,
+            target=sess.target,
+            hwnd=sess.hwnd,
+            exe=sess.exe,
+            mode=sess.mode,
+            assistant_name=sess.assistant_name,
+            started_at=sess.started_at,
+            max_duration_s=sess.max_duration_s,
+            finishing=False,
+        )
+        return True
+
+
 def release_session(expected_gen: int | None = None) -> VoiceSession | None:
     """Release the active session (restoring Jarvis speech and tools)."""
     global _active, _tail_text
@@ -414,8 +435,8 @@ def release_session(expected_gen: int | None = None) -> VoiceSession | None:
 
 
 def cancel(expected_gen: int | None = None) -> VoiceSession | None:
-    """Atomically release session on cancel / sleep / shutdown."""
-    return release_session(expected_gen=expected_gen)
+    """Claim the session for cancellation; release only after native mic stops."""
+    return claim_finish(expected_gen=expected_gen)
 
 
 def feed_transcript_chunk(
