@@ -1823,6 +1823,7 @@ def test_git_invocation_ignores_inherited_repository_selectors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import os
     import subprocess
     from plugins import _antigravity_git as ag_git
 
