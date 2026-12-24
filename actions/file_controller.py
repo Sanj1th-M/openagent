@@ -794,6 +794,11 @@ def file_controller(
                 content=str(params.get("content") or ""),
                 append=bool(params.get("append", False)),
             )
+            if pending is None:
+                return (
+                    "A file operation is already awaiting permission. "
+                    "Please confirm or cancel it before requesting another file change."
+                )
             verb_map = {
                 "create_folder": "create folder",
                 "create_file": "create file",
