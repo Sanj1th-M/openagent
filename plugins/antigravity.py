@@ -85,8 +85,9 @@ _EFFORT_UI_LABELS: dict[str, tuple[str, ...]] = {
 
 
 def _effort_matches_label(effort: str, folded_label: str) -> bool:
-    candidates = _EFFORT_UI_LABELS.get(effort, (effort,))
-    return any(appidentity.fold(c) in folded_label for c in candidates)
+    # Match a complete trailing effort token; Extra High must not match High.
+    candidates = tuple(appidentity.fold(c) for c in _EFFORT_UI_LABELS.get(effort, (effort,)))
+    return any(bool(candidate) and folded_label.endswith(candidate) for candidate in candidates)
 
 
 def _effort_search_names(effort: str) -> tuple[str, ...]:
@@ -1749,8 +1750,10 @@ def _run_open_create_project_modal(
                     )
                 resolved_dest = candidate.resolve()
                 resolved_dest.relative_to(resolved_parent.resolve())
+                existed_before = resolved_dest.exists()
                 resolved_dest.mkdir(parents=False, exist_ok=True)
-                created_path = resolved_dest
+                if not existed_before:
+                    created_path = resolved_dest
             except (OSError, ValueError):
                 return (
                     outcome.failed(
@@ -1763,6 +1766,13 @@ def _run_open_create_project_modal(
 
     with core.action_lock() as locked:
         if not locked:
+            if created_path is not None:
+                return (
+                    outcome.unverified("antigravity",
+                        "project folder was created, but Antigravity could not be opened to select it",
+                        op="create_project", folder_path=str(created_path)),
+                    f"Created {created_path}, but could not select it in Antigravity.",
+                )
             return (
                 outcome.failed(
                     "antigravity", "another Antigravity action is running", op="create_project"
@@ -1771,6 +1781,13 @@ def _run_open_create_project_modal(
             )
         win, _ = core.ensure_window(target)
         if win is None or not core.focus_and_verify(win):
+            if created_path is not None:
+                return (
+                    outcome.unverified("antigravity",
+                        "project folder was created, but Antigravity could not be focused to select it",
+                        op="create_project", folder_path=str(created_path)),
+                    f"Created {created_path}, but could not select it in Antigravity.",
+                )
             return (
                 outcome.failed(
                     "antigravity", "Antigravity window could not be focused", op="create_project"
@@ -2618,7 +2635,8 @@ def run(parameters: dict[str, Any] | None, player: Any = None, session_memory: A
             cur_matches = (
                 core.resolve_project_paths_locally(cur_project) if cur_project else []
             )
-            cur_path = cur_matches[0] if len(cur_matches) == 1 else ""
+            # A UIA project name alone cannot prove which same-named workspace is active.
+            cur_path = ""
             return outcome.done(
                 "antigravity",
                 op="status",
@@ -2632,6 +2650,7 @@ def run(parameters: dict[str, Any] | None, player: Any = None, session_memory: A
                     outcome.untrusted("antigravity_project", cur_project) if cur_project else None
                 ),
                 current_project_path=cur_path or None,
+                current_project_path_verified=False,
                 current_model=(
                     outcome.untrusted("antigravity_model", cur_model) if cur_model else None
                 ),
