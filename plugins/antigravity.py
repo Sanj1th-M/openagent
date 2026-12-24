@@ -1234,7 +1234,7 @@ def _run_cancel_voice_prompt(
     *,
     expected_gen: int | None = None,
 ) -> tuple[str, str]:
-    sess = ag_voice.cancel(expected_gen=expected_gen)
+    sess = ag_voice.claim_finish(expected_gen=expected_gen)
     if sess is None:
         return (
             outcome.done(
