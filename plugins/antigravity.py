@@ -1303,6 +1303,17 @@ def _run_cancel_voice_prompt(
     )
 
 
+def stop_voice_prompt_for_lifecycle() -> bool:
+    """Synchronously stop an active native recording before sleep or shutdown."""
+    try:
+        result, note = _run_cancel_voice_prompt()
+        _LOG.info(f"Antigravity lifecycle mic cleanup: {note}")
+        return "failed" not in result
+    except Exception as exc:
+        _LOG.warning(f"Antigravity lifecycle mic cleanup failed ({type(exc).__name__})")
+        return False
+
+
 def execute_confirmed_submit_async(
     player: Any = None,
     *,
