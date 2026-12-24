@@ -44,23 +44,27 @@ def _make_git_repo(tmp_path: Path) -> Path:
     if not git:
         pytest.skip("git is not installed")
     assert git is not None
-    subprocess.run([git, "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    import os
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run([git, "init", "-b", "main"], cwd=repo, env=env, check=True, capture_output=True)
     subprocess.run(
         [git, "config", "user.email", "test@example.com"],
         cwd=repo,
+        env=env,
         check=True,
         capture_output=True,
     )
     subprocess.run(
         [git, "config", "user.name", "Test User"],
         cwd=repo,
+        env=env,
         check=True,
         capture_output=True,
     )
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    subprocess.run([git, "add", "README.md"], cwd=repo, check=True, capture_output=True)
-    subprocess.run([git, "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run([git, "branch", "feat/demo"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([git, "add", "README.md"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run([git, "commit", "-m", "init"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run([git, "branch", "feat/demo"], cwd=repo, env=env, check=True, capture_output=True)
     return repo
 
 
