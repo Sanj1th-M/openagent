@@ -152,7 +152,6 @@ def test_file_confirm_expiry_and_reply_matching(tmp_path: Path) -> None:
     assert file_confirm.claim_pending() is None
 
 
-
 def test_new_file_operation_cannot_replace_existing_confirmation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
