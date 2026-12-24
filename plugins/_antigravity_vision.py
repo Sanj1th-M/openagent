@@ -287,9 +287,8 @@ def read_terminal_path(
         conf = max(0.0, min(1.0, float(data.get("confidence", 0.0))))
     except (TypeError, ValueError):
         conf = 0.0
-    raw_path = " ".join(str(data.get("path") or "").replace("\r", " ").replace("\n", " ").split())[
-        :400
-    ]
+    # Strip framing whitespace only; spaces inside valid directory names are significant.
+    raw_path = str(data.get("path") or "").replace("\r\n", "\n").replace("\r", "\n").strip()[:400]
     raw_name = " ".join(
         str(data.get("project_name") or "").replace("\r", " ").replace("\n", " ").split()
     )[:120]
