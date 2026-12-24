@@ -1186,7 +1186,7 @@ def _run_finish_voice_prompt(
                         f"prompt draft is shown in the Jarvis HUD, but replacing the composer stopped ({paste_method})",
                         op="finish_voice_prompt",
                         target=sess.target,
-                        used_fallback=draft.used_fallback,
+                        paste_succeeded=False,
                         sent=False,
                     ),
                     f"Draft ready in HUD; paste failed ({paste_method}).",
