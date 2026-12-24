@@ -1115,7 +1115,7 @@ def resolve_project_paths_locally(
     if (
         not valid_name or len(valid_name) > 120
         or any(ch in valid_name for ch in ("/", "\\", ":", "\x00"))
-        or valid_name in (".", "..") or ".." in valid_name
+        or valid_name in (".", "..")
     ):
         return []
     target_fold = appidentity.fold(valid_name)
