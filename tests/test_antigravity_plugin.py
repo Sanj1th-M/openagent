@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -1823,10 +1824,6 @@ def test_git_invocation_ignores_inherited_repository_selectors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    import os
-    import subprocess
-    from plugins import _antigravity_git as ag_git
-
     captured: dict[str, object] = {}
     monkeypatch.setattr(ag_git.shutil, "which", lambda _name: "git")
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "wrong.git"))
