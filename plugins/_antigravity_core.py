@@ -875,11 +875,13 @@ def _invoke_com_element(el: Any, mod: Any, *, prefer_focus: bool = False) -> boo
                 return True
         except Exception:
             continue
-    try:
-        el.SetFocus()
-        return True
-    except Exception:
-        return False
+    if prefer_focus:
+        try:
+            el.SetFocus()
+            return True
+        except Exception:
+            pass
+    return False
 
 
 def _read_com_elements_from_container(
@@ -1108,8 +1110,13 @@ def resolve_project_paths_locally(
     4. Optional configured ``plugin_config['antigravity']['search_roots']`` (excludes Desktop).
     5. Bounded BFS depth-2 scan inside ``Path.home()`` if still unmatched.
     """
-    valid_name, _err = validate_project_folder_name(project_name)
-    if valid_name is None:
+    # Lookup accepts existing Unicode names; creation keeps its stricter allowlist.
+    valid_name = str(project_name or "").strip()
+    if (
+        not valid_name or len(valid_name) > 120
+        or any(ch in valid_name for ch in ("/", "\\", ":", "\x00"))
+        or valid_name in (".", "..") or ".." in valid_name
+    ):
         return []
     target_fold = appidentity.fold(valid_name)
     try:
@@ -1967,7 +1974,7 @@ def list_available_projects(
 ) -> list[str]:
     """Read project folder names from the open Antigravity Projects picker menu."""
     projects: list[str] = []
-    seen: set[str] = set()
+    seen_labels: set[str] = set()
     action_folds = {appidentity.fold(m) for m in PROJECT_ACTION_MARKERS}
     elements = list_uia_elements(
         hwnd,
@@ -1982,13 +1989,14 @@ def list_available_projects(
             continue
         cleaned = sanitize_text_input(info.name, single_line=True, max_len=max_label_len)
         folded = appidentity.fold(cleaned)
-        if not folded or folded in seen or folded in action_folds:
+        label_key = cleaned.casefold()
+        if not folded or label_key in seen_labels or folded in action_folds:
             continue
         if _is_forbidden_label(folded, ("search projects", "new project", "no project")):
             continue
         if len(cleaned) > max_label_len:
             continue
-        seen.add(folded)
+        seen_labels.add(label_key)
         projects.append(cleaned)
         if len(projects) >= max_items:
             break
@@ -2002,19 +2010,23 @@ def find_project_matches(projects: list[str], query: str) -> tuple[str | None, l
     - Exact case-insensitive/folded match -> ``(label, [label])``.
     - No exact match -> ``(None, [matching labels...])``.
     """
+    raw_query = str(query or "").strip().casefold()
+    if not raw_query:
+        return (None, [])
+    exact = [label for label in projects if str(label).strip().casefold() == raw_query]
+    if len(exact) == 1:
+        return (exact[0], [exact[0]])
+    if len(exact) > 1:
+        return (None, exact)
     want = appidentity.fold(query)
     if not want:
         return (None, [])
-    partials: list[str] = []
-    for label in projects:
-        folded = appidentity.fold(label)
-        if not folded:
-            continue
-        if folded == want:
-            return (label, [label])
-        if want in folded:
-            partials.append(label)
-    return (None, partials)
+    normalized = [label for label in projects if appidentity.fold(label) == want]
+    if len(normalized) == 1:
+        return (normalized[0], [normalized[0]])
+    if len(normalized) > 1:
+        return (None, normalized)
+    return (None, [label for label in projects if want in appidentity.fold(label)])
 
 
 def has_open_terminal_uia(hwnd: int, expected_exe: str) -> bool:
@@ -2364,6 +2376,8 @@ def read_composer_text_safely(
             send_chord(hwnd, expected_exe, chord)
 
     saved, previous = _save_text_clipboard()
+    if not saved:
+        return (False, "", "clipboard_snapshot_failed")
     sentinel = f"__OPENAGENT_AG_COPY_{time.monotonic_ns()}__"
     copied = ""
     try:
@@ -2388,11 +2402,7 @@ def read_composer_text_safely(
                 pyperclip.copy(previous)
             except Exception:
                 pass
-        elif copied == "" or pyperclip.paste() == sentinel:
-            try:
-                pyperclip.copy("")
-            except Exception:
-                pass
+        # Without a successful snapshot we never write a sentinel or clear the clipboard.
 
     cleaned = sanitize_text_input(copied, single_line=False, max_len=8000).strip()
     if not cleaned:
@@ -2448,22 +2458,23 @@ def paste_text_safely(
     has_non_text = _clipboard_has_non_text_windows()
     if not has_non_text and _PYPERCLIP:
         saved, previous = _save_text_clipboard()
-        try:
-            pyperclip.copy(cleaned)
-            if not verify_foreground_target(
-                hwnd, expected_exe, allow_owned_popup=allow_owned_popup
-            ):
-                return (False, "focus_lost")
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(_PASTE_SETTLE_S)
-            return (True, "clipboard")
-        except Exception as exc:
-            _LOG.warning(f"Clipboard paste failed ({type(exc).__name__})")
-            return (False, type(exc).__name__)
-        finally:
-            _restore_text_clipboard(saved, previous, written=cleaned)
+        if saved:
+            try:
+                pyperclip.copy(cleaned)
+                if not verify_foreground_target(
+                    hwnd, expected_exe, allow_owned_popup=allow_owned_popup
+                ):
+                    return (False, "focus_lost")
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(_PASTE_SETTLE_S)
+                return (True, "clipboard")
+            except Exception as exc:
+                _LOG.warning(f"Clipboard paste failed ({type(exc).__name__})")
+                return (False, type(exc).__name__)
+            finally:
+                _restore_text_clipboard(saved, previous, written=cleaned)
 
-    # Non-text clipboard (image/file) or pyperclip missing: preserve clipboard via SendInput.
+    # Clipboard snapshot unavailable or non-text clipboard: preserve it via SendInput.
     lines = cleaned.split("\n")
     for idx, line in enumerate(lines):
         if not verify_foreground_target(hwnd, expected_exe, allow_owned_popup=allow_owned_popup):
