@@ -1083,17 +1083,27 @@ def _run_finish_voice_prompt(
                     "Busy with another Antigravity action.",
                 )
             wins = core.find_windows(sess.target)
-            if not wins or not core.focus_and_verify(wins[0]):
+            # Recording ownership is bound to the window that started it. Never
+            # redirect a stop/read/paste operation to another Antigravity window.
+            win = next(
+                (
+                    candidate
+                    for candidate in wins
+                    if candidate.hwnd == sess.hwnd
+                    and core.norm_exe(candidate.exe) == core.norm_exe(sess.exe)
+                ),
+                None,
+            )
+            if win is None or not core.focus_and_verify(win):
                 return (
                     outcome.failed(
                         "antigravity",
-                        "Antigravity window could not be focused to finish recording",
+                        "Original Antigravity recording window is no longer available or could not be focused",
                         op="finish_voice_prompt",
                         target=sess.target,
                     ),
-                    "Could not focus Antigravity to stop recording.",
+                    "Could not safely focus the original Antigravity recording window.",
                 )
-            win = wins[0]
             toggled, toggle_method = core.toggle_record_audio(
                 win.hwnd, win.exe, sess.target, expect_recording=True
             )
@@ -1226,10 +1236,50 @@ def _run_cancel_voice_prompt(
     with core.action_lock() as locked:
         if locked:
             wins = core.find_windows(sess.target)
-            if wins and core.focus_and_verify(wins[0]):
-                core.toggle_record_audio(
-                    wins[0].hwnd, wins[0].exe, sess.target, expect_recording=True
+            win = next(
+                (
+                    candidate
+                    for candidate in wins
+                    if candidate.hwnd == sess.hwnd
+                    and core.norm_exe(candidate.exe) == core.norm_exe(sess.exe)
+                ),
+                None,
+            )
+            if win is not None and core.focus_and_verify(win):
+                stopped, method = core.toggle_record_audio(
+                    sess.hwnd, sess.exe, sess.target, expect_recording=True
                 )
+                if not stopped:
+                    ag_voice.restore_finishing_session(sess.generation)
+                    return (
+                        outcome.failed(
+                            "antigravity",
+                            f"could not stop the original recording window ({method})",
+                            op="cancel_voice_prompt",
+                        ),
+                        f"Could not stop Antigravity recording ({method}); standby remains active.",
+                    )
+                ag_voice.release_session(expected_gen=sess.generation)
+            else:
+                ag_voice.restore_finishing_session(sess.generation)
+                return (
+                    outcome.failed(
+                        "antigravity",
+                        "original Antigravity recording window is unavailable",
+                        op="cancel_voice_prompt",
+                    ),
+                    "Could not find the original Antigravity recording window; standby remains active.",
+                )
+        else:
+            ag_voice.restore_finishing_session(sess.generation)
+            return (
+                outcome.failed(
+                    "antigravity",
+                    "another Antigravity action is running",
+                    op="cancel_voice_prompt",
+                ),
+                "Busy with another Antigravity action; standby remains active.",
+            )
     return (
         outcome.done(
             "antigravity",
