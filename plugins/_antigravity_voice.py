@@ -16,9 +16,11 @@ from __future__ import annotations
 import re
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Literal
 
+from core import voice_confirm
 from plugins._antigravity_prompt import PromptMode
 
 MAX_RECORDING_S = 300.0
@@ -160,6 +162,8 @@ class VoiceSession:
     started_at: float
     max_duration_s: float = MAX_RECORDING_S
     finishing: bool = False
+    mic_stopped: bool = False
+    finish_cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,13 +182,10 @@ class PendingProjectCreate:
     expires_at: float = 0.0
 
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+_finish_effect_lock = threading.RLock()
 _active: VoiceSession | None = None
-_pending_submit: PendingSubmit | None = None
-_pending_project_create: PendingProjectCreate | None = None
 _gen_seq = 0
-_submit_gen_seq = 0
-_project_create_gen_seq = 0
 _tail_text = ""
 
 
@@ -383,17 +384,7 @@ def claim_finish(expected_gen: int | None = None) -> VoiceSession | None:
             return None
         if expected_gen is not None and sess.generation != expected_gen:
             return None
-        finishing_sess = VoiceSession(
-            generation=sess.generation,
-            target=sess.target,
-            hwnd=sess.hwnd,
-            exe=sess.exe,
-            mode=sess.mode,
-            assistant_name=sess.assistant_name,
-            started_at=sess.started_at,
-            max_duration_s=sess.max_duration_s,
-            finishing=True,
-        )
+        finishing_sess = replace(sess, finishing=True)
         _active = finishing_sess
         _tail_text = ""
         return finishing_sess
@@ -406,17 +397,64 @@ def restore_finishing_session(expected_gen: int) -> bool:
         sess = _active
         if sess is None or sess.generation != expected_gen or not sess.finishing:
             return False
-        _active = VoiceSession(
-            generation=sess.generation,
-            target=sess.target,
-            hwnd=sess.hwnd,
-            exe=sess.exe,
-            mode=sess.mode,
-            assistant_name=sess.assistant_name,
-            started_at=sess.started_at,
-            max_duration_s=sess.max_duration_s,
-            finishing=False,
-        )
+        _active = replace(sess, finishing=False, finish_cancelled=False)
+        return True
+
+
+def claim_cancel(expected_gen: int | None = None) -> VoiceSession | None:
+    """Take over standby, or invalidate the finish worker that owns mic cleanup."""
+    global _active, _tail_text
+    with _lock:
+        sess = claim_finish(expected_gen)
+        if sess is not None:
+            return sess
+        active = _active
+        if active is None or (expected_gen is not None and active.generation != expected_gen):
+            return None
+        if active.mic_stopped:
+            _active = None
+            _tail_text = ""
+        else:
+            _active = replace(active, finish_cancelled=True)
+    # If paste already started, let that bounded UI operation finish. The
+    # invalidation above prevents the worker from arming a submit afterward.
+    with _finish_effect_lock:
+        return None
+
+
+def mark_mic_stopped(generation: int) -> bool:
+    global _active
+    with _lock:
+        if _active is None or _active.generation != generation:
+            return False
+        _active = replace(_active, mic_stopped=True)
+        return not _active.finish_cancelled
+
+
+def _owns_stopped_session_locked(generation: int) -> bool:
+    sess = _clear_if_expired_locked()
+    return (
+        sess is not None and sess.generation == generation
+        and sess.mic_stopped and not sess.finish_cancelled
+    )
+
+
+@contextmanager
+def finish_paste(generation: int):
+    """Admit a bounded composer update while this finish still owns the session."""
+    with _finish_effect_lock:
+        with _lock:
+            allowed = _owns_stopped_session_locked(generation)
+        yield allowed
+
+
+def arm_finished_submit(session: VoiceSession) -> bool:
+    """Publish the submit gate and leave standby if this finish is still current."""
+    with _lock:
+        if not _owns_stopped_session_locked(session.generation):
+            return False
+        arm_pending_submit(session.target)
+        release_session(expected_gen=session.generation)
         return True
 
 
@@ -435,8 +473,9 @@ def release_session(expected_gen: int | None = None) -> VoiceSession | None:
 
 
 def cancel(expected_gen: int | None = None) -> VoiceSession | None:
-    """Atomically release session on cancel / sleep / shutdown."""
-    return release_session(expected_gen=expected_gen)
+    """Release tracking only; callers that own native recording must stop it first."""
+    with _finish_effect_lock:
+        return release_session(expected_gen=expected_gen)
 
 
 def feed_transcript_chunk(
@@ -453,7 +492,7 @@ def feed_transcript_chunk(
         return ("none", 0)
     with _lock:
         sess = _clear_if_expired_locked()
-        if sess is None or sess.finishing:
+        if sess is None or sess.finish_cancelled:
             return ("none", 0)
         combined = f"{_tail_text} {cleaned}".strip() if _tail_text else cleaned
         words = combined.split()
@@ -463,17 +502,8 @@ def feed_transcript_chunk(
         name = assistant_name.strip() or sess.assistant_name
         gen = sess.generation
         window = _tail_text
-    return (match_voice_command(window, name), gen)
-
-
-def _clear_submit_if_expired_locked() -> PendingSubmit | None:
-    global _pending_submit
-    if _pending_submit is None:
-        return None
-    if time.monotonic() > _pending_submit.expires_at:
-        _pending_submit = None
-        return None
-    return _pending_submit
+    command = match_voice_command(window, name)
+    return ("none" if sess.finishing and command == "finish" else command, gen)
 
 
 def arm_pending_submit(
@@ -482,39 +512,26 @@ def arm_pending_submit(
     timeout_s: float = _SUBMIT_TIMEOUT_S,
 ) -> PendingSubmit:
     """Arm a short-lived voice confirmation gate for submitting the drafted prompt."""
-    global _pending_submit, _submit_gen_seq
-    with _lock:
-        _submit_gen_seq += 1
+    with voice_confirm.lock:
         pending = PendingSubmit(
-            generation=_submit_gen_seq,
+            generation=voice_confirm.next_generation(),
             target=target,
             expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
         )
-        _pending_submit = pending
+        voice_confirm.arm(pending)
         return pending
 
 
 def is_submit_pending() -> bool:
-    with _lock:
-        return _clear_submit_if_expired_locked() is not None
+    return isinstance(voice_confirm.active(), PendingSubmit)
 
 
 def claim_pending_submit(expected_gen: int | None = None) -> PendingSubmit | None:
-    global _pending_submit
-    with _lock:
-        p = _clear_submit_if_expired_locked()
-        if p is None:
-            return None
-        if expected_gen is not None and p.generation != expected_gen:
-            return None
-        _pending_submit = None
-        return p
+    return voice_confirm.claim(PendingSubmit, expected_gen)
 
 
 def clear_pending_submit() -> None:
-    global _pending_submit
-    with _lock:
-        _pending_submit = None
+    claim_pending_submit()
 
 
 def match_submit_reply(text: str) -> Literal["none", "confirm", "cancel"]:
@@ -544,24 +561,10 @@ def evaluate_pending_submit_chunk(
     chunk: str,
 ) -> tuple[Literal["none", "confirm", "cancel"], int, Literal["app", "ide"] | None]:
     """Check a live user transcript chunk against an active pending-submit gate."""
-    with _lock:
-        pending = _clear_submit_if_expired_locked()
-        if pending is None:
-            return ("none", 0, None)
-        gen = pending.generation
-        target = pending.target
-    verdict = match_submit_reply(chunk)
-    return (verdict, gen, target)
-
-
-def _clear_project_create_if_expired_locked() -> PendingProjectCreate | None:
-    global _pending_project_create
-    if _pending_project_create is None:
-        return None
-    if time.monotonic() > _pending_project_create.expires_at:
-        _pending_project_create = None
-        return None
-    return _pending_project_create
+    pending = voice_confirm.active()
+    if not isinstance(pending, PendingSubmit):
+        return "none", 0, None
+    return match_submit_reply(chunk), pending.generation, pending.target
 
 
 def arm_pending_project_create(
@@ -572,43 +575,30 @@ def arm_pending_project_create(
     timeout_s: float = _SUBMIT_TIMEOUT_S,
 ) -> PendingProjectCreate:
     """Arm a short-lived voice confirmation gate for Antigravity ``New Project``."""
-    global _pending_project_create, _project_create_gen_seq
     safe_name = _CTRL_RE.sub("", str(project_name or "")).strip()[:120]
     safe_parent = _CTRL_RE.sub("", str(parent_dir or "")).strip()[:500]
-    with _lock:
-        _project_create_gen_seq += 1
+    with voice_confirm.lock:
         pending = PendingProjectCreate(
-            generation=_project_create_gen_seq,
+            generation=voice_confirm.next_generation(),
             target=target,
             project_name=safe_name,
             parent_dir=safe_parent,
             expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
         )
-        _pending_project_create = pending
+        voice_confirm.arm(pending)
         return pending
 
 
 def is_project_create_pending() -> bool:
-    with _lock:
-        return _clear_project_create_if_expired_locked() is not None
+    return isinstance(voice_confirm.active(), PendingProjectCreate)
 
 
 def claim_pending_project_create(expected_gen: int | None = None) -> PendingProjectCreate | None:
-    global _pending_project_create
-    with _lock:
-        p = _clear_project_create_if_expired_locked()
-        if p is None:
-            return None
-        if expected_gen is not None and p.generation != expected_gen:
-            return None
-        _pending_project_create = None
-        return p
+    return voice_confirm.claim(PendingProjectCreate, expected_gen)
 
 
 def clear_pending_project_create() -> None:
-    global _pending_project_create
-    with _lock:
-        _pending_project_create = None
+    claim_pending_project_create()
 
 
 def match_project_create_reply(text: str) -> Literal["none", "confirm", "cancel"]:
@@ -640,11 +630,7 @@ def evaluate_pending_project_create_chunk(
     chunk: str,
 ) -> tuple[Literal["none", "confirm", "cancel"], int, str]:
     """Check a live user transcript chunk against a pending project-create gate."""
-    with _lock:
-        pending = _clear_project_create_if_expired_locked()
-        if pending is None:
-            return ("none", 0, "")
-        gen = pending.generation
-        name = pending.project_name
-    verdict = match_project_create_reply(chunk)
-    return (verdict, gen, name)
+    pending = voice_confirm.active()
+    if not isinstance(pending, PendingProjectCreate):
+        return "none", 0, ""
+    return match_project_create_reply(chunk), pending.generation, pending.project_name

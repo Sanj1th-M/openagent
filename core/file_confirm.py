@@ -15,10 +15,11 @@ Security invariants:
 from __future__ import annotations
 
 import re
-import threading
 import time
 from dataclasses import dataclass
 from typing import Literal
+
+from core import voice_confirm
 
 _DEFAULT_TIMEOUT_S = 45.0
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
@@ -109,11 +110,6 @@ class PendingFileOp:
     expires_at: float = 0.0
 
 
-_lock = threading.Lock()
-_pending: PendingFileOp | None = None
-_gen_seq = 0
-
-
 def _normalize_reply(text: str) -> str:
     raw = _CTRL_RE.sub("", str(text or "")).strip().lower()
     if not raw:
@@ -141,16 +137,6 @@ def match_yes_no_reply(text: str) -> Literal["none", "confirm", "cancel"]:
     return "none"
 
 
-def _clear_if_expired_locked() -> PendingFileOp | None:
-    global _pending
-    if _pending is None:
-        return None
-    if time.monotonic() > _pending.expires_at:
-        _pending = None
-        return None
-    return _pending
-
-
 def arm_pending(
     action: AllowedFileOp,
     resolved_path: str,
@@ -160,52 +146,37 @@ def arm_pending(
     timeout_s: float = _DEFAULT_TIMEOUT_S,
 ) -> PendingFileOp | None:
     """Arm a gate only when no unexpired operation is awaiting permission."""
-    global _pending, _gen_seq
-    with _lock:
-        if _clear_if_expired_locked() is not None:
+    with voice_confirm.lock:
+        if is_pending():
             return None
-        _gen_seq += 1
         pending = PendingFileOp(
-            generation=_gen_seq,
+            generation=voice_confirm.next_generation(),
             action=action,
             resolved_path=str(resolved_path),
             content=str(content),
             append=bool(append),
             expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
         )
-        _pending = pending
+        voice_confirm.arm(pending)
         return pending
 
 
 def is_pending() -> bool:
-    with _lock:
-        return _clear_if_expired_locked() is not None
+    return isinstance(voice_confirm.active(), PendingFileOp)
 
 
 def claim_pending(expected_gen: int | None = None) -> PendingFileOp | None:
     """Atomically take ownership of the active pending operation."""
-    global _pending
-    with _lock:
-        p = _clear_if_expired_locked()
-        if p is None:
-            return None
-        if expected_gen is not None and p.generation != expected_gen:
-            return None
-        _pending = None
-        return p
+    return voice_confirm.claim(PendingFileOp, expected_gen)
 
 
 def clear_pending() -> None:
-    global _pending
-    with _lock:
-        _pending = None
+    claim_pending()
 
 
 def evaluate_chunk(chunk: str) -> tuple[Literal["none", "confirm", "cancel"], int]:
-    """Check a live transcript chunk against an active pending file operation."""
-    with _lock:
-        p = _clear_if_expired_locked()
-        if p is None:
-            return ("none", 0)
-        gen = p.generation
-    return (match_yes_no_reply(chunk), gen)
+    """Check a complete reply against an active pending file operation."""
+    p = voice_confirm.active()
+    if not isinstance(p, PendingFileOp):
+        return "none", 0
+    return match_yes_no_reply(chunk), p.generation

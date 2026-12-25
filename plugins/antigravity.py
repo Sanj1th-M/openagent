@@ -1056,6 +1056,7 @@ def _run_finish_voice_prompt(
     player: Any,
     *,
     expected_gen: int | None = None,
+    offer_submit: bool = False,
 ) -> tuple[str, str]:
     sess = ag_voice.claim_finish(expected_gen=expected_gen)
     if sess is None:
@@ -1068,6 +1069,11 @@ def _run_finish_voice_prompt(
             ),
             "Voice recording was already stopped.",
         )
+
+    cancelled_result = (
+        outcome.done("antigravity", op="finish_voice_prompt", already_finished=True),
+        "Antigravity prompt refinement was cancelled.",
+    )
 
     # Keep standby active until the original native microphone is confirmed stopped.
     mic_stopped = False
@@ -1123,6 +1129,8 @@ def _run_finish_voice_prompt(
                     f"Could not stop Antigravity recording ({toggle_method}); standby remains active.",
                 )
             mic_stopped = True
+            if not ag_voice.mark_mic_stopped(sess.generation):
+                return cancelled_result
 
             if _VOICE_SETTLE_S > 0:
                 time.sleep(_VOICE_SETTLE_S)
@@ -1175,10 +1183,13 @@ def _run_finish_voice_prompt(
                     "Prompt refinement returned empty output.",
                 )
 
-            _show_content(player, "Antigravity Prompt Draft", draft.text)
-            pasted, paste_method = core.replace_composer_text_safely(
-                win.hwnd, win.exe, draft.text, sess.target
-            )
+            with ag_voice.finish_paste(sess.generation) as allowed:
+                if not allowed:
+                    return cancelled_result
+                _show_content(player, "Antigravity Prompt Draft", draft.text)
+                pasted, paste_method = core.replace_composer_text_safely(
+                    win.hwnd, win.exe, draft.text, sess.target
+                )
             if not pasted:
                 return (
                     outcome.unverified(
@@ -1191,6 +1202,21 @@ def _run_finish_voice_prompt(
                     ),
                     f"Draft ready in HUD; paste failed ({paste_method}).",
                 )
+
+            if offer_submit:
+                if not ag_voice.arm_finished_submit(sess):
+                    return cancelled_result
+                label = "Antigravity IDE" if sess.target == "ide" else "Antigravity App"
+                if draft.used_fallback:
+                    _say(
+                        player,
+                        f"Tell the user briefly that Gemini was unavailable, so their raw spoken prompt was kept in {label}, and ask whether to send it as is.",
+                    )
+                else:
+                    _say(
+                        player,
+                        f"Tell the user in one short sentence that their detailed prompt is pasted in {label}, and ask whether they want you to send it now.",
+                    )
 
             if draft.used_fallback:
                 return (
@@ -1234,7 +1260,7 @@ def _run_cancel_voice_prompt(
     *,
     expected_gen: int | None = None,
 ) -> tuple[str, str]:
-    sess = ag_voice.claim_finish(expected_gen=expected_gen)
+    sess = ag_voice.claim_cancel(expected_gen=expected_gen)
     if sess is None:
         return (
             outcome.done(
@@ -1354,28 +1380,16 @@ def finish_voice_prompt_async(player: Any = None, *, expected_gen: int | None = 
 
     def _runner() -> None:
         try:
-            res, note = _run_finish_voice_prompt(player, expected_gen=expected_gen)
+            res, note = _run_finish_voice_prompt(
+                player, expected_gen=expected_gen, offer_submit=True
+            )
             _log_ui(player, f"Antigravity: {note}")
-            # Never echo dictated prompt text or generated draft back into request_say.
-            if "already_finished=true" in res:
-                return
-            if res.startswith("status=done"):
-                tgt: core.TargetApp = "ide" if "target=ide" in res else "app"
-                label = "Antigravity IDE" if tgt == "ide" else "Antigravity App"
-                ag_voice.arm_pending_submit(tgt)
-                _say(
-                    player,
-                    f"Tell the user in one short sentence that their detailed prompt is pasted in {label}, and ask whether they want you to send it now.",
-                )
-            elif "used_fallback=true" in res:
-                tgt_fb: core.TargetApp = "ide" if "target=ide" in res else "app"
-                label_fb = "Antigravity IDE" if tgt_fb == "ide" else "Antigravity App"
-                ag_voice.arm_pending_submit(tgt_fb)
-                _say(
-                    player,
-                    f"Tell the user briefly that Gemini was unavailable, so their raw spoken prompt was kept in {label_fb}, and ask whether to send it as is.",
-                )
-            else:
+            # Successful drafts already asked for permission while still owned.
+            if (
+                "already_finished=true" not in res
+                and not res.startswith("status=done")
+                and "used_fallback=true" not in res
+            ):
                 _say(player, f"Tell the user briefly: {note}")
         except Exception as exc:
             _LOG.warning(f"finish_voice_prompt failed (err={type(exc).__name__})")

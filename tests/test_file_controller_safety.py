@@ -142,13 +142,16 @@ def test_file_confirm_expiry_and_reply_matching(tmp_path: Path) -> None:
     pending = file_confirm.arm_pending("create_folder", str(tmp_path / "demo"), timeout_s=5.0)
     assert pending is not None
     # Simulate expiry.
-    with file_confirm._lock:
-        file_confirm._pending = file_confirm.PendingFileOp(
+    from core import voice_confirm
+
+    voice_confirm.arm(
+        file_confirm.PendingFileOp(
             generation=pending.generation,
             action=pending.action,
             resolved_path=pending.resolved_path,
             expires_at=time.monotonic() - 1.0,
         )
+    )
     assert not file_confirm.is_pending()
     assert file_confirm.claim_pending() is None
 

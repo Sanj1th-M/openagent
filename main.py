@@ -27,6 +27,7 @@ if _platform.system() == "Windows":
 import sys as _sys
 from pathlib import Path as _Path
 from core import runtime_log as _runtime_log
+from core import voice_confirm
 
 for _stream in ("stdout", "stderr"):
     try:
@@ -1566,9 +1567,7 @@ class JarvisLive:
         if self._is_wake_seq_current(seq, False):
             from plugins import antigravity as _ag_plugin
             _ag_plugin.stop_voice_prompt_for_lifecycle()
-            _ag_voice.clear_pending_submit()
-            _ag_voice.clear_pending_project_create()
-            _file_confirm.clear_pending()
+            voice_confirm.clear()
             self.stop_screen_sharing(reason="assistant asleep")
         with self._lock_ctx("_wake_detector_lock"):
             detector = getattr(self, "_wake_detector", None)
@@ -2139,9 +2138,7 @@ class JarvisLive:
         self.stop_screen_sharing(reason="shutdown")
         from plugins import antigravity as _ag_plugin
         _ag_plugin.stop_voice_prompt_for_lifecycle()
-        _ag_voice.clear_pending_submit()
-        _ag_voice.clear_pending_project_create()
-        _file_confirm.clear_pending()
+        voice_confirm.clear()
         sup = getattr(self, "_mic_supervisor", None)
         if sup is not None:
             sup.request_stop()
@@ -2709,9 +2706,7 @@ class JarvisLive:
         if cancel_ag_voice:
             from plugins import antigravity as _ag_plugin
             _ag_plugin.stop_voice_prompt_for_lifecycle()
-            _ag_voice.clear_pending_submit()
-            _ag_voice.clear_pending_project_create()
-            _file_confirm.clear_pending()
+            voice_confirm.clear()
         # This marks a capture boundary before the voice-loop drain runs, so a
         # PortAudio callback already scheduled on that loop cannot refill it.
         with self._lock_ctx("_ptt_lock"):
@@ -4066,9 +4061,37 @@ class JarvisLive:
             self._vision_busy = False
         return True
 
+    def _handle_voice_confirmation(self, request: voice_confirm.Request, reply: str) -> None:
+        generation = request.generation
+        if isinstance(request, _ag_voice.PendingSubmit):
+            verdict = _ag_voice.match_submit_reply(reply)
+            if verdict == "confirm":
+                from plugins import antigravity
+
+                antigravity.execute_confirmed_submit_async(self.ui, expected_gen=generation)
+            elif verdict == "cancel" and _ag_voice.claim_pending_submit(generation):
+                self.ui.write_log("Antigravity: submit cancelled by voice.")
+        elif isinstance(request, _ag_voice.PendingProjectCreate):
+            verdict = _ag_voice.match_project_create_reply(reply)
+            if verdict == "confirm":
+                from plugins import antigravity
+
+                antigravity.execute_confirmed_project_create_async(self.ui, expected_gen=generation)
+            elif verdict == "cancel" and _ag_voice.claim_pending_project_create(generation):
+                self.ui.write_log("Antigravity: project creation cancelled by voice.")
+        elif isinstance(request, _file_confirm.PendingFileOp):
+            verdict = _file_confirm.match_yes_no_reply(reply)
+            if verdict == "confirm":
+                from actions import file_controller
+
+                file_controller.execute_confirmed_file_op_async(self.ui, expected_gen=generation)
+            elif verdict == "cancel" and _file_confirm.claim_pending(generation):
+                self.ui.write_log("File: operation cancelled by voice.")
+
     async def _receive_audio(self):
         print("[JARVIS] 👂 Recv started")
         out_buf, in_buf = [], []
+        confirmation_utterance = voice_confirm.Utterance()
 
         try:
             while True:
@@ -4137,10 +4160,23 @@ class JarvisLive:
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
 
-                        if sc.input_transcription and sc.input_transcription.text:
-                            txt = _clean_transcript(sc.input_transcription.text)
+                        if sc.input_transcription is not None:
+                            transcription = sc.input_transcription
+                            txt = _clean_transcript(transcription.text or "")
+                            recording = _ag_voice.is_active()
+                            request, reply = confirmation_utterance.feed(
+                                txt,
+                                finished=getattr(transcription, "finished", False) is True,
+                                enabled=(
+                                    not recording
+                                    and not JarvisLive._is_asleep(self)
+                                    and not getattr(self, "_shutdown_requested", False)
+                                ),
+                            )
+                            if request is not None:
+                                JarvisLive._handle_voice_confirmation(self, request, reply)
                             if txt:
-                                if _ag_voice.is_active():
+                                if recording:
                                     cmd, v_gen = _ag_voice.feed_transcript_chunk(
                                         txt, getattr(self, "_asst_name", "Jarvis")
                                     )
@@ -4168,49 +4204,6 @@ class JarvisLive:
                                         )
                                     self._note_user_speech()
                                 else:
-                                    if _ag_voice.is_submit_pending():
-                                        verdict, s_gen, _s_target = (
-                                            _ag_voice.evaluate_pending_submit_chunk(txt)
-                                        )
-                                        if verdict == "confirm":
-                                            from plugins import antigravity as _ag_plugin
-
-                                            _ag_plugin.execute_confirmed_submit_async(
-                                                self.ui, expected_gen=s_gen
-                                            )
-                                        elif verdict == "cancel":
-                                            _ag_voice.clear_pending_submit()
-                                            self.ui.write_log(
-                                                "Antigravity: submit cancelled by voice."
-                                            )
-                                    elif _ag_voice.is_project_create_pending():
-                                        verdict, p_gen, _p_name = (
-                                            _ag_voice.evaluate_pending_project_create_chunk(txt)
-                                        )
-                                        if verdict == "confirm":
-                                            from plugins import antigravity as _ag_plugin
-
-                                            _ag_plugin.execute_confirmed_project_create_async(
-                                                self.ui, expected_gen=p_gen
-                                            )
-                                        elif verdict == "cancel":
-                                            _ag_voice.clear_pending_project_create()
-                                            self.ui.write_log(
-                                                "Antigravity: project creation cancelled by voice."
-                                            )
-                                    elif _file_confirm.is_pending():
-                                        verdict, f_gen = _file_confirm.evaluate_chunk(txt)
-                                        if verdict == "confirm":
-                                            from actions import file_controller as _fc
-
-                                            _fc.execute_confirmed_file_op_async(
-                                                self.ui, expected_gen=f_gen
-                                            )
-                                        elif verdict == "cancel":
-                                            _file_confirm.clear_pending()
-                                            self.ui.write_log(
-                                                "File: operation cancelled by voice."
-                                            )
                                     in_buf.append(txt)
                                     self._note_user_speech()
 
