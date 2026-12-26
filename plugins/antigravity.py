@@ -31,9 +31,6 @@ from plugins import _antigravity_vision as ag_vision
 from plugins import _antigravity_voice as ag_voice
 
 _LOG = get_logger("antigravity")
-_lifecycle_cleanup_lock = threading.Lock()
-_lifecycle_cleanup_thread: threading.Thread | None = None
-_lifecycle_cleanup_result = False
 _PYAUTOGUI = installed("pyautogui")
 pyautogui = LazyModule("pyautogui")
 
@@ -1341,43 +1338,15 @@ def _run_cancel_voice_prompt(
     )
 
 
-def stop_voice_prompt_for_lifecycle(wait_timeout: float = 0.0) -> bool:
-    """Stop native recording on a worker; optionally wait a bounded time.
-
-    Sleep callers return immediately so the Qt event loop stays responsive.
-    Shutdown may wait briefly after the window has closed.
-    """
-    global _lifecycle_cleanup_thread, _lifecycle_cleanup_result
-
-    with _lifecycle_cleanup_lock:
-        worker = _lifecycle_cleanup_thread
-        if worker is None or not worker.is_alive():
-            _lifecycle_cleanup_result = False
-
-            def _cleanup() -> None:
-                global _lifecycle_cleanup_result
-                try:
-                    result, note = _run_cancel_voice_prompt()
-                    _lifecycle_cleanup_result = "failed" not in result
-                    _LOG.info(f"Antigravity lifecycle mic cleanup: {note}")
-                except Exception as exc:
-                    _LOG.warning(
-                        f"Antigravity lifecycle mic cleanup failed ({type(exc).__name__})"
-                    )
-                    _lifecycle_cleanup_result = False
-
-            worker = threading.Thread(
-                target=_cleanup,
-                name="antigravity-lifecycle-mic-cleanup",
-                daemon=True,
-            )
-            _lifecycle_cleanup_thread = worker
-            worker.start()
-
-    if wait_timeout > 0:
-        worker.join(timeout=max(0.0, float(wait_timeout)))
-    return not worker.is_alive() and _lifecycle_cleanup_result
-
+def stop_voice_prompt_for_lifecycle() -> bool:
+    """Synchronously stop an active native recording before sleep or shutdown."""
+    try:
+        result, note = _run_cancel_voice_prompt()
+        _LOG.info(f"Antigravity lifecycle mic cleanup: {note}")
+        return "failed" not in result
+    except Exception as exc:
+        _LOG.warning(f"Antigravity lifecycle mic cleanup failed ({type(exc).__name__})")
+        return False
 
 def execute_confirmed_submit_async(
     player: Any = None,
