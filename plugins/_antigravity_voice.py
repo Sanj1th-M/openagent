@@ -401,9 +401,14 @@ def restore_finishing_session(expected_gen: int) -> bool:
         return True
 
 
-def claim_cancel(expected_gen: int | None = None) -> VoiceSession | None:
-    """Take over standby, or invalidate the finish worker that owns mic cleanup."""
+def claim_cancel(expected_gen: int | None = None) -> VoiceSession | bool | None:
+    """Take over standby, or invalidate a finish worker that owns mic cleanup.
+
+    Return False when microphone shutdown is still pending; None means there
+    is no active recording or the microphone has already stopped.
+    """
     global _active, _tail_text
+    cleanup_pending = False
     with _lock:
         sess = claim_finish(expected_gen)
         if sess is not None:
@@ -416,10 +421,11 @@ def claim_cancel(expected_gen: int | None = None) -> VoiceSession | None:
             _tail_text = ""
         else:
             _active = replace(active, finish_cancelled=True)
+            cleanup_pending = True
     # If paste already started, let that bounded UI operation finish. The
     # invalidation above prevents the worker from arming a submit afterward.
     with _finish_effect_lock:
-        return None
+        return False if cleanup_pending else None
 
 
 def mark_mic_stopped(generation: int) -> bool:
