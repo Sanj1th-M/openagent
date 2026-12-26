@@ -1261,6 +1261,15 @@ def _run_cancel_voice_prompt(
     expected_gen: int | None = None,
 ) -> tuple[str, str]:
     sess = ag_voice.claim_cancel(expected_gen=expected_gen)
+    if sess is False:
+        return (
+            outcome.failed(
+                "antigravity",
+                "microphone shutdown is still in progress",
+                op="cancel_voice_prompt",
+            ),
+            "Antigravity microphone shutdown is still in progress.",
+        )
     if sess is None:
         return (
             outcome.done(
