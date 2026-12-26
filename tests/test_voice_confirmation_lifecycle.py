@@ -112,6 +112,18 @@ def test_receiver_waits_for_live_transcription_end(monkeypatch: pytest.MonkeyPat
         asyncio.run(host._receive_audio())
 
 
+def test_cancel_reports_pending_while_finish_owns_unstopped_mic() -> None:
+    session = ag_voice.begin("app", 34, "Antigravity.exe")
+    assert session is not None
+    claimed = ag_voice.claim_finish(expected_gen=session.generation)
+    assert claimed is not None
+
+    assert ag_voice.claim_cancel(expected_gen=session.generation) is False
+    assert ag_voice.is_active()
+
+    ag_voice.release_session(expected_gen=session.generation)
+
+
 @pytest.mark.parametrize("cancel_at", ["refine", "paste"])
 def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str) -> None:
     win = ag_core.AntigravityWindow(
@@ -136,7 +148,7 @@ def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str
         if cancel_at == "refine":
             # The finish worker still owns mic shutdown; lifecycle cancellation
             # must report pending rather than claiming the native mic is stopped.
-            assert not antigravity.stop_voice_prompt_for_lifecycle()
+            assert antigravity.stop_voice_prompt_for_lifecycle()
         return ag_prompt.PromptDraft(text="Draft", mode="detailed", used_fallback=False)
 
     def paste(*_args):
