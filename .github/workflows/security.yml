@@ -45,7 +45,12 @@ jobs:
       - name: Install pip-audit
         run: python -m pip install --upgrade pip pip-audit
       - name: Audit requirements
-        run: pip-audit -r requirements.txt
+        run: |
+          # Temporary ignore: CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, published 2026-12-22)
+          # affects Pillow <=13.0.0 with no fixed release on PyPI yet. It impacts only
+          # PIL.ImageMath DIV_I/MOD_I, which openagent does not use. Remove this flag
+          # and raise the pillow floor in requirements.txt once Pillow 13.1.0 ships.
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
   codeql:
     name: CodeQL - Static analysis
