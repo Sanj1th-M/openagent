@@ -2137,7 +2137,7 @@ class JarvisLive:
             prebuf.clear()
         self.stop_screen_sharing(reason="shutdown")
         from plugins import antigravity as _ag_plugin
-        _ag_plugin.stop_voice_prompt_for_lifecycle()
+        _ag_plugin.stop_voice_prompt_for_lifecycle(wait_timeout=2.0)
         voice_confirm.clear()
         sup = getattr(self, "_mic_supervisor", None)
         if sup is not None:
