@@ -1527,6 +1527,23 @@ class JarvisLive:
         self._broadcast_dashboard_status()
         return True
 
+    def _stop_antigravity_voice_for_lifecycle(self, *, wait_timeout: float = 0.0) -> bool:
+        """Run native-mic cleanup off the Qt thread, with an optional bounded wait."""
+        worker = getattr(self, "_ag_lifecycle_cleanup_thread", None)
+        if worker is None or not worker.is_alive():
+            from plugins import antigravity as _ag_plugin
+
+            worker = threading.Thread(
+                target=_ag_plugin.stop_voice_prompt_for_lifecycle,
+                name="antigravity-lifecycle-mic-cleanup",
+                daemon=True,
+            )
+            self._ag_lifecycle_cleanup_thread = worker
+            worker.start()
+        if wait_timeout > 0:
+            worker.join(timeout=max(0.0, float(wait_timeout)))
+        return not worker.is_alive()
+
     def sleep(
         self,
         reason: str = "timeout",
@@ -1565,8 +1582,7 @@ class JarvisLive:
         with self._lock_ctx("_ptt_lock"):
             self._advance_ptt_generation_locked()
         if self._is_wake_seq_current(seq, False):
-            from plugins import antigravity as _ag_plugin
-            _ag_plugin.stop_voice_prompt_for_lifecycle()
+            self._stop_antigravity_voice_for_lifecycle()
             voice_confirm.clear()
             self.stop_screen_sharing(reason="assistant asleep")
         with self._lock_ctx("_wake_detector_lock"):
@@ -2136,8 +2152,7 @@ class JarvisLive:
         if prebuf is not None:
             prebuf.clear()
         self.stop_screen_sharing(reason="shutdown")
-        from plugins import antigravity as _ag_plugin
-        _ag_plugin.stop_voice_prompt_for_lifecycle(wait_timeout=2.0)
+        self._stop_antigravity_voice_for_lifecycle(wait_timeout=2.0)
         voice_confirm.clear()
         sup = getattr(self, "_mic_supervisor", None)
         if sup is not None:
