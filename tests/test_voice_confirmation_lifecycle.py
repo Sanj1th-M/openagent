@@ -134,12 +134,15 @@ def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str
 
     def refine(*_args, **_kwargs):
         if cancel_at == "refine":
-            assert antigravity.stop_voice_prompt_for_lifecycle()
+            # The finish worker still owns mic shutdown; lifecycle cancellation
+            # must report pending rather than claiming the native mic is stopped.
+            assert not antigravity.stop_voice_prompt_for_lifecycle()
         return ag_prompt.PromptDraft(text="Draft", mode="detailed", used_fallback=False)
 
     def paste(*_args):
         assert cancel_at == "paste"
-        assert antigravity.stop_voice_prompt_for_lifecycle()
+        # Cancellation is pending until the finish worker stops the native mic.
+        assert not antigravity.stop_voice_prompt_for_lifecycle()
         return True, "clipboard"
 
     paste_mock = MagicMock(side_effect=paste)
