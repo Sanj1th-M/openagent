@@ -37,6 +37,10 @@ jobs:
       - name: Analyze Python source and tests
         shell: bash
         run: |
+          # Validate syntax separately: Vulture may return 3 for dead code even
+          # when the same scan also encounters invalid Python syntax.
+          python -m compileall -q actions core gui memory plugins providers main.py ui.py setup.py tests
+
           set +e
           vulture actions core gui memory plugins providers main.py ui.py setup.py tests --sort-by-size 2>&1 | tee vulture-report.txt
           vulture_status=${PIPESTATUS[0]}
