@@ -31,6 +31,17 @@ _TAIL_CHARS = 220
 # Disjoint linear-time regexes (no nested quantifiers; ReDoS-safe / CWE-1333).
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _EDGE_PUNCT = ' .,!?;:"`()[]{}…-–—/\\|~'
+_APOSTROPHE_TRANS = str.maketrans(
+    {
+        "\u2018": "'",  # left single curly quote
+        "\u2019": "'",  # right single curly quote
+        "\u201a": "'",  # single low-9 quote
+        "\u201b": "'",  # single high-reversed-9 quote
+        "\u02bc": "'",  # modifier letter apostrophe
+        "\u2032": "'",  # prime
+        "`": "'",
+    }
+)
 _TOKEN_RE = re.compile(r"[^\s]+")
 
 _ELONGATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -211,7 +222,7 @@ def _dispatch_expiry_cleanup(expired_gen: int | None) -> None:
 
 
 def _normalize_word(word: str) -> str:
-    low = str(word or "").strip().lower().strip(_EDGE_PUNCT).strip("'")
+    low = str(word or "").strip().lower().strip(_EDGE_PUNCT).translate(_APOSTROPHE_TRANS).strip("'")
     if not low:
         return ""
     for pat, repl in _ELONGATION_RULES:

@@ -6,7 +6,6 @@ import pytest
 
 from core import file_confirm, voice_confirm
 from plugins import _antigravity_core as ag_core
-from plugins import _antigravity_prompt as ag_prompt
 from plugins import _antigravity_voice as ag_voice
 from plugins import antigravity
 from providers.base import Msg
@@ -124,7 +123,7 @@ def test_cancel_reports_pending_while_finish_owns_unstopped_mic() -> None:
     ag_voice.release_session(expected_gen=session.generation)
 
 
-@pytest.mark.parametrize("cancel_at", ["refine", "paste"])
+@pytest.mark.parametrize("cancel_at", ["read", "paste"])
 def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str) -> None:
     win = ag_core.AntigravityWindow(
         target="app",
@@ -141,15 +140,14 @@ def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str
     monkeypatch.setattr(ag_core, "find_windows", lambda _target: [win])
     monkeypatch.setattr(ag_core, "focus_and_verify", lambda _win: True)
     monkeypatch.setattr(ag_core, "toggle_record_audio", toggle)
-    monkeypatch.setattr(ag_core, "read_composer_text_safely", lambda *_: (True, "Dictation", "uia"))
     monkeypatch.setattr(antigravity, "_VOICE_SETTLE_S", 0)
 
-    def refine(*_args, **_kwargs):
-        if cancel_at == "refine":
-            # The native mic is already stopped before refinement begins, so
+    def read_composer(*_args):
+        if cancel_at == "read":
+            # The native mic is already stopped before reading finishes, so
             # lifecycle cancellation succeeds immediately and invalidates paste/submit.
             assert antigravity.stop_voice_prompt_for_lifecycle()
-        return ag_prompt.PromptDraft(text="Draft", mode="detailed", used_fallback=False)
+        return True, "Dictation, that's all Jarvis.", "uia"
 
     def paste(*_args):
         assert cancel_at == "paste"
@@ -159,7 +157,7 @@ def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str
         return True, "clipboard"
 
     paste_mock = MagicMock(side_effect=paste)
-    monkeypatch.setattr(ag_prompt, "build_prompt_draft", refine)
+    monkeypatch.setattr(ag_core, "read_composer_text_safely", read_composer)
     monkeypatch.setattr(ag_core, "replace_composer_text_safely", paste_mock)
 
     result, _ = antigravity._run_finish_voice_prompt(

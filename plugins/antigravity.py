@@ -98,6 +98,9 @@ _MAX_CMD_LEN = 1000
 _MAX_GOAL_LEN = 4000
 _UI_WAIT_S = 0.35
 _VOICE_SETTLE_S = 0.9
+_VOICE_POLL_INTERVAL_S = 0.5
+_VOICE_POLL_MAX_EXTRA_S = 2.5
+_VOICE_CLIPBOARD_RETRY_S = 1.2
 
 PLUGIN = {
     "name": "antigravity",
@@ -136,9 +139,8 @@ PLUGIN = {
         "'that's all <assistant>' automatically — do NOT call finish_voice_prompt "
         "yourself while recording is active), "
         "finish_voice_prompt (manual fallback only; stops Antigravity's mic, strips "
-        "the stop phrase, reads the text safely, refines it via Gemini as a 10-year "
-        "senior prompt/software engineer without hallucinating, and pastes it back "
-        "WITHOUT sending), "
+        "the stop phrase if present, and keeps the user's spoken prompt as-is "
+        "WITHOUT rewriting it or sending), "
         "cancel_voice_prompt (stops Antigravity's mic without modifying the composer), "
         "draft_prompt (only when the user already gave the complete prompt text in the "
         "same utterance; pastes as a DRAFT without sending), "
@@ -1012,7 +1014,7 @@ def _run_start_voice_prompt(
                 core.send_chord(win.hwnd, win.exe, chord)
 
         asst_name = _get_assistant_name()
-        mode = ag_prompt.normalize_mode(prompt_mode)
+        mode: ag_prompt.PromptMode = "verbatim"
         toggled, method = core.toggle_record_audio(
             win.hwnd, win.exe, target, expect_recording=False
         )
@@ -1079,7 +1081,7 @@ def _run_finish_voice_prompt(
 
     cancelled_result = (
         outcome.done("antigravity", op="finish_voice_prompt", already_finished=True),
-        "Antigravity prompt refinement was cancelled.",
+        "Antigravity voice prompt finish was cancelled.",
     )
 
     # Keep standby active until the original native microphone is confirmed stopped.
@@ -1145,6 +1147,68 @@ def _run_finish_voice_prompt(
             ok_read, raw_text, read_method = core.read_composer_text_safely(
                 win.hwnd, win.exe, sess.target
             )
+            cleaned_raw = (
+                ag_voice.strip_trailing_stop_phrase(raw_text, sess.assistant_name)
+                if ok_read
+                else ""
+            )
+            needs_replace = bool(ok_read and cleaned_raw and cleaned_raw != raw_text.strip())
+            attempts = 1
+
+            # Antigravity may finish transcribing the trailing "that's all <assistant>"
+            # phrase slightly after Stop is clicked. Poll briefly while waiting for it
+            # to appear (non-destructive UIA polls every 0.5s; at most one extra retry
+            # when falling back to clipboard copy).
+            def _still_owns_finish() -> bool:
+                cur = ag_voice.active_session()
+                return (
+                    cur is not None
+                    and cur.generation == sess.generation
+                    and not cur.finish_cancelled
+                )
+
+            if _VOICE_SETTLE_S > 0 and not needs_replace:
+                if read_method == "uia_value":
+                    poll_deadline = time.monotonic() + _VOICE_POLL_MAX_EXTRA_S
+                    while not needs_replace and time.monotonic() < poll_deadline:
+                        if not _still_owns_finish():
+                            return cancelled_result
+                        time.sleep(_VOICE_POLL_INTERVAL_S)
+                        attempts += 1
+                        r_ok, r_text, r_method = core.read_composer_text_safely(
+                            win.hwnd, win.exe, sess.target
+                        )
+                        if not r_ok:
+                            break
+                        ok_read, raw_text, read_method = r_ok, r_text, r_method
+                        cleaned_raw = ag_voice.strip_trailing_stop_phrase(
+                            raw_text, sess.assistant_name
+                        )
+                        needs_replace = bool(cleaned_raw and cleaned_raw != raw_text.strip())
+                        if read_method != "uia_value":
+                            break
+                elif (
+                    ok_read
+                    and read_method in ("clipboard", "clipboard_empty")
+                    and _still_owns_finish()
+                ):
+                    time.sleep(_VOICE_CLIPBOARD_RETRY_S)
+                    attempts += 1
+                    r_ok, r_text, r_method = core.read_composer_text_safely(
+                        win.hwnd, win.exe, sess.target
+                    )
+                    if r_ok:
+                        ok_read, raw_text, read_method = r_ok, r_text, r_method
+                        cleaned_raw = ag_voice.strip_trailing_stop_phrase(
+                            raw_text, sess.assistant_name
+                        )
+                        needs_replace = bool(cleaned_raw and cleaned_raw != raw_text.strip())
+
+            _LOG.info(
+                f"finish_voice_prompt read (ok={ok_read}, method={read_method}, "
+                f"attempts={attempts}, words={len(cleaned_raw.split())}, "
+                f"stop_stripped={needs_replace})"
+            )
             if not ok_read:
                 return (
                     outcome.failed(
@@ -1156,7 +1220,6 @@ def _run_finish_voice_prompt(
                     f"Could not read text from Antigravity ({read_method}).",
                 )
 
-            cleaned_raw = ag_voice.strip_trailing_stop_phrase(raw_text, sess.assistant_name)
             if not cleaned_raw:
                 return (
                     outcome.failed(
@@ -1168,77 +1231,39 @@ def _run_finish_voice_prompt(
                     "No prompt text was captured in Antigravity.",
                 )
 
-            _log_ui(
-                player,
-                f"Antigravity: refining dictated prompt ({len(cleaned_raw.split())} words)…",
-            )
-            _show_content(player, "Antigravity Raw Dictation", cleaned_raw)
-
-            draft = ag_prompt.build_prompt_draft(
-                cleaned_raw,
-                mode=sess.mode,
-                fallback_raw=True,
-            )
-            if not draft.text:
-                return (
-                    outcome.failed(
-                        "antigravity",
-                        "prompt refinement produced empty text",
-                        op="finish_voice_prompt",
-                        target=sess.target,
-                    ),
-                    "Prompt refinement returned empty output.",
-                )
-
             with ag_voice.finish_paste(sess.generation) as allowed:
                 if not allowed:
                     return cancelled_result
-                _show_content(player, "Antigravity Prompt Draft", draft.text)
-                pasted, paste_method = core.replace_composer_text_safely(
-                    win.hwnd, win.exe, draft.text, sess.target
-                )
+                _show_content(player, "Antigravity Prompt", cleaned_raw)
+                if needs_replace:
+                    pasted, paste_method = core.replace_composer_text_safely(
+                        win.hwnd, win.exe, cleaned_raw, sess.target
+                    )
+                    _LOG.info(
+                        f"finish_voice_prompt strip_replace (ok={pasted}, method={paste_method})"
+                    )
+                else:
+                    pasted, paste_method = True, "unchanged"
             if not pasted:
                 return (
                     outcome.unverified(
                         "antigravity",
-                        f"prompt draft is shown in the Jarvis HUD, but replacing the composer stopped ({paste_method})",
+                        f"spoken prompt is shown in the Jarvis HUD, but removing the stop phrase from the composer stopped ({paste_method})",
                         op="finish_voice_prompt",
                         target=sess.target,
                         paste_succeeded=False,
                         sent=False,
                     ),
-                    f"Draft ready in HUD; paste failed ({paste_method}).",
+                    f"Prompt ready in HUD; removing stop phrase failed ({paste_method}).",
                 )
 
             if offer_submit:
                 if not ag_voice.arm_finished_submit(sess):
                     return cancelled_result
                 label = "Antigravity IDE" if sess.target == "ide" else "Antigravity App"
-                if draft.used_fallback:
-                    _say(
-                        player,
-                        f"Tell the user briefly that Gemini was unavailable, so their raw spoken prompt was kept in {label}, and ask whether to send it as is.",
-                    )
-                else:
-                    _say(
-                        player,
-                        f"Tell the user in one short sentence that their detailed prompt is pasted in {label}, and ask whether they want you to send it now.",
-                    )
-
-            if draft.used_fallback:
-                return (
-                    outcome.unverified(
-                        "antigravity",
-                        "Gemini was unavailable, so your stripped raw prompt was kept in Antigravity (not sent)",
-                        op="finish_voice_prompt",
-                        target=sess.target,
-                        read_method=read_method,
-                        toggle_method=toggle_method,
-                        paste_method=paste_method,
-                        used_fallback=True,
-                        sent=False,
-                    ),
-                    "Gemini unavailable; kept raw dictated prompt in Antigravity (not sent).",
+                _say(
+                    player,
+                    f"Tell the user in one short sentence that their spoken prompt is ready in {label}, and ask whether they want you to send it now.",
                 )
 
             return (
@@ -1246,15 +1271,19 @@ def _run_finish_voice_prompt(
                     "antigravity",
                     op="finish_voice_prompt",
                     target=sess.target,
-                    mode=draft.mode,
+                    mode="verbatim",
                     read_method=read_method,
                     toggle_method=toggle_method,
                     paste_method=paste_method,
-                    used_fallback=False,
+                    stop_phrase_stripped=needs_replace,
                     sent=False,
                     verified=True,
                 ),
-                "Detailed prompt pasted into Antigravity (not sent).",
+                (
+                    "Removed stop phrase and kept spoken prompt in Antigravity (not sent)."
+                    if needs_replace
+                    else "Kept spoken prompt in Antigravity as-is (not sent)."
+                ),
             )
     finally:
         if mic_stopped:
@@ -1414,7 +1443,7 @@ def execute_confirmed_submit_async(
 
 
 def finish_voice_prompt_async(player: Any = None, *, expected_gen: int | None = None) -> str:
-    """Thread-safe entrypoint for stopping recording, refining, and pasting back."""
+    """Thread-safe entrypoint for stopping recording and keeping the spoken prompt as-is."""
 
     def _runner() -> None:
         try:
@@ -1422,12 +1451,8 @@ def finish_voice_prompt_async(player: Any = None, *, expected_gen: int | None = 
                 player, expected_gen=expected_gen, offer_submit=True
             )
             _log_ui(player, f"Antigravity: {note}")
-            # Successful drafts already asked for permission while still owned.
-            if (
-                "already_finished=true" not in res
-                and not res.startswith("status=done")
-                and "used_fallback=true" not in res
-            ):
+            # Successful finishes already asked for permission while still owned.
+            if "already_finished=true" not in res and not res.startswith("status=done"):
                 _say(player, f"Tell the user briefly: {note}")
         except Exception as exc:
             _LOG.warning(f"finish_voice_prompt failed (err={type(exc).__name__})")
@@ -2839,9 +2864,8 @@ def run(parameters: dict[str, Any] | None, player: Any = None, session_memory: A
                     op=action,
                     target=target,
                 )
-            mode = ag_prompt.normalize_mode(params.get("prompt_mode") or "detailed")
             # Run silently so Jarvis never speaks into Antigravity's open mic.
-            res, _note = _run_start_voice_prompt(target, mode, player)
+            res, _note = _run_start_voice_prompt(target, "verbatim", player)
             return res
 
         if action == "finish_voice_prompt":

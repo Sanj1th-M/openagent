@@ -302,6 +302,18 @@ def test_voice_command_matching_stripping_and_redos_safety() -> None:
     assert (
         ag_voice.match_voice_command("Refactor auth module that's all Jarvis", "Jarvis") == "finish"
     )
+    assert (
+        ag_voice.strip_trailing_stop_phrase(
+            "Hello, can you create a new website? That\u2019s all, Jarvis.", "Jarvis"
+        )
+        == "Hello, can you create a new website?"
+    )
+    assert (
+        ag_voice.strip_trailing_stop_phrase(
+            "Hello, can you create a new website? That`s all, Jarvis.", "Jarvis"
+        )
+        == "Hello, can you create a new website?"
+    )
     assert ag_voice.match_voice_command("yeahh thats all jarviss!", "Jarvis") == "finish"
     assert ag_voice.match_voice_command("Add tests, yeah that is it Jarvis.", "Jarvis") == "finish"
     assert ag_voice.match_voice_command("Jarvis stop recording", "Jarvis") == "finish"
@@ -437,7 +449,7 @@ def test_read_composer_text_safely_prefers_uia_and_restores_clipboard(
     assert (ok3, text3, method3) == (False, "", "non_text_clipboard")
 
 
-def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
+def test_native_voice_prompt_lifecycle_keeps_raw_prompt_and_strips_stop_phrase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from plugins import _antigravity_voice as ag_voice
@@ -447,6 +459,7 @@ def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
     player = MagicMock()
     toggles: list[bool] = []
     replaced: list[str] = []
+    gemini_calls: list[str] = []
 
     monkeypatch.setattr(ag_core, "_OS", "Windows")
     monkeypatch.setattr(ag_core, "ensure_window", lambda _t: (win, False))
@@ -467,6 +480,10 @@ def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
         replaced.append(text)
         return (True, "clipboard")
 
+    def _fail_if_called(*_a: object, **_kw: object) -> str:
+        gemini_calls.append("called")
+        raise AssertionError("finish_voice_prompt must not call Gemini")
+
     monkeypatch.setattr(ag_core, "toggle_record_audio", _record_toggle)
     monkeypatch.setattr(
         ag_core,
@@ -474,15 +491,15 @@ def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
         lambda *_a: (True, "Build login retry sk-secret-999, that's all Jarvis.", "clipboard"),
     )
     monkeypatch.setattr(ag_core, "replace_composer_text_safely", _record_replace)
-    monkeypatch.setattr(
-        ag_prompt.gemini,
-        "text",
-        lambda *_a, **_kw: "```markdown\n## Objective\nAdd login retry.\n```",
-    )
+    monkeypatch.setattr(ag_prompt.gemini, "text", _fail_if_called)
 
-    res_start = antigravity.run({"action": "start_voice_prompt", "target": "app"}, player=player)
+    res_start = antigravity.run(
+        {"action": "start_voice_prompt", "target": "app", "prompt_mode": "detailed"},
+        player=player,
+    )
     assert res_start.startswith("status=done ")
     assert "silent=true" in res_start
+    assert "mode=verbatim" in res_start
     assert ag_voice.is_active() is True
     assert toggles == [False]
 
@@ -491,14 +508,17 @@ def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
     assert res_dup.startswith("status=ask ")
     assert toggles == [False]
 
-    # Finish stops mic once, strips stop phrase, strips outer fence, replaces without Enter.
+    # Finish stops mic once, strips stop phrase, skips Gemini, and replaces without Enter.
     sess = ag_voice.active_session()
     assert sess is not None
     res_fin, _note = antigravity._run_finish_voice_prompt(player, expected_gen=sess.generation)
     assert res_fin.startswith("status=done ")
     assert "sent=false" in res_fin
+    assert "mode=verbatim" in res_fin
+    assert "stop_phrase_stripped=true" in res_fin
     assert toggles == [False, True]
-    assert replaced == ["## Objective\nAdd login retry.\n\n/grill-me"]
+    assert replaced == ["Build login retry sk-secret-999"]
+    assert gemini_calls == []
     assert ag_voice.is_active() is False
 
     # Double finish is a no-op (never double-toggles Ctrl+M).
@@ -506,13 +526,49 @@ def test_native_voice_prompt_lifecycle_refines_strips_and_falls_back_safely(
     assert "already_finished=true" in res_fin2
     assert toggles == [False, True]
 
-    # Gemini empty output preserves raw stripped text (fallback_raw=True) instead of boilerplate.
-    monkeypatch.setattr(ag_prompt.gemini, "text", lambda *_a, **_kw: "")
-    fb = ag_prompt.build_prompt_draft(
-        "Keep my raw dictated words", mode="detailed", fallback_raw=True
+    # When no stop phrase is present in the composer, leave it untouched (no paste/overwrite).
+    monkeypatch.setattr(
+        ag_core,
+        "read_composer_text_safely",
+        lambda *_a: (True, "Keep my exact dictated words", "uia_value"),
     )
-    assert fb.used_fallback is True
-    assert fb.text == "Keep my raw dictated words\n\n/grill-me"
+    res_start2 = antigravity.run({"action": "start_voice_prompt", "target": "app"}, player=player)
+    assert res_start2.startswith("status=done ")
+    sess2 = ag_voice.active_session()
+    assert sess2 is not None
+    res_fin3, _ = antigravity._run_finish_voice_prompt(player, expected_gen=sess2.generation)
+    assert res_fin3.startswith("status=done ")
+    assert "paste_method=unchanged" in res_fin3
+    assert "stop_phrase_stripped=false" in res_fin3
+    assert replaced == ["Build login retry sk-secret-999"]
+    assert gemini_calls == []
+    assert ag_voice.is_active() is False
+
+    # Late stop phrase arriving after the initial read is caught via UIA poll and stripped.
+    reads = iter(
+        [
+            (True, "Hello, can you create a new website?", "uia_value"),
+            (True, "Hello, can you create a new website? That\u2019s all, Jarvis.", "uia_value"),
+        ]
+    )
+    monkeypatch.setattr(antigravity, "_VOICE_SETTLE_S", 0.01)
+    monkeypatch.setattr(antigravity, "_VOICE_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(antigravity, "_VOICE_POLL_MAX_EXTRA_S", 0.5)
+    monkeypatch.setattr(antigravity.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ag_core, "read_composer_text_safely", lambda *_a: next(reads))
+    res_start3 = antigravity.run({"action": "start_voice_prompt", "target": "app"}, player=player)
+    assert res_start3.startswith("status=done ")
+    sess3 = ag_voice.active_session()
+    assert sess3 is not None
+    res_fin4, _ = antigravity._run_finish_voice_prompt(player, expected_gen=sess3.generation)
+    assert res_fin4.startswith("status=done ")
+    assert "stop_phrase_stripped=true" in res_fin4
+    assert replaced == [
+        "Build login retry sk-secret-999",
+        "Hello, can you create a new website?",
+    ]
+    assert gemini_calls == []
+    assert ag_voice.is_active() is False
 
 
 def test_main_standby_guard_blocks_tools_and_triggers_finish_once(
