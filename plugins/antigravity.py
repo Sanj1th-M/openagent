@@ -2076,6 +2076,13 @@ def execute_confirmed_project_create_async(
     return outcome.started("antigravity", op="create_project")
 
 
+def _confirm_clean_git_switch(repo_path: str, branch: str) -> tuple[str, str]:
+    ok, msg = ag_git.switch_branch(repo_path, branch, allow_dirty_confirmed=False)
+    if ok:
+        return (outcome.done("antigravity", op="switch_git_branch", branch=branch, verified=True), msg)
+    return (outcome.failed("antigravity", msg, op="switch_git_branch"), msg)
+
+
 def _confirm_dirty_git_switch(repo_path: str, branch: str) -> tuple[str, str]:
     ok, msg = ag_git.switch_branch(repo_path, branch, allow_dirty_confirmed=True)
     if ok:
@@ -2928,19 +2935,25 @@ def run(parameters: dict[str, Any] | None, player: Any = None, session_memory: A
                     return outcome.done(
                         "antigravity", op=action, branch=branch, already_active=True, verified=True
                     )
+                resolved_repo = status.path
                 if status.dirty:
                     return _gate_with_confirm(
                         "antigravity_git_switch",
                         f"Switch dirty Git branch to {branch}",
-                        f"Repository has {status.changed_count} uncommitted change(s) on "
-                        f"'{status.current_branch or 'HEAD'}'. Switch to '{branch}'?",
-                        lambda: _confirm_dirty_git_switch(repo_path, branch),
+                        f"Repository '{resolved_repo}' has {status.changed_count} uncommitted "
+                        f"change(s) on '{status.current_branch or 'HEAD'}'. Switch to '{branch}'?",
+                        lambda: _confirm_dirty_git_switch(resolved_repo, branch),
                         player,
                     )
-                ok, msg = ag_git.switch_branch(repo_path, branch, allow_dirty_confirmed=False)
-                if ok:
-                    return outcome.done("antigravity", op=action, branch=branch, verified=True)
-                return outcome.failed("antigravity", msg, op=action)
+                return _gate_with_confirm(
+                    "antigravity_git_switch",
+                    f"Switch Git branch to {branch}",
+                    f"Switch repository '{resolved_repo}' from "
+                    f"'{status.current_branch or 'HEAD'}' to '{branch}'? "
+                    "(Working tree is currently clean; hooks and fsmonitor are disabled.)",
+                    lambda: _confirm_clean_git_switch(resolved_repo, branch),
+                    player,
+                )
 
             # Without repo_path we cannot verify clean working tree -> confirm first.
             return _gate_with_confirm(

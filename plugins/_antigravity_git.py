@@ -62,12 +62,22 @@ def _run_git(repo: Path, args: list[str], *, timeout_s: int = _GIT_TIMEOUT_S) ->
     if not git_bin:
         return None
     try:
-        # Prevent inherited selectors from overriding the explicit -C repository.
+        # Prevent inherited selectors and repo-configured hooks/fsmonitor/pager
+        # from overriding the explicit -C repository or running arbitrary commands.
         env = os.environ.copy()
         env.pop("GIT_DIR", None)
         env.pop("GIT_WORK_TREE", None)
+        env.pop("GIT_INDEX_FILE", None)
+        safe_cfg = [
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+        ]
         return subprocess.run(
-            [git_bin, "-C", str(repo), *args],
+            [git_bin, "-C", str(repo), *safe_cfg, *args],
             shell=False,
             capture_output=True,
             text=True,

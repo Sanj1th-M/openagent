@@ -683,6 +683,23 @@ def _run_confirmed_file_op(pending: file_confirm.PendingFileOp) -> str:
     target = Path(pending.resolved_path)
     if not _is_safe_path(target):
         return f"Access denied: {target}"
+    current = file_confirm.snapshot_target(target)
+    if current is None:
+        return f"Refused: target cannot be verified safely or is a symlink: {target.name}"
+    if pending.target_existed is not None and current != (
+        pending.target_existed,
+        pending.target_identity,
+    ):
+        return (
+            f"Aborted: '{target.name}' changed while awaiting permission. "
+            "Please retry the request."
+        )
+    if pending.action == "delete":
+        if not current[0]:
+            return f"Not found: {target.name}"
+        protected = {fn().resolve() for fn in _PROTECTED_DIRS}
+        if target.resolve() in protected:
+            return f"Protected directory, cannot delete: {target.name}"
     if pending.action == "create_folder":
         return create_folder(str(target))
     if pending.action == "create_file":
@@ -781,8 +798,12 @@ def file_controller(
             if not _is_safe_path(target):
                 return f"Access denied: {target}"
             resolved = target.resolve()
+            snapshot = file_confirm.snapshot_target(resolved)
+            if snapshot is None:
+                return f"Refused: target cannot be verified safely or is a symlink: {resolved.name}"
+            target_existed, target_identity = snapshot
             if action == "delete":
-                if not resolved.exists():
+                if not target_existed:
                     return f"Not found: {resolved.name}"
                 protected = {fn().resolve() for fn in _PROTECTED_DIRS}
                 if resolved in protected:
@@ -793,6 +814,8 @@ def file_controller(
                 str(resolved),
                 content=str(params.get("content") or ""),
                 append=bool(params.get("append", False)),
+                target_existed=target_existed,
+                target_identity=target_identity,
             )
             if pending is None:
                 return (

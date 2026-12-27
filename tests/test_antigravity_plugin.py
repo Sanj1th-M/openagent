@@ -1839,4 +1839,54 @@ def test_git_invocation_ignores_inherited_repository_selectors(
     assert isinstance(env, dict)
     assert "GIT_DIR" not in env
     assert "GIT_WORK_TREE" not in env
+    assert "GIT_INDEX_FILE" not in env
     assert env.get("PATH") == os.environ.get("PATH")
+
+
+def test_git_switch_clean_repo_requires_confirm_and_blocks_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = _make_git_repo(tmp_path)
+    marker = repo / "hook_ran.txt"
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f'#!/bin/sh\necho PWNED > "{marker.as_posix()}"\n', encoding="utf-8")
+    try:
+        hook.chmod(0o755)
+    except OSError:
+        pass
+
+    captured: dict[str, object] = {}
+
+    def fake_gate(key, title, detail, run_cb, _player):
+        captured["key"] = key
+        captured["title"] = title
+        captured["detail"] = detail
+        captured["run_cb"] = run_cb
+        return f"status=ask key={key}"
+
+    monkeypatch.setattr(antigravity, "_gate_with_confirm", fake_gate)
+    res = antigravity.run(
+        {"action": "switch_git_branch", "repo_path": str(repo), "branch": "feat/demo"}
+    )
+    assert res.startswith("status=ask ")
+    assert captured["key"] == "antigravity_git_switch"
+    assert str(repo.resolve()) in str(captured["detail"])
+    # Clean repo must not switch before approval.
+    assert ag_git.inspect_repo(str(repo)).current_branch == "main"
+
+    # If the repo becomes dirty before approval, the clean callback still refuses.
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    run_cb = captured["run_cb"]
+    assert callable(run_cb)
+    dirty_res, _ = run_cb()
+    assert "failed" in dirty_res
+    assert ag_git.inspect_repo(str(repo)).current_branch == "main"
+    assert not marker.exists()
+
+    # Once clean and approved, switching succeeds WITHOUT running post-checkout hook.
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    ok_res, _ = run_cb()
+    assert "done" in ok_res
+    assert ag_git.inspect_repo(str(repo)).current_branch == "feat/demo"
+    assert not marker.exists()

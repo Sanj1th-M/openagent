@@ -14,9 +14,12 @@ Security invariants:
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from core import voice_confirm
@@ -98,6 +101,29 @@ _NO_PHRASES: frozenset[str] = frozenset(
 )
 
 AllowedFileOp = Literal["create_folder", "create_file", "write", "delete"]
+# (st_mode, st_dev, st_ino, st_size, st_mtime_ns) captured via os.lstat().
+FileIdentity = tuple[int, int, int, int, int]
+
+
+def snapshot_target(path: Path) -> tuple[bool, FileIdentity | None] | None:
+    """Capture an lstat identity snapshot for ``path``.
+
+    Returns ``(False, None)`` if the path does not exist, ``(True, identity)``
+    if a non-symlink object exists, or ``None`` if it is a symlink or cannot be
+    inspected safely (callers must fail closed on ``None``).
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return (False, None)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    return (
+        True,
+        (int(st.st_mode), int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)),
+    )
 
 
 @dataclass(frozen=True)
@@ -108,6 +134,8 @@ class PendingFileOp:
     content: str = ""
     append: bool = False
     expires_at: float = 0.0
+    target_existed: bool | None = None
+    target_identity: FileIdentity | None = None
 
 
 def _normalize_reply(text: str) -> str:
@@ -144,6 +172,8 @@ def arm_pending(
     content: str = "",
     append: bool = False,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
+    target_existed: bool | None = None,
+    target_identity: FileIdentity | None = None,
 ) -> PendingFileOp | None:
     """Arm a gate only when no unexpired operation is awaiting permission."""
     with voice_confirm.lock:
@@ -156,6 +186,8 @@ def arm_pending(
             content=str(content),
             append=bool(append),
             expires_at=time.monotonic() + max(5.0, min(120.0, float(timeout_s))),
+            target_existed=target_existed,
+            target_identity=target_identity,
         )
         voice_confirm.arm(pending)
         return pending

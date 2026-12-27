@@ -176,3 +176,73 @@ def test_new_file_operation_cannot_replace_existing_confirmation(
     assert still_pending.resolved_path == str(first.resolve())
     assert not first.exists()
     assert not second.exists()
+
+
+def test_confirmed_file_op_refuses_target_replaced_after_arming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_safe_root(monkeypatch, tmp_path)
+
+    # 1. Existing file modified/replaced between ask and confirmation.
+    target = tmp_path / "important.txt"
+    target.write_text("original", encoding="utf-8")
+    res_write = fc.file_controller(
+        {"action": "write", "path": str(target), "content": "overwritten", "append": False}
+    )
+    assert res_write.startswith("status=ask ")
+    pending_write = file_confirm.claim_pending()
+    assert pending_write is not None
+    target.write_text("updated-by-another-process", encoding="utf-8")
+    out_write = fc._run_confirmed_file_op(pending_write)
+    assert out_write.startswith("Aborted:")
+    assert target.read_text(encoding="utf-8") == "updated-by-another-process"
+
+    # 2. Existing file replaced with a different inode before delete.
+    res_del = fc.file_controller({"action": "delete", "path": str(target)})
+    assert res_del.startswith("status=ask ")
+    pending_del = file_confirm.claim_pending()
+    assert pending_del is not None
+    replacement = tmp_path / "replacement.tmp"
+    replacement.write_text("new-object", encoding="utf-8")
+    replacement.replace(target)
+    out_del = fc._run_confirmed_file_op(pending_del)
+    assert out_del.startswith("Aborted:")
+    assert target.read_text(encoding="utf-8") == "new-object"
+
+    # 3. Missing path created before confirmed create_file.
+    new_file = tmp_path / "fresh.txt"
+    res_create = fc.file_controller(
+        {"action": "create_file", "path": str(new_file), "content": "mine"}
+    )
+    assert res_create.startswith("status=ask ")
+    pending_create = file_confirm.claim_pending()
+    assert pending_create is not None
+    new_file.write_text("planted", encoding="utf-8")
+    out_create = fc._run_confirmed_file_op(pending_create)
+    assert out_create.startswith("Aborted:")
+    assert new_file.read_text(encoding="utf-8") == "planted"
+
+
+def test_confirmed_file_op_refuses_symlink_planted_after_arming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_safe_root(monkeypatch, tmp_path)
+    real = tmp_path / "real.txt"
+    real.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.txt"
+
+    res = fc.file_controller({"action": "create_file", "path": str(link), "content": "bad"})
+    assert res.startswith("status=ask ")
+    pending = file_confirm.claim_pending()
+    assert pending is not None
+
+    try:
+        link.symlink_to(real)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation unavailable on this OS/privilege level")
+
+    out = fc._run_confirmed_file_op(pending)
+    assert out.startswith("Refused:")
+    assert real.read_text(encoding="utf-8") == "keep"
