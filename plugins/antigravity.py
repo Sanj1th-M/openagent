@@ -306,12 +306,19 @@ def _vision_click_in_window(
         return (False, "vision_unavailable")
     if not core.verify_foreground_target(win.hwnd, win.exe, allow_owned_popup=allow_owned_popup):
         return (False, "focus_lost")
-    cap = ag_vision.capture_window_png(win.rect)
+    cap = ag_vision.capture_window_png(
+        win.rect,
+        hwnd=win.hwnd,
+        exe=win.exe,
+        allow_owned_popup=allow_owned_popup,
+    )
     if cap is None:
         return (False, "capture_failed")
     png, scale = cap
+    live_rect = core._window_rect(win.hwnd)
+    target_rect = live_rect if live_rect[2] >= 80 and live_rect[3] >= 80 else win.rect
     hit = ag_vision.locate_control(
-        win.rect,
+        target_rect,
         png,
         scale,
         target_desc,
@@ -336,7 +343,7 @@ def _vision_verify_condition(
 ) -> tuple[bool, str]:
     if not ag_vision.available():
         return (False, "")
-    cap = ag_vision.capture_window_png(win.rect)
+    cap = ag_vision.capture_window_png(win.rect, hwnd=win.hwnd, exe=win.exe)
     if cap is None:
         return (False, "")
     res = ag_vision.verify_state(cap[0], condition)
@@ -427,7 +434,7 @@ def _run_new_conversation(target: core.TargetApp) -> tuple[str, str]:
         snap = core.probe_uia_mode(win.hwnd, wake=True)
         before_digest = ""
         if ag_vision.available():
-            before_cap = ag_vision.capture_window_png(win.rect)
+            before_cap = ag_vision.capture_window_png(win.rect, hwnd=win.hwnd, exe=win.exe)
             before_digest = ag_vision.image_digest(before_cap[0]) if before_cap else ""
 
         triggered = False
@@ -456,7 +463,7 @@ def _run_new_conversation(target: core.TargetApp) -> tuple[str, str]:
         time.sleep(_UI_WAIT_S)
         after_digest = ""
         if ag_vision.available():
-            after_cap = ag_vision.capture_window_png(win.rect)
+            after_cap = ag_vision.capture_window_png(win.rect, hwnd=win.hwnd, exe=win.exe)
             after_digest = ag_vision.image_digest(after_cap[0]) if after_cap else ""
 
         if before_digest and after_digest and before_digest != after_digest:
@@ -897,7 +904,7 @@ def _run_verify_project_path(
         for wait_s in waits:
             if wait_s > 0:
                 time.sleep(wait_s)
-            cap = ag_vision.capture_window_png(win.rect)
+            cap = ag_vision.capture_window_png(win.rect, hwnd=win.hwnd, exe=win.exe)
             if cap is None:
                 continue
             term_res = ag_vision.read_terminal_path(cap[0])
@@ -1347,6 +1354,29 @@ def stop_voice_prompt_for_lifecycle() -> bool:
     except Exception as exc:
         _LOG.warning(f"Antigravity lifecycle mic cleanup failed ({type(exc).__name__})")
         return False
+
+
+def _schedule_expired_voice_cleanup(expected_gen: int) -> None:
+    """Stop an expired native recording asynchronously scoped to ``expected_gen``."""
+
+    def _runner() -> None:
+        try:
+            result, note = _run_cancel_voice_prompt(expected_gen=expected_gen)
+            if "failed" in result:
+                _LOG.warning(f"Antigravity expired mic cleanup failed: {note}")
+            else:
+                _LOG.info(f"Antigravity expired mic cleanup: {note}")
+        except Exception as exc:
+            _LOG.warning(f"Antigravity expired mic cleanup error ({type(exc).__name__})")
+
+    threading.Thread(
+        target=_runner,
+        daemon=True,
+        name=f"antigravity-voice-expiry-{expected_gen}",
+    ).start()
+
+
+ag_voice.set_expiry_cleanup_handler(_schedule_expired_voice_cleanup)
 
 def execute_confirmed_submit_async(
     player: Any = None,

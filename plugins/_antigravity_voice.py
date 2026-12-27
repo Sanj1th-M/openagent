@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -52,6 +53,7 @@ _NAME_ALIASES: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 _SUBMIT_TIMEOUT_S = 45.0
+_EXPIRY_RETRY_COOLDOWN_S = 5.0
 _SUBMIT_YES_PHRASES: frozenset[str] = frozenset(
     {
         "yes",
@@ -164,6 +166,8 @@ class VoiceSession:
     finishing: bool = False
     mic_stopped: bool = False
     finish_cancelled: bool = False
+    expiry_cleanup_started: bool = False
+    expiry_retry_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -187,6 +191,23 @@ _finish_effect_lock = threading.RLock()
 _active: VoiceSession | None = None
 _gen_seq = 0
 _tail_text = ""
+_expiry_cleanup_cb: Callable[[int], None] | None = None
+
+
+def set_expiry_cleanup_handler(handler: Callable[[int], None] | None) -> None:
+    """Register a non-blocking callback that stops an expired session's native mic."""
+    global _expiry_cleanup_cb
+    with _lock:
+        _expiry_cleanup_cb = handler
+
+
+def _dispatch_expiry_cleanup(expired_gen: int | None) -> None:
+    if expired_gen is None:
+        return
+    with _lock:
+        cb = _expiry_cleanup_cb
+    if cb is not None:
+        cb(expired_gen)
 
 
 def _normalize_word(word: str) -> str:
@@ -317,15 +338,33 @@ def strip_trailing_stop_phrase(text: str, assistant_name: str = "Jarvis") -> str
     return stripped if matched else cleaned
 
 
-def _clear_if_expired_locked() -> VoiceSession | None:
-    global _active, _tail_text
+def _check_expiry_locked() -> tuple[VoiceSession | None, int | None]:
+    """Return ``(active_session, expired_gen_to_clean)`` without dropping ownership.
+
+    An expired recording keeps ``_active`` populated until its native mic is
+    confirmed stopped (or cleanup surfaces a recoverable failure), preventing
+    silent unmuting while Antigravity's microphone is still live.
+    """
+    global _active
     if _active is None:
-        return None
-    if (time.monotonic() - _active.started_at) > _active.max_duration_s:
-        _active = None
-        _tail_text = ""
-        return None
-    return _active
+        return (None, None)
+    now = time.monotonic()
+    if (now - _active.started_at) > _active.max_duration_s:
+        if (
+            not _active.finishing
+            and not _active.expiry_cleanup_started
+            and now >= _active.expiry_retry_at
+        ):
+            if _expiry_cleanup_cb is not None:
+                _active = replace(_active, expiry_cleanup_started=True)
+                return (_active, _active.generation)
+        return (_active, None)
+    return (_active, None)
+
+
+def _clear_if_expired_locked() -> VoiceSession | None:
+    sess, _ = _check_expiry_locked()
+    return sess
 
 
 def begin(
@@ -339,33 +378,42 @@ def begin(
 ) -> VoiceSession | None:
     """Start tracking an active Antigravity native mic recording session."""
     global _active, _gen_seq, _tail_text
+    expired_gen: int | None = None
     with _lock:
-        if _clear_if_expired_locked() is not None:
-            return None
-        _gen_seq += 1
-        sess = VoiceSession(
-            generation=_gen_seq,
-            target=target,
-            hwnd=int(hwnd),
-            exe=str(exe),
-            mode=mode,
-            assistant_name=str(assistant_name or "Jarvis").strip() or "Jarvis",
-            started_at=time.monotonic(),
-            max_duration_s=max(10.0, min(MAX_RECORDING_S, float(max_duration_s))),
-        )
-        _active = sess
-        _tail_text = ""
-        return sess
+        active, expired_gen = _check_expiry_locked()
+        if active is not None:
+            result: VoiceSession | None = None
+        else:
+            _gen_seq += 1
+            sess = VoiceSession(
+                generation=_gen_seq,
+                target=target,
+                hwnd=int(hwnd),
+                exe=str(exe),
+                mode=mode,
+                assistant_name=str(assistant_name or "Jarvis").strip() or "Jarvis",
+                started_at=time.monotonic(),
+                max_duration_s=max(10.0, min(MAX_RECORDING_S, float(max_duration_s))),
+            )
+            _active = sess
+            _tail_text = ""
+            result = sess
+    _dispatch_expiry_cleanup(expired_gen)
+    return result
 
 
 def active_session() -> VoiceSession | None:
     with _lock:
-        return _clear_if_expired_locked()
+        sess, expired_gen = _check_expiry_locked()
+    _dispatch_expiry_cleanup(expired_gen)
+    return sess
 
 
 def is_active() -> bool:
     with _lock:
-        return _clear_if_expired_locked() is not None
+        sess, expired_gen = _check_expiry_locked()
+    _dispatch_expiry_cleanup(expired_gen)
+    return sess is not None
 
 
 def claim_finish(expected_gen: int | None = None) -> VoiceSession | None:
@@ -378,16 +426,20 @@ def claim_finish(expected_gen: int | None = None) -> VoiceSession | None:
     once the mic has stopped.
     """
     global _active, _tail_text
+    expired_gen: int | None = None
     with _lock:
-        sess = _clear_if_expired_locked()
+        sess, expired_gen = _check_expiry_locked()
         if sess is None or sess.finishing:
-            return None
-        if expected_gen is not None and sess.generation != expected_gen:
-            return None
-        finishing_sess = replace(sess, finishing=True)
-        _active = finishing_sess
-        _tail_text = ""
-        return finishing_sess
+            claimed: VoiceSession | None = None
+        elif expected_gen is not None and sess.generation != expected_gen:
+            claimed = None
+        else:
+            finishing_sess = replace(sess, finishing=True)
+            _active = finishing_sess
+            _tail_text = ""
+            claimed = finishing_sess
+    _dispatch_expiry_cleanup(expired_gen)
+    return claimed
 
 
 def restore_finishing_session(expected_gen: int) -> bool:
@@ -397,7 +449,13 @@ def restore_finishing_session(expected_gen: int) -> bool:
         sess = _active
         if sess is None or sess.generation != expected_gen or not sess.finishing:
             return False
-        _active = replace(sess, finishing=False, finish_cancelled=False)
+        _active = replace(
+            sess,
+            finishing=False,
+            finish_cancelled=False,
+            expiry_cleanup_started=False,
+            expiry_retry_at=time.monotonic() + _EXPIRY_RETRY_COOLDOWN_S,
+        )
         return True
 
 
@@ -496,20 +554,27 @@ def feed_transcript_chunk(
     cleaned = _CTRL_RE.sub("", str(chunk or "")).strip()
     if not cleaned:
         return ("none", 0)
+    expired_gen: int | None = None
     with _lock:
-        sess = _clear_if_expired_locked()
+        sess, expired_gen = _check_expiry_locked()
         if sess is None or sess.finish_cancelled:
-            return ("none", 0)
-        combined = f"{_tail_text} {cleaned}".strip() if _tail_text else cleaned
-        words = combined.split()
-        if len(words) > _TAIL_WORDS:
-            combined = " ".join(words[-_TAIL_WORDS:])
-        _tail_text = combined[-_TAIL_CHARS:]
-        name = assistant_name.strip() or sess.assistant_name
-        gen = sess.generation
-        window = _tail_text
+            sess_active = False
+        else:
+            sess_active = True
+            combined = f"{_tail_text} {cleaned}".strip() if _tail_text else cleaned
+            words = combined.split()
+            if len(words) > _TAIL_WORDS:
+                combined = " ".join(words[-_TAIL_WORDS:])
+            _tail_text = combined[-_TAIL_CHARS:]
+            name = assistant_name.strip() or sess.assistant_name
+            gen = sess.generation
+            window = _tail_text
+            finishing = sess.finishing
+    _dispatch_expiry_cleanup(expired_gen)
+    if not sess_active:
+        return ("none", 0)
     command = match_voice_command(window, name)
-    return ("none" if sess.finishing and command == "finish" else command, gen)
+    return ("none" if finishing and command == "finish" else command, gen)
 
 
 def arm_pending_submit(

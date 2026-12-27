@@ -172,3 +172,44 @@ def test_lifecycle_cancel_invalidates_finish_effects(monkeypatch, cancel_at: str
     assert not ag_voice.is_active()
     assert not ag_voice.is_submit_pending()
     player.request_say.assert_not_called()
+
+
+def test_expired_voice_session_retains_ownership_and_schedules_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduled: list[int] = []
+    monkeypatch.setattr(ag_voice, "_expiry_cleanup_cb", scheduled.append)
+
+    session = ag_voice.begin("app", 34, "Antigravity.exe", max_duration_s=10.0)
+    assert session is not None
+    # Force session past its maximum recording duration without stopping the mic.
+    with ag_voice._lock:
+        assert ag_voice._active is not None
+        ag_voice._active = ag_voice.replace(
+            ag_voice._active, started_at=ag_voice.time.monotonic() - 20.0
+        )
+
+    # Session stays active (keeping mute & ownership) and schedules cleanup once.
+    assert ag_voice.is_active() is True
+    assert ag_voice.active_session() is not None
+    assert scheduled == [session.generation]
+    # Cannot begin a new recording over the still-unstopped mic.
+    assert ag_voice.begin("app", 34, "Antigravity.exe") is None
+
+    # Failed cleanup keeps ownership with retry backoff instead of spamming threads.
+    claimed = ag_voice.claim_cancel(expected_gen=session.generation)
+    assert isinstance(claimed, ag_voice.VoiceSession)
+    assert ag_voice.restore_finishing_session(session.generation) is True
+    assert ag_voice.is_active() is True
+    assert scheduled == [session.generation]
+
+    # Once cooldown passes, cleanup is scheduled again for the same generation.
+    with ag_voice._lock:
+        assert ag_voice._active is not None
+        ag_voice._active = ag_voice.replace(ag_voice._active, expiry_retry_at=0.0)
+    assert ag_voice.is_active() is True
+    assert scheduled == [session.generation, session.generation]
+
+    # Confirmed stop releases the session.
+    assert ag_voice.release_session(expected_gen=session.generation) is not None
+    assert ag_voice.is_active() is False

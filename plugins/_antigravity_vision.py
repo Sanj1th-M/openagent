@@ -7,8 +7,11 @@ the screen is wrapped with ``core.outcome.untrusted`` by callers.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
+import sys
+from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,39 +54,183 @@ def available() -> bool:
     return bool(_HAS_MSS and _HAS_PIL)
 
 
-def capture_window_png(rect: tuple[int, int, int, int]) -> tuple[bytes, float] | None:
-    """Capture ``rect`` ``(left, top, width, height)`` to PNG bytes + scale factor.
+def _encode_png_bounded(img: Any, width: int) -> tuple[bytes, float]:
+    """Resize ``img`` to ``_MAX_IMAGE_W`` if needed and encode as in-memory PNG."""
+    from PIL import Image
 
-    Returns ``(png_bytes, logical_per_image_px)`` or ``None`` if unavailable.
+    scale = 1.0
+    if img.width > _MAX_IMAGE_W:
+        new_h = max(1, int(round(img.height * (_MAX_IMAGE_W / float(img.width)))))
+        scale = float(width) / float(_MAX_IMAGE_W)
+        img = img.resize((_MAX_IMAGE_W, new_h), Image.Resampling.LANCZOS)
+    elif img.width > 0:
+        scale = float(width) / float(img.width)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return (buf.getvalue(), scale)
+
+
+def _capture_hwnd_png_win32(
+    hwnd: int,
+    expected_exe: str = "",
+    *,
+    allow_owned_popup: bool = False,
+) -> tuple[bytes, float] | None:
+    """Capture pixels strictly from ``hwnd`` via Win32 ``PrintWindow``.
+
+    Never falls back to desktop rectangle grabbing, so overlapping windows
+    cannot leak into the captured frame.
     """
-    if not available():
+    if sys.platform != "win32" or not hwnd or hwnd <= 0:
         return None
-    left, top, width, height = (int(v) for v in rect)
+    if expected_exe:
+        from plugins import _antigravity_core as ag_core
+
+        if not ag_core.assert_safe_target_hwnd(
+            hwnd, expected_exe, allow_owned_popup=allow_owned_popup
+        ):
+            return None
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [
+            ("bmiHeader", _BITMAPINFOHEADER),
+            ("bmiColors", wintypes.DWORD * 3),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetWindowDC.argtypes = [wintypes.HWND]
+    user32.GetWindowDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.POINTER(_BITMAPINFO),
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+
+    handle = wintypes.HWND(hwnd)
+    if (
+        not user32.IsWindow(handle)
+        or not user32.IsWindowVisible(handle)
+        or user32.IsIconic(handle)
+    ):
+        return None
+    rc = wintypes.RECT()
+    if not user32.GetWindowRect(handle, ctypes.byref(rc)):
+        return None
+    width = int(rc.right - rc.left)
+    height = int(rc.bottom - rc.top)
     if width < 80 or height < 80:
         return None
+
+    win_dc = None
+    mem_dc = None
+    bitmap = None
+    old_obj = None
     try:
-        import mss
+        win_dc = user32.GetWindowDC(handle)
+        if not win_dc:
+            return None
+        mem_dc = gdi32.CreateCompatibleDC(win_dc)
+        if not mem_dc:
+            return None
+
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+
+        bits = ctypes.c_void_p()
+        bitmap = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not bitmap or not bits.value:
+            return None
+        old_obj = gdi32.SelectObject(mem_dc, bitmap)
+        if not old_obj:
+            return None
+
+        pw_renderfullcontent = 2
+        if not user32.PrintWindow(handle, mem_dc, pw_renderfullcontent):
+            return None
+        raw = ctypes.string_at(bits.value, width * height * 4)
+
         from PIL import Image
 
-        factory = getattr(mss, "MSS", None) or mss.mss
-        with factory() as sct:
-            shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
-            img = Image.frombytes("RGB", shot.size, shot.rgb)
-
-        scale = 1.0
-        if img.width > _MAX_IMAGE_W:
-            new_h = max(1, int(round(img.height * (_MAX_IMAGE_W / float(img.width)))))
-            scale = float(width) / float(_MAX_IMAGE_W)
-            img = img.resize((_MAX_IMAGE_W, new_h), Image.Resampling.LANCZOS)
-        elif img.width > 0:
-            scale = float(width) / float(img.width)
-
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return (buf.getvalue(), scale)
+        img = Image.frombuffer("RGB", (width, height), raw, "raw", "BGRX", 0, 1).copy()
+        return _encode_png_bounded(img, width)
     except Exception as exc:
-        _LOG.warning(f"Antigravity window capture failed ({type(exc).__name__})")
+        _LOG.warning(f"Antigravity window-bound capture failed ({type(exc).__name__})")
         return None
+    finally:
+        if mem_dc and old_obj:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        if win_dc:
+            user32.ReleaseDC(handle, win_dc)
+
+
+def capture_window_png(
+    rect: tuple[int, int, int, int],
+    *,
+    hwnd: int | None = None,
+    exe: str = "",
+    allow_owned_popup: bool = False,
+) -> tuple[bytes, float] | None:
+    """Capture pixels strictly bound to ``hwnd`` to PNG bytes + scale factor.
+
+    Refuses unbound screen-rectangle grabs so overlapping windows cannot leak
+    into vision requests. Returns ``(png_bytes, logical_per_image_px)`` or ``None``.
+    """
+    if not available() or hwnd is None or hwnd <= 0:
+        return None
+    _ = rect  # kept in signature for caller compatibility; live HWND rect is used.
+    return _capture_hwnd_png_win32(hwnd, exe, allow_owned_popup=allow_owned_popup)
 
 
 def image_digest(png_bytes: bytes) -> str:

@@ -1631,7 +1631,9 @@ def test_verify_project_path_opens_terminal_fast_and_verifies_project_name(
     monkeypatch.setattr(ag_core, "read_current_project_label", lambda *_a: "")
     monkeypatch.setattr(ag_core, "find_windows", lambda _t: [win])
     monkeypatch.setattr(antigravity.ag_vision, "available", lambda: True)
-    monkeypatch.setattr(antigravity.ag_vision, "capture_window_png", lambda _r: (b"png", 1.0))
+    monkeypatch.setattr(
+        antigravity.ag_vision, "capture_window_png", lambda _r, **_kw: (b"png", 1.0)
+    )
     monkeypatch.setattr(antigravity.time, "sleep", lambda _s: None)
 
     def fake_invoke(_h: int, _e: str, **kw: object) -> bool:
@@ -1890,3 +1892,10 @@ def test_git_switch_clean_repo_requires_confirm_and_blocks_hooks(
     assert "done" in ok_res
     assert ag_git.inspect_repo(str(repo)).current_branch == "feat/demo"
     assert not marker.exists()
+
+
+def test_capture_window_png_refuses_unbound_rect_grab(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ag_vision, "available", lambda: True)
+    assert ag_vision.capture_window_png((0, 0, 800, 600)) is None
+    assert ag_vision.capture_window_png((0, 0, 800, 600), hwnd=0) is None
+    assert ag_vision.capture_window_png((0, 0, 800, 600), hwnd=-1) is None
