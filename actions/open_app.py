@@ -38,13 +38,17 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
-from core import appidentity, outcome
+from core import appidentity, outcome, runtime_log
 from core.lazyimport import LazyModule, installed
+
+_LOG = runtime_log.get_logger("open_app")
 
 _PYAUTOGUI = installed("pyautogui")
 pyautogui = LazyModule("pyautogui")
@@ -91,25 +95,154 @@ def _desktop_search(app_name: str) -> bool:
         return False
 
 
-def _launch_windows(app_name: str) -> bool:
+_WINDOWS_APP_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,120}$")
+_SHIM_EXTS = frozenset({".cmd", ".bat"})
+
+
+def _safe_local_programs_root() -> Path | None:
+    """Return the resolved per-user Programs directory on Windows, or None."""
+    raw = os.environ.get("LOCALAPPDATA", "").strip()
+    if not raw:
+        return None
+    try:
+        root = Path(raw).resolve() / "Programs"
+        if root.is_symlink() or not root.is_dir():
+            return None
+        return root.resolve()
+    except OSError:
+        return None
+
+
+def _resolve_windows_installed_exe(app_name: str) -> str | None:
+    """Resolve an installed GUI `.exe` under `%LOCALAPPDATA%\\Programs`.
+
+    Fixes multi-product installs where a CLI `.CMD` shim on PATH shadows a
+    desktop app (e.g. `Antigravity IDE\\bin\\antigravity.CMD` shadowing
+    `Programs\\Antigravity\\Antigravity.exe`) and disambiguates apps sharing
+    the same filename (`Programs\\Antigravity\\Antigravity.exe` vs
+    `Programs\\Antigravity IDE\\Antigravity.exe`).
+    """
+    raw = (app_name or "").strip()
+    if not raw or not _WINDOWS_APP_NAME_RE.match(raw):
+        return None
+    root = _safe_local_programs_root()
+    if root is None:
+        return None
+
+    target_fold = appidentity.fold(raw)
+    if not target_fold:
+        return None
+
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+
+    matched_dir: Path | None = None
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if appidentity.fold(entry.name) == target_fold:
+            matched_dir = entry
+            break
+    if matched_dir is None:
+        return None
+
+    try:
+        resolved_dir = matched_dir.resolve()
+        resolved_dir.relative_to(root)
+    except (OSError, ValueError):
+        return None
+
+    preferred_stems = {target_fold}
+    if target_fold.endswith("ide"):
+        preferred_stems.add(target_fold[:-3])
+
+    best: Path | None = None
+    try:
+        children = list(resolved_dir.iterdir())
+    except OSError:
+        return None
+
+    for child in children:
+        if child.is_symlink() or not child.is_file():
+            continue
+        if child.suffix.lower() != ".exe":
+            continue
+        stem_fold = appidentity.fold(child.stem)
+        if stem_fold.startswith("uninstall"):
+            continue
+        try:
+            resolved_exe = child.resolve()
+            resolved_exe.relative_to(resolved_dir)
+        except (OSError, ValueError):
+            continue
+        if stem_fold == target_fold:
+            return str(resolved_exe)
+        if stem_fold in preferred_stems and best is None:
+            best = resolved_exe
+    return str(best) if best is not None else None
+
+
+def _matches_expected_exe(candidate: appidentity.Match, expected_exe: str) -> bool:
+    """True when `candidate` runs from `expected_exe` (or exe path is unreadable)."""
+    if not expected_exe:
+        return True
+    if not candidate.exe:
+        return False
+    return os.path.normcase(os.path.normpath(candidate.exe)) == os.path.normcase(
+        os.path.normpath(expected_exe)
+    )
+
+
+def _launch_windows(app_name: str, *, preferred_exe: str | None = None) -> bool:
     """-> was a launch REQUESTED successfully. Never 'did it open'.
 
-    Three routes, none of them a shell:
-      1. an executable on PATH, started as an argument vector.
-      2. a URI scheme such as `ms-settings:` via os.startfile.
-      3. the Windows taskbar / Start Menu search bar (_desktop_search).
+    Four routes, none of them a shell:
+      1. an exact installed GUI `.exe` under `%LOCALAPPDATA%\\Programs`.
+      2. an executable on PATH (preferring real `.exe` over `.CMD`/`.BAT` shims).
+      3. a URI scheme such as `ms-settings:` via os.startfile.
+      4. the Windows taskbar / Start Menu search bar (_desktop_search).
     """
-    resolved = shutil.which(app_name)
-    if resolved:
+    exe = preferred_exe or _resolve_windows_installed_exe(app_name)
+    if exe:
         try:
+            # Redirect all three std streams to DEVNULL so GUI apps launched
+            # from pythonw.exe do not receive a pre-broken stdout/stderr pipe.
             subprocess.Popen(
-                [resolved],
+                [exe],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
             return True
         except Exception as exc:
-            print(f"[open_app] Popen failed for {resolved!r}: {exc}")
+            _LOG.warning(f"Installed exe launch failed ({type(exc).__name__})")
+
+    resolved = shutil.which(app_name)
+    if resolved:
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext in _SHIM_EXTS:
+            # Avoid running a CLI shim when a GUI binary wasn't checked via alias.
+            _LOG.info("Skipping CLI shim on PATH in favor of desktop lookup")
+            resolved = None
+    if resolved:
+        try:
+            # Redirect all three std streams to DEVNULL so GUI apps launched
+            # from pythonw.exe do not receive a pre-broken stdout/stderr pipe.
+            subprocess.Popen(
+                [resolved],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            return True
+        except Exception as exc:
+            _LOG.warning(f"PATH launch failed ({type(exc).__name__})")
 
     scheme, _, rest = app_name.partition(":")
     if rest and scheme and scheme.isalnum() and len(scheme) > 1:
@@ -117,7 +250,7 @@ def _launch_windows(app_name: str) -> bool:
             os.startfile(app_name)  # noqa: S606 — no shell involved
             return True
         except Exception as exc:
-            print(f"[open_app] startfile failed for {app_name!r}: {exc}")
+            _LOG.warning(f"URI launch failed ({type(exc).__name__})")
 
     return _desktop_search(app_name)
 
@@ -279,6 +412,7 @@ def _focus_launched(
     spoken: str,
     before: set[int],
     timeout: float = 1.5,
+    expected_exe: str = "",
 ) -> bool:
     """Focus the launch candidate, refreshing matches as GUI processes appear."""
     deadline = time.monotonic() + timeout
@@ -291,7 +425,10 @@ def _focus_launched(
             and appidentity.is_launch_candidate(
                 candidate,
                 before,
-                accept=lambda item: not _is_browser_tab_false_positive(spoken, item),
+                accept=lambda item: (
+                    not _is_browser_tab_false_positive(spoken, item)
+                    and _matches_expected_exe(item, expected_exe)
+                ),
             )
         )
         for candidate in candidates:
@@ -307,6 +444,7 @@ def _launch_and_verify(
     spoken: str,
     launcher_name: str,
     before: set[int],
+    expected_exe: str = "",
 ) -> None:
     """Verify launch and bring the opened window to the foreground.
 
@@ -316,20 +454,32 @@ def _launch_and_verify(
     """
     try:
         launcher = _LAUNCHERS[_SYSTEM]
-        requested = launcher(launcher_name)
+        if _SYSTEM == "Windows" and expected_exe:
+            requested = _launch_windows(launcher_name, preferred_exe=expected_exe)
+        else:
+            requested = launcher(launcher_name)
         if not requested and launcher_name.lower() != spoken.lower():
-            requested = launcher(spoken)
+            if _SYSTEM == "Windows" and expected_exe:
+                requested = _launch_windows(spoken, preferred_exe=expected_exe)
+            else:
+                requested = launcher(spoken)
 
         appeared = appidentity.wait_for_launch(
-            spoken,
+            launcher_name if expected_exe else spoken,
             before,
             timeout=_LAUNCH_TIMEOUT,
-            accept=lambda candidate: not _is_browser_tab_false_positive(
-                spoken, candidate
+            accept=lambda candidate: (
+                not _is_browser_tab_false_positive(spoken, candidate)
+                and _matches_expected_exe(candidate, expected_exe)
             ),
         )
         if appeared is not None:
-            if _focus_launched(appeared, spoken, before):
+            if _focus_launched(
+                appeared,
+                launcher_name if expected_exe else spoken,
+                before,
+                expected_exe=expected_exe,
+            ):
                 _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
                 return
             trouble = (
@@ -353,26 +503,36 @@ def _launch_and_verify(
                        f"is NOT confirmed open - it may be slow to load, or not "
                        f"installed under that name")
 
+        allow_browser_fallback = not bool(expected_exe)
         failure_result = outcome.failed(
             "open_app",
             trouble,
             app=spoken,
-            desktop_app_found=False,
-            browser_fallback=True,
+            desktop_app_found=bool(expected_exe),
+            browser_fallback=allow_browser_fallback,
         )
         _log(player, f"{_get_asst_name(player)}: {trouble}")
-        _say(
-            player,
-            f"Desktop app launch result: {failure_result}. "
-            f"If {spoken} is a named web service or website the user wanted to "
-            f"open, you may now call browser_control to open it in the browser. "
-            f"Otherwise, tell the user in one short sentence in their own "
-            f"language: {trouble}",
-        )
+        if allow_browser_fallback:
+            _say(
+                player,
+                f"Desktop app launch result: {failure_result}. "
+                f"If {spoken} is a named web service or website the user wanted to "
+                f"open, you may now call browser_control to open it in the browser. "
+                f"Otherwise, tell the user in one short sentence in their own "
+                f"language: {trouble}",
+            )
+        else:
+            _say(
+                player,
+                f"Desktop app launch result: {failure_result}. "
+                f"Do NOT call browser_control or search the web for this installed "
+                f"desktop application. Tell the user in one short sentence in their "
+                f"own language: {trouble}",
+            )
     except Exception as exc:
-        print(f"[open_app] {type(exc).__name__}: {exc}")
+        _LOG.warning(f"Launch verification failed ({type(exc).__name__})")
         _say(player, "Tell the user, in one short sentence in their own "
-                     f"language: opening {spoken} failed - {exc}")
+                     f"language: opening {spoken} failed.")
 
 
 def _is_standalone_web_app_window(spoken: str, titles: list[str]) -> bool:
@@ -445,9 +605,19 @@ def open_app(parameters=None, response=None, player=None,
     # application the assistant lives inside reports `started` and goes off to
     # launch a second copy of it — seen exactly that way, against a packaged
     # build whose siblings the close guard had just learnt to protect.
+    expected_exe = ""
+    if _SYSTEM == "Windows":
+        expected_exe = (
+            _resolve_windows_installed_exe(launcher_name)
+            or _resolve_windows_installed_exe(spoken)
+            or ""
+        )
+
+    lookup_name = launcher_name if expected_exe else spoken
     existing = [
-        m for m in appidentity.running(spoken, include_self=True)
+        m for m in appidentity.running(lookup_name, include_self=True)
         if not _is_browser_tab_false_positive(spoken, m)
+        and _matches_expected_exe(m, expected_exe)
     ]
     if existing:
         best = existing[0]
@@ -495,6 +665,7 @@ def open_app(parameters=None, response=None, player=None,
                         is_self=candidate.is_self,
                         titles=preferred,
                         prefer_titles=True,
+                        exe=candidate.exe,
                     )
             if appidentity.focus(target):
                 _log(player, f"{_get_asst_name(player)}: {candidate.label} brought to the front.")
@@ -509,9 +680,14 @@ def open_app(parameters=None, response=None, player=None,
     before = appidentity.snapshot()
     _log(player, f"{_get_asst_name(player)}: Opening {spoken}…")
 
+    thread_args: tuple = (
+        (player, spoken, launcher_name, before, expected_exe)
+        if expected_exe
+        else (player, spoken, launcher_name, before)
+    )
     threading.Thread(
         target=_launch_and_verify,
-        args=(player, spoken, launcher_name, before),
+        args=thread_args,
         daemon=True, name=f"open-app-{spoken[:20]}",
     ).start()
 
@@ -548,6 +724,8 @@ TOOL = {
         "profile, which is what puts a 'Who's using Chrome?' picker on the "
         "screen. On Windows, use the youtube_music tool (not open_app) to open "
         "or control YouTube Music so it stays in the standalone desktop app. "
+        "For Antigravity ('open Antigravity', 'open Antigravity IDE') use "
+        "open_app or the antigravity plugin — never browser_control. "
         "For other named apps or services ('open YouTube', 'open Spotify', "
         "'open Instagram'), call this tool FIRST to search for and open the "
         "installed desktop app in the foreground."

@@ -156,6 +156,7 @@ class Field:
 @dataclass
 class Transcription:
     text: str = ""
+    finished: bool = False
 
 
 @dataclass
@@ -200,8 +201,9 @@ class Msg:
     @staticmethod
     def heard(text: str) -> "Msg":
         """What the user said — feeds the log and the self-echo guard's clock."""
-        return Msg(server_content=ServerContent(
-            input_transcription=Transcription(text)))
+        return Msg(
+            server_content=ServerContent(input_transcription=Transcription(text, finished=True))
+        )
 
     @staticmethod
     def turn_end() -> "Msg":

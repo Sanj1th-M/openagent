@@ -146,6 +146,10 @@ ALIASES: dict[str, dict[str, str]] = {
     "tiktok":             {"Windows": "TikTok",            "Darwin": "TikTok",               "Linux": "firefox"},
     "notion":             {"Windows": "Notion",            "Darwin": "Notion",               "Linux": "notion"},
     "obsidian":           {"Windows": "Obsidian",          "Darwin": "Obsidian",             "Linux": "obsidian"},
+    "antigravity":        {"Windows": "Antigravity",       "Darwin": "Antigravity",          "Linux": "antigravity"},
+    "anti gravity":       {"Windows": "Antigravity",       "Darwin": "Antigravity",          "Linux": "antigravity"},
+    "antigravity app":    {"Windows": "Antigravity",       "Darwin": "Antigravity",          "Linux": "antigravity"},
+    "antigravity ide":    {"Windows": "Antigravity IDE",   "Darwin": "Antigravity IDE",      "Linux": "antigravity-ide"},
     "capcut":             {"Windows": "CapCut",            "Darwin": "CapCut",               "Linux": "capcut"},
     "steam":              {"Windows": "steam",             "Darwin": "Steam",                "Linux": "steam"},
     "epic":               {"Windows": "EpicGamesLauncher", "Darwin": "Epic Games Launcher",  "Linux": "legendary"},
@@ -495,6 +499,7 @@ class Match:
     is_self: bool                          # part of the assistant's own tree
     titles: list[str] = field(default_factory=list)
     prefer_titles: bool = False
+    exe: str = ""                          # full executable path when readable
 
     @property
     def label(self) -> str:
@@ -632,7 +637,7 @@ def running(spoken: str, include_self: bool = False) -> list[Match]:
             if is_self and not include_self:
                 continue
             out.append(Match(pid=pid, name=name, score=best,
-                             is_self=is_self, titles=titles))
+                             is_self=is_self, titles=titles, exe=exe or ""))
         except Exception:
             # A process that exited between listing and reading is normal and
             # is not worth a line in the log.

@@ -99,6 +99,7 @@ graph TB
 | **Echo Guard** | `core/echo.py` | Maintains a circular buffer of assistant speech output to dynamically filter self-echo out of input microphone streams. |
 | **Gemini Client** | `core/gemini.py` | Manages one-shot structured queries across a fallback ladder (`FAST`, `SMART`, `SEARCH`), avoiding quota deadlocks by using ephemeral sessions. |
 | **Confirmation Gate** | `core/confirm.py` | Intercepts potentially dangerous actions (deleting files, terminal execution, system shutdowns) and requests explicit user confirmation. |
+| **Antigravity Voice Standby** | `plugins/_antigravity_voice.py` | Thread-safe standby guard and ReDoS-safe `<assistant>` stop-phrase matcher for Antigravity's native `Record voice memo` (`Ctrl+M`) workflow; `main.py` suppresses speaker output and unrelated tools until `"that's all <assistant>"`. |
 | **Task Engine** | `core/tasks/engine.py` | Autonomous multi-turn task worker supporting checkpoints, time and round budgets, automatic quota retries, and background execution. |
 | **Config Manager** | `memory/config_manager.py` | Thread-safe, atomic configuration read/write for `config/api_keys.json` with automatic backup recovery on corruptions. |
 
