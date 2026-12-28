@@ -88,6 +88,8 @@ import os
 import platform
 import threading
 import time
+import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -296,9 +298,19 @@ _BROWSER_EXES = frozenset({
 })
 
 
+def _strip_format_chars(text: str) -> str:
+    """Remove Unicode format control characters (category 'Cf')."""
+    return "".join(ch for ch in str(text or "") if unicodedata.category(ch) != "Cf")
+
+
+def _normalize_match_text(text: str) -> str:
+    """Strip invisible format controls, then fold for language-agnostic matching."""
+    return fold(_strip_format_chars(text))
+
+
 def _looks_like_browser(process_name: str) -> bool:
     stem = str(process_name or "").rsplit(".", 1)[0]
-    return fold(stem) in {fold(name) for name in _BROWSER_EXES}
+    return _normalize_match_text(stem) in {_normalize_match_text(name) for name in _BROWSER_EXES}
 
 
 # A window that blew its budget once is not asked again. Re-asking costs the
@@ -465,7 +477,7 @@ class View:
         With no `text` this degenerates to a filtered listing, which is how a
         caller asks "what buttons are there".
         """
-        want = fold(text)
+        want = _normalize_match_text(text)
         wanted_roles = {r for r in ([role] if role else []) + list(roles) if r}
 
         scored: list[tuple[int, int, Element]] = []
@@ -478,8 +490,8 @@ class View:
                 scored.append((5, el.area, el))
                 continue
 
-            hay_name = fold(el.name)
-            hay_value = fold(el.value)
+            hay_name = _normalize_match_text(el.name)
+            hay_value = _normalize_match_text(el.value)
             rank = None
             if hay_name and hay_name == want:
                 rank = 0
@@ -533,27 +545,27 @@ class View:
         the front window is still whatever the user was looking at, and the
         proof is sitting in another window's title bar.
         """
-        want = fold(text)
+        want = _normalize_match_text(text)
         if not want:
             return False
-        if want in fold(self.title):
+        if want in _normalize_match_text(self.title):
             return True
         for _process, window_title in self.windows:
-            if want in fold(window_title):
+            if want in _normalize_match_text(window_title):
                 return True
         for el in self.elements:
-            if want in fold(el.name) or want in fold(el.value):
+            if want in _normalize_match_text(el.name) or want in _normalize_match_text(el.value):
                 return True
         return False
 
     def window_titled(self, text: str) -> bool:
         """Is there a window anywhere whose title contains this?"""
-        want = fold(text)
+        want = _normalize_match_text(text)
         if not want:
             return False
-        if want in fold(self.title):
+        if want in _normalize_match_text(self.title):
             return True
-        return any(want in fold(t) for _p, t in self.windows)
+        return any(want in _normalize_match_text(t) for _p, t in self.windows)
 
     def app_running(self, name: str) -> bool:
         """Is an application answering to this name open anywhere?
@@ -568,14 +580,14 @@ class View:
         The same shape of problem exists wherever one host process runs many
         things, so this is the general rule rather than a note about Windows.
         """
-        want = fold(str(name).rsplit(".", 1)[0])
+        want = _normalize_match_text(str(name).rsplit(".", 1)[0])
         if not want:
             return False
         for process, title in self.windows:
-            have = fold(str(process).rsplit(".", 1)[0])
+            have = _normalize_match_text(str(process).rsplit(".", 1)[0])
             if have and (want in have or have in want):
                 return True
-            if want and want in fold(title):
+            if want and want in _normalize_match_text(title):
                 return True
         return False
 
@@ -920,6 +932,15 @@ def _foreground_linux() -> tuple[str, str, int, Any]:
 # gone. We walk UIAElementInfo ourselves, which is the layer underneath, and
 # check the clock at every node.
 # ---------------------------------------------------------------------------
+def _uia_is_password(info: Any) -> bool:
+    """Return True when the raw UIA COM element marks itself as a password field."""
+    try:
+        raw = getattr(info, "element", None)
+        return bool(getattr(raw, "CurrentIsPassword", False))
+    except Exception:
+        return False
+
+
 def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
     from pywinauto.uia_element_info import UIAElementInfo
 
@@ -927,7 +948,9 @@ def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
     out: list[Element] = []
     # Breadth first, so that when the budget runs out what we have is the
     # shallow, big, obvious controls rather than one deep branch of a sidebar.
-    frontier: list[tuple[Any, int]] = [(root, 0)]
+    # Each queue entry tracks `under_password` so descendants of any protected
+    # node (even a skipped container) never have their values read.
+    frontier: deque[tuple[Any, int, bool]] = deque([(root, 0, False)])
 
     visited = 0
     while frontier and len(out) < MAX_ELEMENTS:
@@ -947,18 +970,26 @@ def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
         if visited % 50 == 0:
             time.sleep(0.001)
 
-        node, depth = frontier.pop(0)
+        node, depth, under_password = frontier.popleft()
+        node_protected = under_password or _uia_is_password(node)
         try:
             children = node.children() if depth < MAX_DEPTH else []
         except Exception:
             children = []
 
-        el = _element_from_uia(node, len(out), depth, scale)
+        el = _element_from_uia(
+            node,
+            len(out),
+            depth,
+            scale,
+            under_password=node_protected,
+            known_protected=node_protected,
+        )
         if el is not None:
             out.append(el)
 
         for child in children:
-            frontier.append((child, depth + 1))
+            frontier.append((child, depth + 1, node_protected))
 
     return out
 
@@ -1047,7 +1078,15 @@ def _uia_value(info: Any, role: str, name: str) -> str:
     return ""
 
 
-def _element_from_uia(info: Any, eid: int, depth: int, scale: float) -> Optional[Element]:
+def _element_from_uia(
+    info: Any,
+    eid: int,
+    depth: int,
+    scale: float,
+    *,
+    under_password: bool = False,
+    known_protected: Optional[bool] = None,
+) -> Optional[Element]:
     """One UIAElementInfo to one Element, or None if it is not worth carrying.
 
     Every attribute is read through getattr with a default. UIA is a
@@ -1097,12 +1136,12 @@ def _element_from_uia(info: Any, eid: int, depth: int, scale: float) -> Optional
     # Asked FIRST, before any attempt to read content: never carry the contents
     # of a secret field, not into a log, not into a digest, and above all not
     # into a payload bound for a model.
-    protected = False
-    try:
-        raw = getattr(info, "element", None)
-        protected = bool(getattr(raw, "CurrentIsPassword", False))
-    except Exception:
-        protected = False
+    if under_password:
+        protected = True
+    elif known_protected is not None:
+        protected = bool(known_protected)
+    else:
+        protected = _uia_is_password(info)
 
     value = "" if protected else _uia_value(info, role, name)
 
@@ -1135,6 +1174,12 @@ def _element_from_uia(info: Any, eid: int, depth: int, scale: float) -> Optional
 # and leaves the POINTS alone, and converting would put every click at twice
 # its correct offset.
 # ---------------------------------------------------------------------------
+def _ax_is_secure(AS: Any, node: Any) -> bool:
+    """Return True when a macOS AX node declares a secure subrole."""
+    subrole = str(_ax_attr(AS, node, "AXSubrole") or "")
+    return "secure" in subrole.lower()
+
+
 def _scan_mac(pid: int, deadline: float) -> tuple[list[Element], str]:
     import ApplicationServices as AS
 
@@ -1150,14 +1195,22 @@ def _scan_mac(pid: int, deadline: float) -> tuple[list[Element], str]:
 
     out: list[Element] = []
     title = ""
-    frontier: list[tuple[Any, int]] = [(app, 0)]
+    frontier: deque[tuple[Any, int, bool]] = deque([(app, 0, False)])
 
     while frontier and len(out) < MAX_ELEMENTS:
         if time.monotonic() > deadline:
             raise TimeoutError("accessibility scan exceeded its budget")
 
-        node, depth = frontier.pop(0)
-        el, node_title = _element_from_ax(AS, node, len(out), depth)
+        node, depth, under_password = frontier.popleft()
+        node_protected = under_password or _ax_is_secure(AS, node)
+        el, node_title = _element_from_ax(
+            AS,
+            node,
+            len(out),
+            depth,
+            under_password=node_protected,
+            known_protected=node_protected,
+        )
         if el is not None:
             out.append(el)
         if node_title and not title:
@@ -1165,7 +1218,7 @@ def _scan_mac(pid: int, deadline: float) -> tuple[list[Element], str]:
 
         if depth < MAX_DEPTH:
             for child in _ax_children(AS, node):
-                frontier.append((child, depth + 1))
+                frontier.append((child, depth + 1, node_protected))
 
     return out, title
 
@@ -1189,8 +1242,15 @@ def _ax_children(AS: Any, node: Any) -> list[Any]:
         return []
 
 
-def _element_from_ax(AS: Any, node: Any, eid: int, depth: int
-                     ) -> tuple[Optional[Element], str]:
+def _element_from_ax(
+    AS: Any,
+    node: Any,
+    eid: int,
+    depth: int,
+    *,
+    under_password: bool = False,
+    known_protected: Optional[bool] = None,
+) -> tuple[Optional[Element], str]:
     raw_role = _ax_attr(AS, node, "AXRole") or ""
     role_key = str(raw_role).replace("AX", "", 1).lower()
     role = _AX_ROLES.get(role_key, ROLE_OTHER)
@@ -1226,13 +1286,20 @@ def _element_from_ax(AS: Any, node: Any, eid: int, depth: int
     # AXSubrole is how macOS says "this text field is a secure one". The role
     # itself stays AXTextField, so a check on role alone would miss every
     # password box on the platform.
-    subrole = str(_ax_attr(AS, node, "AXSubrole") or "")
-    protected = "secure" in subrole.lower()
+    if under_password:
+        protected = True
+    elif known_protected is not None:
+        protected = bool(known_protected)
+    else:
+        protected = _ax_is_secure(AS, node)
 
-    value_raw = _ax_attr(AS, node, "AXValue")
-    value = str(value_raw) if isinstance(value_raw, (str, int, float)) else ""
-    if value == name or protected:
+    if protected:
         value = ""
+    else:
+        value_raw = _ax_attr(AS, node, "AXValue")
+        value = str(value_raw) if isinstance(value_raw, (str, int, float)) else ""
+        if value == name:
+            value = ""
 
     enabled = bool(_ax_attr(AS, node, "AXEnabled"))
     focused = bool(_ax_attr(AS, node, "AXFocused"))
@@ -1258,6 +1325,14 @@ def _element_from_ax(AS: Any, node: Any, eid: int, depth: int
 # thin view escalates. On Wayland it is moot for acting anyway, which
 # core/platform_support.py already reports.
 # ---------------------------------------------------------------------------
+def _atspi_role_name(node: Any) -> Optional[str]:
+    """Read an AT-SPI node's role name, or None if the node cannot be queried."""
+    try:
+        return str(node.getRoleName() or "")
+    except Exception:
+        return None
+
+
 def _scan_linux(window: Any, deadline: float) -> list[Element]:
     import pyatspi
 
@@ -1265,37 +1340,56 @@ def _scan_linux(window: Any, deadline: float) -> list[Element]:
         raise RuntimeError("no active window is exposed through AT-SPI")
 
     out: list[Element] = []
-    frontier: list[tuple[Any, int]] = [(window, 0)]
+    frontier: deque[tuple[Any, int, bool]] = deque([(window, 0, False)])
 
     while frontier and len(out) < MAX_ELEMENTS:
         if time.monotonic() > deadline:
             raise TimeoutError("accessibility scan exceeded its budget")
 
-        node, depth = frontier.pop(0)
-        el = _element_from_atspi(pyatspi, node, len(out), depth)
-        if el is not None:
-            out.append(el)
+        node, depth, under_password = frontier.popleft()
+        role_name = _atspi_role_name(node)
+        node_protected = under_password or (
+            role_name is not None and role_name.strip().lower() == "password text"
+        )
+        if role_name is not None:
+            el = _element_from_atspi(
+                pyatspi,
+                node,
+                len(out),
+                depth,
+                under_password=node_protected,
+                known_role_name=role_name,
+            )
+            if el is not None:
+                out.append(el)
 
         if depth < MAX_DEPTH:
             try:
                 for child in node:
                     if child is not None:
-                        frontier.append((child, depth + 1))
+                        frontier.append((child, depth + 1, node_protected))
             except Exception:
                 pass
 
     return out
 
 
-def _element_from_atspi(pyatspi: Any, node: Any, eid: int, depth: int) -> Optional[Element]:
-    try:
-        role_name = str(node.getRoleName() or "")
-    except Exception:
+def _element_from_atspi(
+    pyatspi: Any,
+    node: Any,
+    eid: int,
+    depth: int,
+    *,
+    under_password: bool = False,
+    known_role_name: Optional[str] = None,
+) -> Optional[Element]:
+    role_name = known_role_name if known_role_name is not None else _atspi_role_name(node)
+    if role_name is None:
         return None
     role_key = role_name.strip().lower()
     role = _ATSPI_ROLES.get(role_key, ROLE_OTHER)
     # AT-SPI is the one platform that says it in the role name itself.
-    protected = role_key == "password text"
+    protected = bool(under_password) or (role_key == "password text")
 
     try:
         component = node.queryComponent()
@@ -1477,9 +1571,9 @@ def _digest_elements(app: str, title: str, elements: list[Element]) -> str:
         and every one of those is here.
     """
     h = hashlib.blake2b(digest_size=12)
-    h.update(fold(app).encode("utf-8", "ignore"))
+    h.update(_normalize_match_text(app).encode("utf-8", "ignore"))
     h.update(b"\x00")
-    h.update(fold(title).encode("utf-8", "ignore"))
+    h.update(_normalize_match_text(title).encode("utf-8", "ignore"))
     for el in elements:
         h.update(b"\x01")
         h.update(el.role.encode("ascii", "ignore"))
@@ -1513,9 +1607,9 @@ def _digest_stable(app: str, title: str, elements: list[Element]) -> str:
         appearing or a button greying out all move it immediately.
     """
     h = hashlib.blake2b(digest_size=12)
-    h.update(fold(app).encode("utf-8", "ignore"))
+    h.update(_normalize_match_text(app).encode("utf-8", "ignore"))
     h.update(b"\x00")
-    h.update(fold(title).encode("utf-8", "ignore"))
+    h.update(_normalize_match_text(title).encode("utf-8", "ignore"))
     for el in elements:
         if not (el.interactable or el.role in (ROLE_DIALOG, ROLE_WINDOW)):
             continue
@@ -2004,7 +2098,7 @@ def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True) -> View:
     view.windows = all_windows()
     view.window_rect = _foreground_rect(handle, pid, scale)
 
-    window_key = f"{fold(app)}|{fold(title)}"
+    window_key = f"{_normalize_match_text(app)}|{_normalize_match_text(title)}"
     reason = ""
     salvage: list[Element] = []      # a thin tree, kept in case nothing beats it
 
@@ -2035,7 +2129,7 @@ def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True) -> View:
         view.source = "self"
         view.degraded = True
         view.reason = reason
-        view.digest = view.stable_digest = f"self:{fold(title)}"
+        view.digest = view.stable_digest = f"self:{_normalize_match_text(title)}"
         view.scan_ms = (time.monotonic() - started) * 1000.0
         return view
 

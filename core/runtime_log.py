@@ -143,6 +143,169 @@ def format_exception(exc: BaseException) -> str:
         return type(exc).__name__
 
 
+# ---------------------------------------------------------------------------
+# Luhn card detection & typed-input / action-parameter scrubbing
+# ---------------------------------------------------------------------------
+# Bounded, non-overlapping digit runs optionally separated by a single space or
+# hyphen. Avoids adjacent alphanumeric tokens (hashes, IDs, timestamps).
+_CARD_CANDIDATE_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){12,18}\d(?![0-9A-Za-z])")
+_CREDENTIAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
+    _REDACT_PATTERNS[0][0],  # Google / Gemini API keys
+    _REDACT_PATTERNS[1][0],  # OpenAI / Anthropic / sk- tokens
+    _REDACT_PATTERNS[2][0],  # Bearer / Basic auth tokens
+)
+
+_ALWAYS_REDACTED_PARAM_KEYS = frozenset({
+    "text",
+    "value",
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "api_key",
+    "key_value",
+})
+_SAFE_SCALAR_PARAM_KEYS = frozenset({
+    "action",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "button",
+    "clicks",
+    "direction",
+    "amount",
+    "seconds",
+    "clear_first",
+    "confirmed",
+})
+_KEY_SPEC_PARAM_KEYS = frozenset({"keys", "key"})
+_TEXT_META_PARAM_KEYS = frozenset({
+    "title",
+    "description",
+    "path",
+    "app_name",
+    "type",
+    "field",
+})
+
+
+def is_luhn_number(digits: str) -> bool:
+    """Return True when `digits` is a 13-19 digit Luhn-valid card number."""
+    if not isinstance(digits, str):
+        return False
+    if not (13 <= len(digits) <= 19) or not (digits.isascii() and digits.isdigit()):
+        return False
+    if len(set(digits)) <= 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def contains_luhn_card(text: Any) -> bool:
+    """Return True if `text` contains a Luhn-valid payment card number."""
+    try:
+        raw = "" if text is None else str(text)
+    except Exception:
+        return False
+    for match in _CARD_CANDIDATE_RE.finditer(raw):
+        digits = match.group(0).replace(" ", "").replace("-", "")
+        if is_luhn_number(digits):
+            return True
+    return False
+
+
+def redact_luhn_cards(text: Any) -> str:
+    """Replace Luhn-valid payment card numbers in `text` with `[REDACTED_CARD]`."""
+    try:
+        raw = "" if text is None else str(text)
+    except Exception:
+        return "<unprintable>"
+
+    def _replace(match: re.Match[str]) -> str:
+        digits = match.group(0).replace(" ", "").replace("-", "")
+        return "[REDACTED_CARD]" if is_luhn_number(digits) else match.group(0)
+
+    return _CARD_CANDIDATE_RE.sub(_replace, raw)
+
+
+def scrub_log_text(text: Any, max_len: int = MAX_LOG_LINE_LEN) -> str:
+    """Redact Luhn card numbers and credentials before truncating for logs."""
+    return sanitize_text(redact_luhn_cards(text), max_len=max_len)
+
+
+def classify_typed_text(text: Any) -> str:
+    """Classify text shape without exposing any character of the content."""
+    try:
+        raw = "" if text is None else str(text)
+    except Exception:
+        return "unprintable"
+    if not raw:
+        return "empty"
+    if contains_luhn_card(raw):
+        return "card"
+    if any(secret in raw for secret in _known_secrets()):
+        return "secret"
+    if any(rx.search(raw) for rx in _CREDENTIAL_TOKEN_RES):
+        return "secret"
+    stripped = raw.strip()
+    if stripped and stripped.isascii() and stripped.isdigit():
+        return "digits"
+    if "\n" in raw or "\r" in raw:
+        return "multiline"
+    return "text"
+
+
+def describe_redacted_text(text: Any, *, kind: str | None = None) -> str:
+    """Return a non-leaking placeholder such as `[typed 12 chars: text]`."""
+    try:
+        raw = "" if text is None else str(text)
+    except Exception:
+        return "[typed ? chars: unprintable]"
+    resolved_kind = kind if kind is not None else classify_typed_text(raw)
+    return f"[typed {len(raw)} chars: {resolved_kind}]"
+
+
+def scrub_action_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a log-safe copy of computer-control parameters (fail-closed on unknown keys)."""
+    if not isinstance(params, dict):
+        return {}
+    safe: dict[str, Any] = {}
+    for raw_key, val in params.items():
+        key = str(raw_key)
+        key_lower = key.lower()
+        if key_lower in _ALWAYS_REDACTED_PARAM_KEYS:
+            safe[key] = describe_redacted_text(val)
+        elif key_lower in _KEY_SPEC_PARAM_KEYS:
+            if isinstance(val, (list, tuple)):
+                joined = "+".join(str(part) for part in val)
+            else:
+                joined = "" if val is None else str(val)
+            if len(joined) > 32 or contains_luhn_card(joined):
+                safe[key] = describe_redacted_text(joined)
+            else:
+                safe[key] = scrub_log_text(joined, max_len=40)
+        elif key_lower in _SAFE_SCALAR_PARAM_KEYS:
+            if val is None or isinstance(val, (bool, int, float)):
+                safe[key] = val
+            else:
+                safe[key] = scrub_log_text(val, max_len=40)
+        elif key_lower in _TEXT_META_PARAM_KEYS:
+            safe[key] = scrub_log_text(val, max_len=120)
+        else:
+            safe[key] = describe_redacted_text(val, kind="redacted")
+    return safe
+
+
 class _RedactingFilter(logging.Filter):
     """Sanitize formatted log records and inject default component metadata."""
 

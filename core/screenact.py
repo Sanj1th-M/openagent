@@ -68,6 +68,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
+from core import runtime_log
 from core.lazyimport import LazyModule, installed
 from core.screenview import Element
 
@@ -103,6 +104,9 @@ AFTER_CLICK_S = 0.05
 AFTER_KEY_S = 0.03
 CLIPBOARD_S = 0.07     # the clipboard is asynchronous on every platform
 ASCII_INTERVAL = 0.012
+TYPE_GAP_S = 0.015     # gap between individual SendInput character calls
+OUR_TAG = 0x4F414754   # ASCII "OAGT" — marks synthetic SendInput records
+MAX_SENDINPUT_CHARS = 1000
 
 
 # ---------------------------------------------------------------------------
@@ -755,21 +759,26 @@ def type_text(text: str, *, target: Optional[Target] = None,
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail("type", "aborted by the mouse-corner failsafe")
-        how, error = "", str(e)
+        how, error = "", runtime_log.format_exception(e)
     if error:
-        return _fail("type", f"the text could not be typed: {error}",
+        return _fail("type", f"the text could not be typed: {runtime_log.scrub_log_text(error)}",
                      target=label, origin=origin)
 
-    shown = text if len(text) <= 40 else text[:40] + "..."
-    return Act(ok=True, action="type", target=label, origin=origin,
-               warnings=warnings,
-               detail=f"typed {shown!r} ({len(text)} chars, {how})")
+    return Act(
+        ok=True,
+        action="type",
+        target=label,
+        origin=origin,
+        warnings=warnings,
+        detail=f"{runtime_log.describe_redacted_text(text)} ({how})",
+    )
 
 
 def _deliver_text(text: str) -> tuple[str, str]:
     """(how it was delivered, "") or ("", why it could not be)."""
     if not text:
         return "nothing to type", ""
+    is_secret = runtime_log.classify_typed_text(text) in ("card", "secret")
     reasons: list[str] = []
     native = {"windows": _type_windows, "mac": _type_mac,
               "linux": _type_linux}.get(_OS)
@@ -777,15 +786,19 @@ def _deliver_text(text: str) -> tuple[str, str]:
         try:
             problem = native(text)
         except Exception as e:
-            problem = str(e)
+            problem = runtime_log.format_exception(e)
         if problem is None:
             return "unicode input", ""
-        reasons.append(problem)
+        reasons.append(runtime_log.scrub_log_text(problem))
+
+    if is_secret:
+        reasons.append("secret text was not placed on the clipboard")
+        return "", "; ".join(reasons)
 
     problem = _paste(text)
     if problem is None:
         return "clipboard", ""
-    reasons.append(problem)
+    reasons.append(runtime_log.scrub_log_text(problem))
 
     # The last resort, and only for plain ASCII: key presses, which are right
     # on a US layout and may alter symbols on others. Said in the result.
@@ -796,16 +809,25 @@ def _deliver_text(text: str) -> tuple[str, str]:
 
 
 def _type_windows(text: str) -> Optional[str]:
-    """SendInput with KEYEVENTF_UNICODE. None on success, else why not.
+    """SendInput with KEYEVENTF_UNICODE, 1 character per call. None on success, else why not.
 
     Every character goes as its UTF-16 code units, so a character outside the
-    Basic Multilingual Plane (most emoji) travels as its surrogate pair, which
-    is exactly what the receiving window expects. Line breaks and tabs are sent
-    as the real Enter and Tab keys: a Unicode "\\n" is not a keystroke to most
-    applications.
+    Basic Multilingual Plane (most emoji) travels as its surrogate pair inside
+    a single SendInput call. Line breaks and tabs are sent as the real Enter
+    and Tab keys: a Unicode "\\n" is not a keystroke to most applications.
+    Each record carries `dwExtraInfo = OUR_TAG`.
     """
     import ctypes
     from ctypes import wintypes
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(normalized) > MAX_SENDINPUT_CHARS:
+        return (
+            f"text exceeds SendInput cap "
+            f"({len(normalized)} > {MAX_SENDINPUT_CHARS} chars)"
+        )
+    if not normalized:
+        return None
 
     ulong_ptr = ctypes.c_size_t
 
@@ -835,37 +857,41 @@ def _type_windows(text: str) -> Optional[str]:
     user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
     user32.SendInput.restype = wintypes.UINT
 
-    records: list[INPUT] = []
-
-    def key(vk: int = 0, scan: int = 0, flags: int = 0) -> None:
+    def _make_key(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
         record = INPUT(type=INPUT_KEYBOARD)
-        record.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
-                               dwExtraInfo=0)
-        records.append(record)
+        record.ki = KEYBDINPUT(
+            wVk=vk,
+            wScan=scan,
+            dwFlags=flags,
+            time=0,
+            dwExtraInfo=OUR_TAG,
+        )
+        return record
 
-    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+    get_last_error = getattr(ctypes, "get_last_error", lambda: 0)
+    last_index = len(normalized) - 1
+    for idx, ch in enumerate(normalized):
+        char_records: list[INPUT] = []
         if ch == "\n" or ch == "\t":
             vk = VK_RETURN if ch == "\n" else VK_TAB
-            key(vk=vk)
-            key(vk=vk, flags=KEYUP)
-            continue
-        data = ch.encode("utf-16-le")
-        for i in range(0, len(data), 2):
-            unit = int.from_bytes(data[i:i + 2], "little")
-            key(scan=unit, flags=UNICODE)
-            key(scan=unit, flags=UNICODE | KEYUP)
+            char_records.append(_make_key(vk=vk))
+            char_records.append(_make_key(vk=vk, flags=KEYUP))
+        else:
+            data = ch.encode("utf-16-le")
+            for i in range(0, len(data), 2):
+                unit = int.from_bytes(data[i:i + 2], "little")
+                char_records.append(_make_key(scan=unit, flags=UNICODE))
+                char_records.append(_make_key(scan=unit, flags=UNICODE | KEYUP))
 
-    # In batches, with a breath between them: an application reading its
-    # message queue slowly drops characters from one enormous burst.
-    batch = 64
-    for start in range(0, len(records), batch):
-        chunk = records[start:start + batch]
-        array = (INPUT * len(chunk))(*chunk)
-        sent = user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
-        if sent != len(chunk):
-            return (f"Windows accepted {sent} of {len(chunk)} input records "
-                    f"(error {ctypes.get_last_error()})")
-        time.sleep(0.01)
+        array = (INPUT * len(char_records))(*char_records)
+        sent = user32.SendInput(len(char_records), array, ctypes.sizeof(INPUT))
+        if sent != len(char_records):
+            return (
+                f"Windows accepted {sent} of {len(char_records)} input records "
+                f"(error {get_last_error()})"
+            )
+        if idx < last_index and TYPE_GAP_S:
+            time.sleep(TYPE_GAP_S)
     return None
 
 
@@ -918,9 +944,14 @@ def _type_linux(text: str) -> Optional[str]:
     tool = shutil.which("xdotool")
     if not tool:
         return "xdotool is not installed"
-    result = subprocess.run(
-        [tool, "type", "--clearmodifiers", "--delay", "8", "--", text],
-        capture_output=True, timeout=max(10.0, len(text) * 0.05))
+    try:
+        result = subprocess.run(
+            [tool, "type", "--clearmodifiers", "--delay", "8", "--", text],
+            capture_output=True,
+            timeout=max(10.0, len(text) * 0.05),
+        )
+    except subprocess.TimeoutExpired:
+        return "xdotool timed out"
     if result.returncode != 0:
         return (result.stderr or b"").decode("utf-8", "replace").strip() \
             or f"xdotool exited with {result.returncode}"
@@ -931,6 +962,8 @@ def _paste(text: str) -> Optional[str]:
     """Put `text` in the field through the clipboard. None on success, else why not."""
     if not _HAS_PYPERCLIP:
         return "pyperclip is not installed. Run: pip install pyperclip"
+    if _self_has_keyboard():
+        return SELF_FOCUS
 
     previous = None
     try:
@@ -941,7 +974,7 @@ def _paste(text: str) -> Optional[str]:
     try:
         pyperclip.copy(text)
     except Exception as e:
-        return f"the clipboard could not be written: {e}"
+        return f"the clipboard could not be written: {runtime_log.format_exception(e)}"
 
     time.sleep(CLIPBOARD_S)
     try:
