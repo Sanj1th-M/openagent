@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import importlib.util
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -1016,65 +1013,6 @@ def test_search_playlist_uses_in_app_search_not_browser(
     assert events[0] == ("press", "/")
 
 
-def test_browser_control_blocks_music_youtube_url_unless_browser_explicit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if importlib.util.find_spec("playwright") is None:
-        pytest.skip("playwright is not installed in this environment")
-    from actions import browser_control
-
-    assert browser_control._is_youtube_music_url("https://music.youtube.com/playlist?list=LM")
-    assert browser_control._is_youtube_music_url("music.youtube.com/library")
-    assert not browser_control._is_youtube_music_url("https://evil.com/music.youtube.com")
-    assert not browser_control._is_youtube_music_url("https://music.youtube.com.evil.com/")
-    assert not browser_control._is_youtube_music_url("https://www.youtube.com/watch?v=abc")
-
-    opened: list[tuple[str, object]] = []
-
-    def fake_open(url: str, browser: str | None) -> str:
-        opened.append((url, browser))
-        return "status=unverified"
-
-    monkeypatch.setattr(browser_control, "_registry", browser_control._SessionRegistry())
-    monkeypatch.setattr(browser_control, "_open_native", fake_open)
-
-    blocked = browser_control.browser_control(
-        {"action": "go_to", "url": "https://music.youtube.com/playlist?list=LM"}
-    )
-    assert blocked.startswith("status=failed ")
-    assert "youtube_music" in blocked
-    assert opened == []
-
-    allowed = browser_control.browser_control(
-        {
-            "action": "go_to",
-            "url": "https://music.youtube.com/playlist?list=LM",
-            "browser": "firefox",
-        }
-    )
-    assert allowed == "status=unverified"
-    assert len(opened) == 1
-
-
-def test_browser_control_description_routes_youtube_music_to_plugin() -> None:
-    src = (Path(__file__).resolve().parent.parent / "actions" / "browser_control.py").read_text(
-        encoding="utf-8"
-    )
-    tree = ast.parse(src)
-    desc = ""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "TOOL" for t in node.targets
-        ):
-            if isinstance(node.value, ast.Dict):
-                for key, val in zip(node.value.keys, node.value.values):
-                    if isinstance(key, ast.Constant) and key.value == "description":
-                        desc = str(ast.literal_eval(val))
-    assert any(token == "music.youtube.com" for token in desc.split())
-    assert "youtube_music tool" in desc
-    assert "Liked Music" in desc
-
-
 def test_is_foreground_accepts_owned_find_popup_only_when_allowed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1622,41 +1560,6 @@ def test_search_without_for_play_does_not_click_play(
     assert "command=search" in res
     wait_url.assert_called_once_with(200, timeout_s=youtube_music._SEARCH_LOAD_TIMEOUT_S)
     click_play.assert_not_called()
-
-
-def test_browser_control_blocks_normalized_ytm_url_and_allows_non_windows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if importlib.util.find_spec("playwright") is None:
-        pytest.skip("playwright is not installed in this environment")
-    from actions import browser_control
-
-    assert browser_control._is_youtube_music_url("https://music.youtube.com!") is True
-    assert browser_control._is_youtube_music_url("https://music.youtube.com.") is True
-    assert browser_control._is_youtube_music_url("https://music.youtube.com.evil.com!") is False
-
-    opened: list[tuple[str, object]] = []
-
-    def fake_open(url: str, browser: str | None) -> str:
-        opened.append((url, browser))
-        return "status=unverified"
-
-    monkeypatch.setattr(browser_control, "_registry", browser_control._SessionRegistry())
-    monkeypatch.setattr(browser_control, "_open_native", fake_open)
-
-    monkeypatch.setattr(browser_control, "_OS", "Windows")
-    blocked = browser_control.browser_control(
-        {"action": "go_to", "url": "https://music.youtube.com!"}
-    )
-    assert blocked.startswith("status=failed ")
-    assert opened == []
-
-    monkeypatch.setattr(browser_control, "_OS", "Linux")
-    allowed = browser_control.browser_control(
-        {"action": "go_to", "url": "https://music.youtube.com/library"}
-    )
-    assert allowed == "status=unverified"
-    assert len(opened) == 1
 
 
 def test_computer_settings_playerctl_failure_propagates_and_aliases_exclude_directional(

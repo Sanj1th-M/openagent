@@ -68,7 +68,6 @@ class _HeadlessUI:
         self.on_interrupt = None
         self.on_voice_change = None
         self.on_audio_device_change = None
-        self.on_screen_share_toggle = None
         self.get_plugins = None
         self.get_plugin_settings = None
         self.tool_catalog = None
@@ -84,9 +83,6 @@ class _HeadlessUI:
         pass
 
     def set_state(self, _state: str) -> None:
-        pass
-
-    def set_screen_sharing(self, _active: bool) -> None:
         pass
 
     def refresh_wake_buttons(self) -> None:

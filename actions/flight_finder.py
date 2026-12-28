@@ -128,19 +128,11 @@ def _search_flights_browser(
     passengers:  int,
     cabin:       str,
 ) -> tuple[str, str]:
-    import time
-    from actions.browser_control import browser_control
-
     url = _build_google_flights_url(
         origin, destination, date, return_date, passengers, cabin
     )
-
-    print(f"[FlightFinder] 🌐 Opening: {url}")
-    browser_control({"action": "go_to", "url": url})
-    time.sleep(5)
-
-    raw = browser_control({"action": "get_text"})
-    return (raw or ""), url
+    print("[FlightFinder] browser_control was removed; returning URL only.")
+    return ("", url)
 
 def _parse_flights_with_gemini(
     raw_text:    str,

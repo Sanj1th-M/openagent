@@ -215,10 +215,9 @@ PLUGIN = {
         "search for a playlist across YouTube Music (search_playlist), or "
         "search for songs/artists inside the app (search / play_song). "
         "ALWAYS reuses the already-open YouTube Music app window and NEVER opens "
-        "a browser tab (never open music.youtube.com in browser_control) or a "
-        "second YouTube Music window. "
+        "a browser tab or a second YouTube Music window. "
         "Only state playback started when the tool returns status=done with "
-        "playing=true. Do NOT use browser_control, open_app, youtube_video, or "
+        "playing=true. Do NOT use open_app, youtube_video, or "
         "computer_settings for YouTube Music commands."
     ),
     "brief": (

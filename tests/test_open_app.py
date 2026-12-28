@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,35 +11,16 @@ from core import action_loader, appidentity
 from providers import schema
 
 
-def _read_tool_description(rel_path: str) -> str:
-    """Extract TOOL['description'] via AST so optional runtime deps (e.g. playwright) aren't needed."""
-    src = (Path(__file__).resolve().parent.parent / rel_path).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "TOOL" for t in node.targets
-        ):
-            if isinstance(node.value, ast.Dict):
-                for key, val in zip(node.value.keys, node.value.values):
-                    if isinstance(key, ast.Constant) and key.value == "description":
-                        return str(ast.literal_eval(val))
-    raise AssertionError(f"TOOL['description'] not found in {rel_path}")
-
-
-def test_tool_descriptions_prioritize_open_app_over_browser_and_web_search() -> None:
+def test_tool_descriptions_prioritize_open_app_over_web_search() -> None:
     open_desc = str(open_app.TOOL["description"])
-    browser_desc = _read_tool_description("actions/browser_control.py")
     search_desc = str(web_search.TOOL["description"])
     brief = str(open_app.TOOL.get("brief") or "")
 
     assert "youtube_music" in open_desc
     assert "open YouTube" in open_desc
     assert "open Spotify" in open_desc
-    assert "youtube_music" in browser_desc
-    assert "'open YouTube', 'search the web' are all browser_control" not in open_desc
     assert open_app.TOOL.get("tier") == "core"
     assert brief
-    assert "call open_app first" in browser_desc
     assert "Never use this to open applications" in search_desc
 
     stripped = action_loader.strip_meta([open_app.TOOL])
@@ -319,7 +298,6 @@ def test_launch_and_verify_failure_permits_browser_fallback_for_named_services(
     assert "status=failed" in msg
     assert "desktop_app_found=false" in msg
     assert "browser_fallback=true" in msg
-    assert "browser_control" in msg
 
 
 def test_linux_browser_fallback_alias_checks_desktop_app_first(

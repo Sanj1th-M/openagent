@@ -182,20 +182,6 @@ class JarvisUI:
     def on_audio_device_change(self, cb):
         self._win.on_audio_device_change = cb
 
-    @property
-    def on_screen_share_toggle(self):
-        return self._win.on_screen_share_toggle
-
-    @on_screen_share_toggle.setter
-    def on_screen_share_toggle(self, cb):
-        self._win.on_screen_share_toggle = cb
-
-    def set_screen_sharing(self, active: bool) -> None:
-        """Thread-safe: update the visible live screen-sharing indicator."""
-        if self._is_closing():
-            return
-        self._win._screen_share_sig.emit(bool(active))
-
     def show_confirm(self, title: str, detail: str, answer) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
@@ -385,10 +371,6 @@ class JarvisUI:
         self._win._ready = False
         self._win._reconfig_sig.emit()
 
-    def show_camera_frame(self, img_bytes: bytes):
-        """Thread-safe: show a webcam frame in the small overlay (screen captures)."""
-        self._win._camera_sig.emit(img_bytes)
-
     def show_video(self, source: str, title: str = "", muted: bool = True,
                    audio_source: str = "") -> None:
         """Thread-safe: play a video where the avatar normally is.
@@ -446,14 +428,6 @@ class JarvisUI:
             return dict(self._win.video_state())
         except Exception:
             return {}
-
-    def start_camera_stream(self) -> None:
-        """Thread-safe: start live camera feed in the full HUD area."""
-        self._win.start_camera_stream()
-
-    def stop_camera_stream(self) -> None:
-        """Thread-safe: stop the live camera feed."""
-        self._win.stop_camera_stream()
 
     @property
     def assistant_name(self) -> str:

@@ -68,7 +68,6 @@ from gui.widgets import (
     FileDropZone,
     LogWidget,
     MetricBar,
-    _CameraPreview,
     _FILE_ICONS,
     _file_category,
     _fmt_size,
@@ -103,9 +102,6 @@ class MainWindow(QMainWindow):
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _codejob_sig    = pyqtSignal(object)     # dev_agent job state — live coding panel
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
-    _camera_sig     = pyqtSignal(bytes)      # show camera frame preview (small overlay)
-    _cam_stream_sig = pyqtSignal(bool)       # True=start live stream, False=stop
-    _cam_frame_sig  = pyqtSignal(bytes)      # live camera frame → HUD area
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
@@ -120,7 +116,6 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
-    _screen_share_sig = pyqtSignal(bool)     # live desktop screen sharing active/inactive
     _mute_sig       = pyqtSignal(bool)       # thread-safe mic mute/unmute
     _ptt_shortcut_sig = pyqtSignal(bool)     # thread-safe windowed PTT shortcut toggle
 
@@ -158,8 +153,6 @@ class MainWindow(QMainWindow):
         self.on_interrupt      = None   # callable: () -> None — stop JARVIS mid-speech
         self.on_voice_change   = None   # callable: () -> None — rebuild session with new voice
         self.on_audio_device_change = None  # callable: () -> None — reopen audio streams
-        self.on_screen_share_toggle = None  # callable: (enable: bool) -> (bool, str)
-        self._screen_sharing   = False
         self._confirm_overlay  = None   # live ConfirmBanner, if one is on screen
         self.get_plugins       = None   # callable: () -> list[dict], set by JarvisLive
         self.get_plugin_settings = None # callable: () -> list[dict] settings schemas, set by JarvisLive
@@ -199,40 +192,6 @@ class MainWindow(QMainWindow):
         self.hud.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._content_panel = self._build_content_panel()
         self._quiz_panel = self._build_quiz_panel()
-
-        # Live camera container — replaces HUD when camera stream is active
-        _cam_cont = QWidget()
-        _cam_cont.setStyleSheet("background: #000308;")
-        _cam_v = QVBoxLayout(_cam_cont)
-        _cam_v.setContentsMargins(0, 0, 0, 0)
-        _cam_v.setSpacing(0)
-        _cam_hdr = QHBoxLayout()
-        _cam_hdr.setContentsMargins(8, 5, 8, 5)
-        _cam_title = QLabel("◈  CAMERA FEED")
-        _cam_title.setFont(hud_font(8, QFont.Weight.Bold))
-        _cam_title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
-        _cam_hdr.addWidget(_cam_title)
-        _cam_hdr.addStretch()
-        _cam_x = QPushButton("✕  CLOSE")
-        _cam_x.setFont(hud_font(8, QFont.Weight.Bold))
-        _cam_x.setCursor(Qt.CursorShape.PointingHandCursor)
-        _cam_x.setStyleSheet(f"""
-            QPushButton {{
-                color: {C.TEXT_DIM}; background: transparent;
-                border: none; padding: 2px 6px;
-            }}
-            QPushButton:hover {{ color: {C.PRI}; }}
-        """)
-        _cam_x.clicked.connect(self.stop_camera_stream)
-        _cam_hdr.addWidget(_cam_x)
-        _cam_v.addLayout(_cam_hdr)
-        self._cam_live_lbl = QLabel()
-        self._cam_live_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._cam_live_lbl.setStyleSheet("background: transparent;")
-        self._cam_live_lbl.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-        _cam_v.addWidget(self._cam_live_lbl, stretch=1)
 
         # ── Video surface ────────────────────────────────────────────────
         # Built exactly like the camera page above and stacked beside it,
@@ -364,10 +323,9 @@ class MainWindow(QMainWindow):
             self._video_sound_out = None
             self._video_sync = None
 
-        # Stack: 0 = animated HUD, 1 = live camera, 2 = video
+        # Stack: 0 = animated HUD, 1 = video / image
         self._hud_cam_stack = QStackedWidget()
         self._hud_cam_stack.addWidget(self.hud)
-        self._hud_cam_stack.addWidget(_cam_cont)
         self._hud_cam_stack.addWidget(self._video_cont)
 
         self._center_split = QSplitter(Qt.Orientation.Vertical)
@@ -421,11 +379,8 @@ class MainWindow(QMainWindow):
         self._content_sig.connect(self._show_content)
         self._codejob_sig.connect(self._show_code_job)
         self._reconfig_sig.connect(self._show_setup)
-        self._camera_sig.connect(self._show_camera_frame)
         self._confirm_sig.connect(self._show_confirm_banner)
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
-        self._cam_stream_sig.connect(self._on_cam_stream)
-        self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
@@ -438,13 +393,8 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
-        self._screen_share_sig.connect(self._apply_screen_sharing)
         self._mute_sig.connect(self._set_muted)
         self._ptt_shortcut_sig.connect(self._apply_ptt_shortcut)
-        self._cam_stop = threading.Event()
-
-        # Camera preview overlay (child of central widget, positioned in resizeEvent)
-        self._cam_preview = _CameraPreview(self.centralWidget())
 
         # Clipboard panel (child of central widget, bottom-center)
         self._clipboard_panel = ClipboardPanel(self.centralWidget())
@@ -463,81 +413,6 @@ class MainWindow(QMainWindow):
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._do_interrupt)
 
-    def _show_camera_frame(self, img_bytes: bytes):
-        """Slot — display camera preview overlay (main thread)."""
-        self._cam_preview.show_frame(img_bytes)
-        cw = self.centralWidget()
-        pw = _CameraPreview._W
-        ph = self._cam_preview.height()
-        self._cam_preview.setGeometry(
-            cw.width() - self._right_panel.width() - pw - 22,
-            cw.height() - ph - 28,
-            pw, ph,
-        )
-
-    # --- Live camera stream in HUD area ------------------------------------
-    def _on_cam_stream(self, start: bool) -> None:
-        if start:
-            self._hud_cam_stack.setCurrentIndex(1)
-        else:
-            self._hud_cam_stack.setCurrentIndex(0)
-            self._cam_live_lbl.clear()
-
-    def _on_cam_frame(self, data: bytes) -> None:
-        px = QPixmap()
-        px.loadFromData(data)
-        if not px.isNull():
-            w, h = self._cam_live_lbl.width(), self._cam_live_lbl.height()
-            if w > 1 and h > 1:
-                self._cam_live_lbl.setPixmap(
-                    px.scaled(w, h,
-                              Qt.AspectRatioMode.KeepAspectRatio,
-                              Qt.TransformationMode.SmoothTransformation)
-                )
-
-    def start_camera_stream(self) -> None:
-        self._cam_stop.clear()
-        self._cam_stream_sig.emit(True)
-        t = threading.Thread(target=self._cam_loop, daemon=True, name="cam-stream")
-        t.start()
-
-    def _cam_loop(self) -> None:
-        try:
-            import cv2
-            # Reuse camera index detected by screen_processor (cached in api_keys.json)
-            cam_idx = 0
-            try:
-                import json as _j
-                cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
-                cam_idx = int(cfg.get("camera_index", 0))
-            except Exception:
-                pass
-            try:
-                backend = cv2.CAP_DSHOW if _OS == "Windows" else cv2.CAP_ANY
-            except AttributeError:
-                backend = 0
-            cap = cv2.VideoCapture(cam_idx, backend)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(0)
-            if not cap.isOpened():
-                return
-            # warm-up frames
-            for _ in range(5):
-                cap.read()
-            while not self._cam_stop.wait(0.033) and cap.isOpened():
-                ret, frame = cap.read()
-                if ret and frame is not None:
-                    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    self._cam_frame_sig.emit(buf.tobytes())
-            cap.release()
-        except Exception as e:
-            print(f"[Camera] Stream error: {e}")
-        finally:
-            self._cam_stream_sig.emit(False)
-
-    def stop_camera_stream(self) -> None:
-        self._cam_stop.set()
-
     # --- Video in the HUD area ---------------------------------------------
     #
     # Everything below runs on the Qt thread. Plugins and the assistant reach it
@@ -549,8 +424,6 @@ class MainWindow(QMainWindow):
             self._log.append_log("SYS: Video playback is not available in this Qt "
                            "install.")
             return
-        # A video and the live camera cannot share the centre of the HUD.
-        self._cam_stop.set()
 
         # A video's title is in its own language; left as written (see _show_content).
         self._video_title.setText(f"▶  {(title[:44] if title else 'VIDEO')}")
@@ -572,7 +445,7 @@ class MainWindow(QMainWindow):
         self._video_player.setSource(url)
         if self._video_split:
             self._video_sound.setSource(QUrl(audio_source))
-        self._hud_cam_stack.setCurrentIndex(2)
+        self._hud_cam_stack.setCurrentIndex(1)
         self._video_on = True
         # Re-run now that the video counts as playing: _set_video_muted ran
         # before this line and saw no video, so its mic check was a no-op.
@@ -600,7 +473,6 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self._cam_stop.set()            # the camera cannot share the centre
         if self._video_sync:
             self._video_sync.stop()
         for p in (self._video_player, self._video_sound):
@@ -619,7 +491,7 @@ class MainWindow(QMainWindow):
         self._image_item.setPixmap(pixmap)
         self._image_item.setVisible(True)
         self._video_title.setText(f"◧  {(title[:44] if title else 'PICTURE')}")
-        self._hud_cam_stack.setCurrentIndex(2)
+        self._hud_cam_stack.setCurrentIndex(1)
         self._video_on = True
         self._sync_mic_for_video()
         self._fit_video()
@@ -1209,14 +1081,6 @@ class MainWindow(QMainWindow):
                 (cw.height() - oh) // 2,
                 ow, oh,
             )
-        # Camera preview — bottom-right corner of the center/HUD area
-        pw = _CameraPreview._W
-        ph = self._cam_preview.height() or _CameraPreview._H
-        self._cam_preview.setGeometry(
-            cw.width() - self._right_panel.width() - pw - 22,
-            cw.height() - ph - 28,
-            pw, ph,
-        )
         # Clipboard panel — bottom-center
         if hasattr(self, '_clipboard_panel') and self._clipboard_panel.isVisible():
             self._position_clipboard_panel()
@@ -1251,12 +1115,6 @@ class MainWindow(QMainWindow):
                 pass
             self._ptt_sc = None
         self._ptt_sc_held = False
-        cam_stop = getattr(self, "_cam_stop", None)
-        if cam_stop is not None:
-            try:
-                cam_stop.set()
-            except Exception:
-                pass
         try:
             cb = QApplication.clipboard()
             if cb is not None:
@@ -1423,8 +1281,6 @@ class MainWindow(QMainWindow):
             (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
             mic,
         ]
-        if getattr(self, "_screen_sharing", False):
-            items.append(("SCREEN · SHARING", "ACC"))
         self._status_strip.set_items(items)
 
     def _build_left_panel(self) -> QWidget:
@@ -1721,12 +1577,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self._interrupt_btn, 1)
         cmd.body.addLayout(row)
 
-        self._screen_share_btn = IconButton("screen", 34, "SHARE SCREEN", "PRI")
-        self._screen_share_btn.setToolTip(
-            "Explicitly start or stop live desktop screen sharing with Gemini Live"
-        )
-        self._screen_share_btn.clicked.connect(self._toggle_screen_share)
-        cmd.body.addWidget(self._screen_share_btn)
         lay.addWidget(cmd)
         return w
 
@@ -1808,10 +1658,6 @@ class MainWindow(QMainWindow):
         self._hud_btn = _row(QPushButton())
         self._hud_btn.clicked.connect(self._toggle_hud_style)
         self._refresh_hud_btn()
-
-        self._ctrl_screen_btn = _row(QPushButton())
-        self._ctrl_screen_btn.clicked.connect(self._toggle_screen_share)
-        self._refresh_screen_share_ui()
 
         w.adjustSize()
         return w
@@ -3026,42 +2872,6 @@ class MainWindow(QMainWindow):
     def _do_interrupt(self):
         if self.on_interrupt:
             self.on_interrupt()
-
-    def _toggle_screen_share(self):
-        want = not getattr(self, "_screen_sharing", False)
-        cb = getattr(self, "on_screen_share_toggle", None)
-        if not cb:
-            self._log.append_log("SYS: Live screen sharing is unavailable right now.")
-            self._apply_screen_sharing(False)
-            return
-        try:
-            res = cb(want)
-            active = bool(res[0]) if isinstance(res, tuple) else bool(res)
-        except Exception as e:
-            self._log.append_log(f"ERR: Screen sharing failed — {e}")
-            active = False
-        self._apply_screen_sharing(active)
-
-    def _apply_screen_sharing(self, active: bool):
-        self._screen_sharing = bool(active)
-        if hasattr(self, "hud"):
-            self.hud.screen_sharing = self._screen_sharing
-            self.hud.update()
-        self._refresh_screen_share_ui()
-        self._refresh_status_strip()
-
-    def _refresh_screen_share_ui(self):
-        active = bool(getattr(self, "_screen_sharing", False))
-        if hasattr(self, "_screen_share_btn"):
-            if active:
-                self._screen_share_btn.set_look("screen", "STOP SCREEN SHARE", "ACC")
-            else:
-                self._screen_share_btn.set_look("screen", "SHARE SCREEN", "PRI")
-        if hasattr(self, "_ctrl_screen_btn"):
-            self._ctrl_screen_btn.setText(
-                "🖥  SCREEN SHARE: ON" if active else "🖥  SCREEN SHARE: OFF"
-            )
-            self._ctrl_screen_btn.setStyleSheet(btn_css("on" if active else "off"))
 
     def _toggle_mute(self):
         # A deliberate press settles the question: whatever the video did, or is

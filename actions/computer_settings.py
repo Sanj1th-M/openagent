@@ -364,34 +364,11 @@ def brightness_down(step: int = 10):
     _brightness_step(-abs(int(step)))
 
 def close_app():
-    """Removed. Closing an application now lives in computer_control.
-
-    WHAT THIS USED TO BE, AND WHY IT HAD TO GO
-
-        if _OS == "Darwin": pyautogui.hotkey("command", "q")
-        else:               pyautogui.hotkey("alt", "f4")
-
-    Two lines with no target. It sent the quit chord to WHATEVER WINDOW HAD
-    FOCUS — and while somebody is talking to the assistant, the window with
-    focus is very often the assistant. That is the whole of the bug people
-    reported as "I asked it to close an app and it closed itself".
-
-    It could not be fixed by aiming better. "The focused window" is the wrong
-    idea: the user names an application, so the application is what has to be
-    found. `computer_control` action='close_app' does that — matched against
-    what is actually running, never the assistant's own process tree, asked
-    politely so unsaved work survives, and checked afterwards.
-
-    The function stays as a named refusal rather than disappearing, because a
-    model that learnt the old name from an older prompt will still reach for
-    it, and a KeyError here would surface as "computer_settings failed" with
-    nothing to act on.
-    """
+    """Removed because blind focused-window quit hotkeys could close the assistant."""
     return outcome.failed(
         "close_app",
-        "this action needs to know WHICH application to close - use the "
-        "computer_control tool with action='close_app' and the application's "
-        "name in 'app_name'",
+        "closing applications is unavailable in this build until the new "
+        "computer-control layer is added",
     )
 
 def close_window():
