@@ -430,6 +430,9 @@ def test_uia_uncertain_write_is_not_replayed_and_append_mode_uses_input(
     class _UncertainValuePattern:
         CurrentIsReadOnly = False
 
+        def __init__(self) -> None:
+            self.reads = 0
+
         def QueryInterface(self, _iface: Any) -> Any:
             return self
 
@@ -438,6 +441,9 @@ def test_uia_uncertain_write_is_not_replayed_and_append_mode_uses_input(
 
         @property
         def CurrentValue(self) -> str:
+            self.reads += 1
+            if self.reads == 1:
+                return ""
             raise OSError("readback unavailable")
 
     uncertain = _UncertainValuePattern()
