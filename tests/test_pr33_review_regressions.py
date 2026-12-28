@@ -40,11 +40,6 @@ def test_linux_foreground_scan_skips_broken_atspi_application(monkeypatch):
             return state == "active"
 
     active_window = SimpleNamespace(getState=lambda: ActiveState())
-    active_application = SimpleNamespace(
-        __iter__=lambda self: iter([active_window]),
-        get_process_id=lambda: 4242,
-    )
-
     class ActiveApplication:
         def __iter__(self):
             return iter([active_window])
