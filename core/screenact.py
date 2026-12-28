@@ -66,9 +66,9 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
-from core import killswitch, runtime_log
+from core import killswitch, runtime_log, screenview
 from core.lazyimport import LazyModule, installed
 from core.screenview import Element
 
@@ -107,6 +107,13 @@ ASCII_INTERVAL = 0.012
 TYPE_GAP_S = 0.015     # gap between individual SendInput character calls
 OUR_TAG = 0x4F414754   # ASCII "OAGT" — marks synthetic SendInput records
 MAX_SENDINPUT_CHARS = 1000
+DEFAULT_TARGET_TOLERANCE_PX = 12
+
+# Verified Windows UIA pattern IDs (comtypes.gen.UIAutomationClient).
+_UIA_INVOKE_PATTERN_ID = 10000
+_UIA_SELECTION_ITEM_PATTERN_ID = 10010
+_UIA_VALUE_PATTERN_ID = 10002
+_UIA_TOGGLE_PATTERN_ID = 10015
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +250,278 @@ def _check_killswitch(action: str) -> Optional[Act]:
         release_all()
         return _fail(action, f"aborted by kill switch ({reason or 'stopped'})")
     return None
+
+def _check_mouse_failsafe(action: str) -> Optional[Act]:
+    """Honor PyAutoGUI's emergency mouse-corner stop before non-pointer input."""
+    try:
+        pyautogui.failSafeCheck()
+    except Exception as exc:
+        release_all()
+        if type(exc).__name__ == "FailSafeException":
+            return _fail(action, "aborted by the mouse-corner failsafe")
+        return _fail(
+            action,
+            "could not verify the mouse-corner failsafe: "
+            f"{runtime_log.format_exception(exc)}",
+        )
+    return None
+
+
+def verify_target(
+    target: Element,
+    fresh: Optional[Element],
+    *,
+    action: str = "click",
+    tolerance_px: int = DEFAULT_TARGET_TOLERANCE_PX,
+    for_typing: bool = False,
+) -> Optional[Act]:
+    """Confirm `fresh` still matches `target` role, name, state, and bounds."""
+    if fresh is None:
+        return _fail(
+            action,
+            "stale_target: target element disappeared before action",
+            target=target.label,
+            origin="element",
+        )
+    tol = max(0, int(tolerance_px))
+    if fresh.role != target.role:
+        return _fail(
+            action,
+            "stale_target: target element role changed before action",
+            target=target.label,
+            origin="element",
+        )
+    if screenview._normalize_match_text(fresh.name) != screenview._normalize_match_text(target.name):
+        return _fail(
+            action,
+            "stale_target: target element name changed before action",
+            target=target.label,
+            origin="element",
+        )
+    if (
+        abs(fresh.left - target.left) > tol
+        or abs(fresh.top - target.top) > tol
+        or abs(fresh.width - target.width) > tol
+        or abs(fresh.height - target.height) > tol
+    ):
+        return _fail(
+            action,
+            "stale_target: target element moved or resized before action",
+            target=target.label,
+            origin="element",
+            point=fresh.center,
+        )
+    if not fresh.enabled:
+        return _fail(
+            action,
+            "stale_target: target element became disabled before action",
+            target=target.label,
+            origin="element",
+        )
+    if for_typing and fresh.protected:
+        return _fail(
+            action,
+            "that is a password or other secret field; the user has to type in it themselves",
+            target=target.label,
+            origin="element",
+        )
+    return None
+
+
+def _run_recheck(
+    target: Optional[Target],
+    recheck: Optional[Callable[[], Optional[Element]]],
+    *,
+    action: str,
+    tolerance_px: int,
+    for_typing: bool = False,
+) -> Optional[Act]:
+    if recheck is None or not isinstance(target, Element):
+        return None
+    try:
+        fresh = recheck()
+    except Exception as exc:
+        return _fail(
+            action,
+            f"stale_target: could not verify target ({runtime_log.format_exception(exc)})",
+            target=target.label,
+            origin="element",
+        )
+    return verify_target(
+        target,
+        fresh,
+        action=action,
+        tolerance_px=tolerance_px,
+        for_typing=for_typing,
+    )
+
+
+def _uia_client() -> Any:
+    try:
+        from comtypes.gen import UIAutomationClient as uia
+
+        return uia
+    except Exception:
+        return None
+
+
+def _uia_click(target: Element) -> Optional[str]:
+    """Attempt direct Windows UIA Invoke/Toggle/SelectionItem actuation.
+
+    Returns pattern label (e.g. `'uia:invoke'`) on success, else `None`.
+    Never runs on `protected` elements and never raises.
+    """
+    if _OS != "windows" or target.protected:
+        return None
+    raw = getattr(target, "_handle", None)
+    if raw is None:
+        return None
+    try:
+        if bool(getattr(raw, "CurrentIsPassword", False)):
+            return None
+    except Exception:
+        return None
+    uia = _uia_client()
+    if uia is None:
+        return None
+
+    # A direct UIA click must also establish the keyboard recipient. This is
+    # required by callers such as clear_field, which send follow-up hotkeys.
+    try:
+        raw.SetFocus()
+        if not bool(raw.CurrentHasKeyboardFocus):
+            return None
+    except Exception:
+        return None
+
+    if target.role == screenview.ROLE_CHECKBOX:
+        order = (
+            ("uia:toggle", _UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle"),
+            ("uia:invoke", _UIA_INVOKE_PATTERN_ID, "IUIAutomationInvokePattern", "Invoke"),
+            (
+                "uia:select",
+                _UIA_SELECTION_ITEM_PATTERN_ID,
+                "IUIAutomationSelectionItemPattern",
+                "Select",
+            ),
+        )
+    elif target.role in (
+        screenview.ROLE_RADIO,
+        screenview.ROLE_TAB,
+        screenview.ROLE_LISTITEM,
+        screenview.ROLE_TREEITEM,
+    ):
+        order = (
+            (
+                "uia:select",
+                _UIA_SELECTION_ITEM_PATTERN_ID,
+                "IUIAutomationSelectionItemPattern",
+                "Select",
+            ),
+            ("uia:invoke", _UIA_INVOKE_PATTERN_ID, "IUIAutomationInvokePattern", "Invoke"),
+            ("uia:toggle", _UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle"),
+        )
+    else:
+        order = (
+            ("uia:invoke", _UIA_INVOKE_PATTERN_ID, "IUIAutomationInvokePattern", "Invoke"),
+            ("uia:toggle", _UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle"),
+            (
+                "uia:select",
+                _UIA_SELECTION_ITEM_PATTERN_ID,
+                "IUIAutomationSelectionItemPattern",
+                "Select",
+            ),
+        )
+
+    for label, pattern_id, iface_name, method_name in order:
+        try:
+            iface = getattr(uia, iface_name, None)
+            if iface is None:
+                continue
+            pattern = raw.GetCurrentPattern(pattern_id)
+            if not pattern:
+                continue
+            typed = pattern.QueryInterface(iface)
+            getattr(typed, method_name)()
+            try:
+                if not bool(raw.CurrentHasKeyboardFocus):
+                    return "uia:focus_lost"
+            except Exception:
+                return "uia:focus_lost"
+            return label
+        except Exception:
+            continue
+    return None
+
+
+def _uia_set_value(target: Element, text: str) -> tuple[Optional[str], Optional[str]]:
+    """Attempt direct UIA `ValuePattern.SetValue` with readback verification.
+
+    Returns `('uia:value', None)` when `SetValue` succeeded and readback matched.
+    Returns `(None, 'type_not_delivered')` only when readback confirms no change.
+    Returns `(None, 'delivery_uncertain')` when an attempted write cannot be verified.
+    Returns `(None, reason)` when unavailable, read-only, or protected.
+    Never touches `protected` / `CurrentIsPassword` fields.
+    """
+    if _OS != "windows" or target.protected:
+        return None, "unavailable"
+    raw = getattr(target, "_handle", None)
+    if raw is None:
+        return None, "unavailable"
+    try:
+        if bool(getattr(raw, "CurrentIsPassword", False)):
+            return None, "protected"
+    except Exception:
+        return None, "unavailable"
+    uia = _uia_client()
+    if uia is None:
+        return None, "unavailable"
+    iface = getattr(uia, "IUIAutomationValuePattern", None)
+    if iface is None:
+        return None, "unavailable"
+
+    try:
+        pattern = raw.GetCurrentPattern(_UIA_VALUE_PATTERN_ID)
+        if not pattern:
+            return None, "unavailable"
+        value_pat = pattern.QueryInterface(iface)
+        if bool(getattr(value_pat, "CurrentIsReadOnly", False)):
+            return None, "read_only"
+    except Exception:
+        return None, "unavailable"
+
+    # Focus must be established before the write so later keyboard actions
+    # cannot be delivered to whichever control previously had focus.
+    try:
+        raw.SetFocus()
+    except Exception:
+        return None, "focus_failed"
+
+    try:
+        before_value = value_pat.CurrentValue
+    except Exception:
+        return None, "unavailable"
+    if not isinstance(before_value, str):
+        return None, "unavailable"
+
+    # Once SetValue is attempted, an exception is ambiguous: the application
+    # may already have accepted all or part of the text.
+    try:
+        value_pat.SetValue(text)
+    except Exception:
+        return None, "delivery_uncertain"
+    try:
+        readback = value_pat.CurrentValue
+    except Exception:
+        return None, "delivery_uncertain"
+    norm_want = text.replace("\r\n", "\n").replace("\r", "\n")
+    if isinstance(readback, str):
+        norm_got = readback.replace("\r\n", "\n").replace("\r", "\n")
+        if norm_got == norm_want:
+            return "uia:value", None
+        if readback == before_value:
+            return None, "type_not_delivered"
+    return None, "delivery_uncertain"
 
 
 # ---------------------------------------------------------------------------
@@ -449,8 +728,16 @@ def _move_to(point: Point) -> None:
 # ---------------------------------------------------------------------------
 # Pointer
 # ---------------------------------------------------------------------------
-def click(target: Optional[Target] = None, *, button: str = "left", clicks: int = 1,
-          expect_process: str = "") -> Act:
+def click(
+    target: Optional[Target] = None,
+    *,
+    button: str = "left",
+    clicks: int = 1,
+    expect_process: str = "",
+    recheck: Optional[Callable[[], Optional[Element]]] = None,
+    tolerance_px: int = DEFAULT_TARGET_TOLERANCE_PX,
+    allow_uia: bool = True,
+) -> Act:
     """Click a control, or at the current cursor position when `target` is None.
 
     `expect_process` is the executable the caller believes owns this control.
@@ -486,7 +773,40 @@ def click(target: Optional[Target] = None, *, button: str = "left", clicks: int 
         if refusal is not None:
             return refusal
         assert point is not None
+        stale = _run_recheck(
+            target, recheck, action=action, tolerance_px=tolerance_px
+        )
+        if stale is not None:
+            return stale
         warnings = _aim_warnings(target)
+
+    if allow_uia and isinstance(target, Element) and btn == "left" and clicks == 1:
+        aborted = _check_killswitch(action)
+        if aborted is not None:
+            return aborted
+        if not _lands_on_self(point.x, point.y):
+            aborted = _check_mouse_failsafe(action)
+            if aborted is not None:
+                return aborted
+            uia_method = _uia_click(target)
+            if uia_method == "uia:focus_lost":
+                return _fail(
+                    action,
+                    "UIA action completed but target keyboard focus could not be verified",
+                    target=point.label,
+                    origin="uia",
+                    point=(point.x, point.y),
+                )
+            if uia_method is not None:
+                return Act(
+                    ok=True,
+                    action=action,
+                    target=point.label,
+                    origin="uia",
+                    point=(point.x, point.y),
+                    warnings=warnings,
+                    detail=f"{uia_method} at {point.x},{point.y}",
+                )
 
     try:
         if target is not None:
@@ -788,8 +1108,14 @@ def _is_ascii(text: str) -> bool:
         return False
 
 
-def type_text(text: str, *, target: Optional[Target] = None,
-              clear_first: bool = False) -> Act:
+def type_text(
+    text: str,
+    *,
+    target: Optional[Target] = None,
+    clear_first: bool = False,
+    recheck: Optional[Callable[[], Optional[Element]]] = None,
+    tolerance_px: int = DEFAULT_TARGET_TOLERANCE_PX,
+) -> Act:
     """Type into the focused field, or into `target` after clicking it.
 
     TEXT IS SENT AS CHARACTERS, NOT AS KEYS
@@ -836,8 +1162,56 @@ def type_text(text: str, *, target: Optional[Target] = None,
         if refusal is not None:
             return refusal
         assert point is not None
+        stale = _run_recheck(
+            target,
+            recheck,
+            action="type",
+            tolerance_px=tolerance_px,
+            for_typing=True,
+        )
+        if stale is not None:
+            return stale
         label, origin = point.label, point.origin
-        clicked = click(target)
+
+        # UIA SetValue replaces the entire field, so use it only when the
+        # caller explicitly requested replacement with clear_first=True.
+        if (
+            isinstance(target, Element)
+            and not target.protected
+            and target.role in (screenview.ROLE_EDIT, screenview.ROLE_COMBOBOX)
+            and clear_first
+        ):
+            aborted = _check_killswitch("type")
+            if aborted is not None:
+                return aborted
+            aborted = _check_mouse_failsafe("type")
+            if aborted is not None:
+                return aborted
+            uia_method, uia_err = _uia_set_value(target, text)
+            if uia_method is not None:
+                return Act(
+                    ok=True,
+                    action="type",
+                    target=label,
+                    origin="uia",
+                    warnings=warnings,
+                    detail=f"{runtime_log.describe_redacted_text(text)} ({uia_method})",
+                )
+            if uia_err == "delivery_uncertain":
+                return _fail(
+                    "type",
+                    "UIA text delivery could not be verified; refusing to retry "
+                    "to avoid duplicate text",
+                    target=label,
+                    origin="uia",
+                )
+            if uia_err == "type_not_delivered":
+                warnings.append(
+                    "type_not_delivered: UIA readback confirmed no change; "
+                    "fell back to input delivery"
+                )
+
+        clicked = click(target, allow_uia=False)
         if not clicked.ok:
             return _fail("type", f"the field could not be focused: {clicked.error}",
                          target=label, origin=origin)
