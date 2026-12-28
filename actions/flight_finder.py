@@ -331,7 +331,13 @@ def flight_finder(parameters: dict, player=None, speak=None) -> str:
         )
 
         if not raw_text:
-            return "Could not retrieve flight data, sir. The page may not have loaded."
+            message = (
+                "I can provide the Google Flights search link, but automatic "
+                "flight-result retrieval and report saving are unavailable."
+            )
+            if speak:
+                speak(message)
+            return f"{message}\nGoogle Flights: {page_url}"
 
         if speak:
             speak("Analysing the results now, sir.")
@@ -359,7 +365,7 @@ def flight_finder(parameters: dict, player=None, speak=None) -> str:
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "flight_finder",
-    "description": "Searches Google Flights and speaks the best options.",
+    "description": "Builds a Google Flights search link. Automatic flight-result retrieval and report saving are currently unavailable.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -389,7 +395,7 @@ TOOL = {
             },
             "save": {
                 "type": "BOOLEAN",
-                "description": "Save results to Notepad"
+                "description": "Unavailable while automatic flight-result retrieval is disabled; retained for compatibility."
             }
         },
         "required": [
