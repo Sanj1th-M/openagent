@@ -584,11 +584,12 @@ def test_uia_focus_failure_falls_back_before_writing(monkeypatch: pytest.MonkeyP
     _patch_screenact_env(monkeypatch)
     _install_fake_uia(monkeypatch)
     delivered: list[str] = []
-    monkeypatch.setattr(
-        screenact,
-        "_deliver_text",
-        lambda value: (delivered.append(value) or "unicode input", ""),
-    )
+
+    def _record_delivery(value: str) -> tuple[str, str]:
+        delivered.append(value)
+        return "unicode input", ""
+
+    monkeypatch.setattr(screenact, "_deliver_text", _record_delivery)
 
     class _ValuePattern:
         CurrentIsReadOnly = False
