@@ -352,7 +352,11 @@ def test_uia_value_set_readback_verify_and_fallback(monkeypatch: pytest.MonkeyPa
     edit_ok = _make_element(
         role=screenview.ROLE_EDIT,
         name="Search",
-        handle=SimpleNamespace(CurrentIsPassword=False, GetCurrentPattern=lambda _p: vp_ok),
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _p: vp_ok,
+            SetFocus=lambda: None,
+        ),
     )
     act_ok = screenact.type_text("hello world", target=edit_ok, clear_first=True)
     assert act_ok.ok is True and act_ok.origin == "uia" and "uia:value" in act_ok.detail
@@ -372,7 +376,11 @@ def test_uia_value_set_readback_verify_and_fallback(monkeypatch: pytest.MonkeyPa
     edit_bad = _make_element(
         role=screenview.ROLE_EDIT,
         name="Search",
-        handle=SimpleNamespace(CurrentIsPassword=False, GetCurrentPattern=lambda _p: vp_bad),
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _p: vp_bad,
+            SetFocus=lambda: None,
+        ),
     )
     act_bad = screenact.type_text("short", target=edit_bad, clear_first=True)
     assert act_bad.ok is True
@@ -405,6 +413,159 @@ def test_uia_value_set_readback_verify_and_fallback(monkeypatch: pytest.MonkeyPa
     act_pw = screenact.type_text("hunter2", target=pw_el)
     assert act_pw.ok is False
     assert vp_pw.writes == []
+
+
+def test_uia_uncertain_write_is_not_replayed_and_append_mode_uses_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_screenact_env(monkeypatch)
+    _install_fake_uia(monkeypatch)
+    delivered: list[str] = []
+    monkeypatch.setattr(
+        screenact,
+        "_deliver_text",
+        lambda value: (delivered.append(value) or "unicode input", ""),
+    )
+
+    class _UncertainValuePattern:
+        CurrentIsReadOnly = False
+
+        def QueryInterface(self, _iface: Any) -> Any:
+            return self
+
+        def SetValue(self, value: str) -> None:
+            self.written = value
+
+        @property
+        def CurrentValue(self) -> str:
+            raise OSError("readback unavailable")
+
+    uncertain = _UncertainValuePattern()
+    target = _make_element(
+        role=screenview.ROLE_EDIT,
+        name="Search",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _pid: uncertain,
+            SetFocus=lambda: None,
+        ),
+    )
+    result = screenact.type_text("hello", target=target, clear_first=True)
+    assert result.ok is False
+    assert "could not be verified" in result.error
+    assert uncertain.written == "hello"
+    assert delivered == []
+
+    # Without clear_first, SetValue must not replace the field, even when the
+    # earlier snapshot says the field is empty.
+    append_pattern = _UncertainValuePattern()
+    append_target = _make_element(
+        role=screenview.ROLE_EDIT,
+        name="Search",
+        value="",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _pid: append_pattern,
+            SetFocus=lambda: None,
+        ),
+    )
+    append_result = screenact.type_text("tail", target=append_target, clear_first=False)
+    assert append_result.ok is True
+    assert not hasattr(append_pattern, "written")
+    assert delivered == ["tail"]
+
+
+def test_uia_direct_actions_honor_mouse_corner_failsafe_and_focus_before_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_screenact_env(monkeypatch)
+    _install_fake_uia(monkeypatch)
+    fail_safe = type("FailSafeException", (Exception,), {})
+    monkeypatch.setattr(
+        screenact.pyautogui,
+        "failSafeCheck",
+        lambda: (_ for _ in ()).throw(fail_safe()),
+    )
+    invoked: list[str] = []
+
+    class _Pattern:
+        def QueryInterface(self, _iface: Any) -> Any:
+            return self
+
+        def Invoke(self) -> None:
+            invoked.append("invoke")
+
+    button = _make_element(
+        role=screenview.ROLE_BUTTON,
+        name="Submit",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _pid: _Pattern(),
+        ),
+    )
+    click_result = screenact.click(button)
+    assert click_result.ok is False
+    assert "mouse-corner failsafe" in click_result.error
+    assert invoked == []
+
+    focus_calls: list[str] = []
+    class _ValuePattern:
+        CurrentIsReadOnly = False
+        CurrentValue = "done"
+
+        def QueryInterface(self, _iface: Any) -> Any:
+            return self
+
+        def SetValue(self, value: str) -> None:
+            focus_calls.append("write")
+
+    value_target = _make_element(
+        role=screenview.ROLE_EDIT,
+        name="Search",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _pid: _ValuePattern(),
+            SetFocus=lambda: focus_calls.append("focus"),
+        ),
+    )
+    type_result = screenact.type_text("done", target=value_target, clear_first=True)
+    assert type_result.ok is False
+    assert "mouse-corner failsafe" in type_result.error
+    assert focus_calls == []
+
+
+def test_uia_focus_failure_falls_back_before_writing(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_screenact_env(monkeypatch)
+    _install_fake_uia(monkeypatch)
+    delivered: list[str] = []
+    monkeypatch.setattr(
+        screenact,
+        "_deliver_text",
+        lambda value: (delivered.append(value) or "unicode input", ""),
+    )
+
+    class _ValuePattern:
+        CurrentIsReadOnly = False
+        CurrentValue = ""
+
+        def QueryInterface(self, _iface: Any) -> Any:
+            return self
+
+        def SetValue(self, _value: str) -> None:
+            raise AssertionError("SetValue must not run when focus fails")
+
+    target = _make_element(
+        role=screenview.ROLE_EDIT,
+        name="Search",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            GetCurrentPattern=lambda _pid: _ValuePattern(),
+            SetFocus=lambda: (_ for _ in ()).throw(OSError("focus failed")),
+        ),
+    )
+    result = screenact.type_text("fallback", target=target, clear_first=True)
+    assert result.ok is True
+    assert delivered == ["fallback"]
 
 
 # ---------------------------------------------------------------------------
