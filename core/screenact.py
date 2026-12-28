@@ -68,7 +68,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
-from core import runtime_log
+from core import killswitch, runtime_log
 from core.lazyimport import LazyModule, installed
 from core.screenview import Element
 
@@ -181,6 +181,68 @@ class Act:
 
 def _fail(action: str, error: str, **kw) -> Act:
     return Act(ok=False, action=action, error=error, **kw)
+
+
+# ---------------------------------------------------------------------------
+# Held input tracking & emergency release
+# ---------------------------------------------------------------------------
+_held_lock = threading.Lock()
+_held_keys: set[str] = set()
+_held_buttons: set[str] = set()
+
+
+def _hold_keys(keys: list[str] | tuple[str, ...]) -> None:
+    with _held_lock:
+        for k in keys:
+            if k:
+                _held_keys.add(str(k))
+
+
+def _unhold_keys(keys: list[str] | tuple[str, ...]) -> None:
+    with _held_lock:
+        for k in keys:
+            _held_keys.discard(str(k))
+
+
+def _hold_button(button: str) -> None:
+    with _held_lock:
+        if button:
+            _held_buttons.add(str(button))
+
+
+def _unhold_button(button: str) -> None:
+    with _held_lock:
+        _held_buttons.discard(str(button))
+
+
+def release_all() -> None:
+    """Release any tracked held mouse buttons and keys so aborts leave nothing stuck."""
+    with _held_lock:
+        buttons = list(_held_buttons)
+        keys = list(_held_keys)
+        _held_buttons.clear()
+        _held_keys.clear()
+    if not (buttons or keys) or not _HAS_PYAUTOGUI:
+        return
+    for btn in buttons:
+        try:
+            pyautogui.mouseUp(button=btn)
+        except Exception:
+            pass
+    for key in keys:
+        try:
+            pyautogui.keyUp(key)
+        except Exception:
+            pass
+
+
+def _check_killswitch(action: str) -> Optional[Act]:
+    """Return a failure Act (and release held inputs) when the kill switch is tripped."""
+    stopped, reason = killswitch.DEFAULT_KILLSWITCH.check()
+    if stopped:
+        release_all()
+        return _fail(action, f"aborted by kill switch ({reason or 'stopped'})")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +470,9 @@ def click(target: Optional[Target] = None, *, button: str = "left", clicks: int 
     ok, why = available()
     if not ok:
         return _fail(action, why)
+    aborted = _check_killswitch(action)
+    if aborted is not None:
+        return aborted
 
     if target is None:
         try:
@@ -431,6 +496,10 @@ def click(target: Optional[Target] = None, *, button: str = "left", clicks: int 
             return _fail(action, SELF_POINT, target=point.label,
                          origin=point.origin, point=(point.x, point.y))
 
+        aborted = _check_killswitch(action)
+        if aborted is not None:
+            return aborted
+
         if expect_process:
             actual = _occluding_process(point)
             if actual and _differs(actual, expect_process):
@@ -442,6 +511,7 @@ def click(target: Optional[Target] = None, *, button: str = "left", clicks: int 
                         interval=0.06 if clicks > 1 else 0.0)
         time.sleep(AFTER_CLICK_S)
     except Exception as e:
+        release_all()
         if type(e).__name__ == "FailSafeException":
             return _fail(action, "aborted by the mouse-corner failsafe",
                          target=point.label, origin=point.origin,
@@ -474,6 +544,9 @@ def hover(target: Target) -> Act:
     ok, why = available()
     if not ok:
         return _fail("hover", why)
+    aborted = _check_killswitch("hover")
+    if aborted is not None:
+        return aborted
     point, refusal = _resolve(target, "hover")
     if refusal is not None:
         return refusal
@@ -495,6 +568,9 @@ def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
     ok, why = available()
     if not ok:
         return _fail("drag", why)
+    aborted = _check_killswitch("drag")
+    if aborted is not None:
+        return aborted
 
     a, refusal = _resolve(start, "drag")
     if refusal is not None:
@@ -512,9 +588,17 @@ def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
         pyautogui.moveTo(a.x, a.y, duration=MOVE_S)
         if _lands_on_self(a.x, a.y):
             return _fail("drag", SELF_POINT, target=a.label, origin=a.origin)
+        aborted = _check_killswitch("drag")
+        if aborted is not None:
+            return aborted
         time.sleep(HOVER_S)
-        pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+        _hold_button("left")
+        try:
+            pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+        finally:
+            _unhold_button("left")
     except Exception as e:
+        release_all()
         if type(e).__name__ == "FailSafeException":
             return _fail("drag", "aborted by the mouse-corner failsafe")
         return _fail("drag", f"the drag could not be delivered: {e}",
@@ -570,6 +654,9 @@ def scroll(direction: str = "down", amount: int = 3, *,
     ok, why = available()
     if not ok:
         return _fail("scroll", why)
+    aborted = _check_killswitch("scroll")
+    if aborted is not None:
+        return aborted
 
     label, origin = "", ""
     if target is not None:
@@ -654,6 +741,9 @@ def press(keys: str, *, presses: int = 1) -> Act:
     ok, why = available()
     if not ok:
         return _fail("press", why)
+    aborted = _check_killswitch("press")
+    if aborted is not None:
+        return aborted
 
     parts = [normalise_key(k) for k in re.split(r"[+\s]+", str(keys or "")) if k.strip()]
     if not parts:
@@ -664,12 +754,20 @@ def press(keys: str, *, presses: int = 1) -> Act:
     presses = max(1, min(50, int(presses or 1)))
     try:
         for _ in range(presses):
+            aborted = _check_killswitch("press")
+            if aborted is not None:
+                return aborted
             if len(parts) == 1:
                 pyautogui.press(parts[0])
             else:
-                pyautogui.hotkey(*parts)
+                _hold_keys(parts)
+                try:
+                    pyautogui.hotkey(*parts)
+                finally:
+                    _unhold_keys(parts)
             time.sleep(AFTER_KEY_S)
     except Exception as e:
+        release_all()
         if type(e).__name__ == "FailSafeException":
             return _fail("press", "aborted by the mouse-corner failsafe")
         return _fail("press", f"the keystroke could not be delivered: {e}")
@@ -725,6 +823,9 @@ def type_text(text: str, *, target: Optional[Target] = None,
     ok, why = available()
     if not ok:
         return _fail("type", why)
+    aborted = _check_killswitch("type")
+    if aborted is not None:
+        return aborted
 
     text = str(text if text is not None else "")
     label, origin = "", ""
@@ -754,13 +855,19 @@ def type_text(text: str, *, target: Optional[Target] = None,
             if cleared.ok:
                 press("delete")
 
+    aborted = _check_killswitch("type")
+    if aborted is not None:
+        return aborted
+
     try:
         how, error = _deliver_text(text)
     except Exception as e:
+        release_all()
         if type(e).__name__ == "FailSafeException":
             return _fail("type", "aborted by the mouse-corner failsafe")
         how, error = "", runtime_log.format_exception(e)
     if error:
+        release_all()
         return _fail("type", f"the text could not be typed: {runtime_log.scrub_log_text(error)}",
                      target=label, origin=origin)
 
@@ -871,6 +978,9 @@ def _type_windows(text: str) -> Optional[str]:
     get_last_error = getattr(ctypes, "get_last_error", lambda: 0)
     last_index = len(normalized) - 1
     for idx, ch in enumerate(normalized):
+        stopped, stop_reason = killswitch.DEFAULT_KILLSWITCH.check()
+        if stopped:
+            return f"aborted by kill switch ({stop_reason or 'stopped'})"
         char_records: list[INPUT] = []
         if ch == "\n" or ch == "\t":
             vk = VK_RETURN if ch == "\n" else VK_TAB
@@ -962,6 +1072,10 @@ def _paste(text: str) -> Optional[str]:
     """Put `text` in the field through the clipboard. None on success, else why not."""
     if not _HAS_PYPERCLIP:
         return "pyperclip is not installed. Run: pip install pyperclip"
+    stopped, stop_reason = killswitch.DEFAULT_KILLSWITCH.check()
+    if stopped:
+        release_all()
+        return f"aborted by kill switch ({stop_reason or 'stopped'})"
     if _self_has_keyboard():
         return SELF_FOCUS
 
@@ -977,9 +1091,21 @@ def _paste(text: str) -> Optional[str]:
         return f"the clipboard could not be written: {runtime_log.format_exception(e)}"
 
     time.sleep(CLIPBOARD_S)
+    paste_keys = (normalise_key("ctrl"), "v")
     try:
-        pyautogui.hotkey(normalise_key("ctrl"), "v")
+        stopped, stop_reason = killswitch.DEFAULT_KILLSWITCH.check()
+        if stopped:
+            release_all()
+            return f"aborted by kill switch ({stop_reason or 'stopped'})"
+        _hold_keys(paste_keys)
+        try:
+            pyautogui.hotkey(*paste_keys)
+        finally:
+            _unhold_keys(paste_keys)
         time.sleep(CLIPBOARD_S * 2)
+    except Exception:
+        release_all()
+        raise
     finally:
         # Restored in a finally block on purpose: a failed paste is no reason
         # to also keep somebody else's text on the user's clipboard. An empty
@@ -1018,6 +1144,9 @@ def focus_app(name: str) -> Act:
     ok, why = available()
     if not ok:
         return _fail("focus_app", why)
+    aborted = _check_killswitch("focus_app")
+    if aborted is not None:
+        return aborted
     try:
         from core import appidentity
         matches = appidentity.running(name)

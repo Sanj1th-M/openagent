@@ -9,7 +9,15 @@ import sys
 import time
 from pathlib import Path
 
-from core import appidentity, outcome, runtime_log, screen_redact, screenact, screenview
+from core import (
+    appidentity,
+    outcome,
+    runtime_log,
+    screen_redact,
+    screen_safety,
+    screenact,
+    screenview,
+)
 from core.lazyimport import LazyModule, installed
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
@@ -788,16 +796,29 @@ def computer_control(
             target, err = _optional_target(params)
             if err:
                 return err
-            return _type(params.get("text", ""), target=target)
+            raw_text = params.get("text", "")
+            text_str = "" if raw_text is None else str(raw_text)
+            return screen_safety.guard_action(
+                action="type",
+                text=text_str,
+                target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _type(raw_text, target=target),
+            )
 
         if action == "smart_type":
             target, err = _optional_target(params)
             if err:
                 return err
-            return _smart_type(
-                params.get("text", ""),
-                clear_first=params.get("clear_first", True),
+            raw_text = params.get("text", "")
+            text_str = "" if raw_text is None else str(raw_text)
+            clear_first = params.get("clear_first", True)
+            return screen_safety.guard_action(
+                action="smart_type",
+                text=text_str,
                 target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _smart_type(raw_text, clear_first=clear_first, target=target),
             )
 
         if action in ("click", "left_click"):
@@ -809,19 +830,34 @@ def computer_control(
             target, err = _resolve_target(params, allow_current=True)
             if err:
                 return err
-            return _act_to_outcome(screenact.click(target, button=button, clicks=clicks))
+            return screen_safety.guard_action(
+                action="click",
+                target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _act_to_outcome(screenact.click(target, button=button, clicks=clicks)),
+            )
 
         if action == "double_click":
             target, err = _resolve_target(params, allow_current=True)
             if err:
                 return err
-            return _act_to_outcome(screenact.double_click(target))
+            return screen_safety.guard_action(
+                action="double_click",
+                target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _act_to_outcome(screenact.double_click(target)),
+            )
 
         if action == "right_click":
             target, err = _resolve_target(params, allow_current=True)
             if err:
                 return err
-            return _act_to_outcome(screenact.right_click(target))
+            return screen_safety.guard_action(
+                action="right_click",
+                target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _act_to_outcome(screenact.right_click(target)),
+            )
 
         if action in ("move", "hover"):
             target, err = _resolve_target(params, allow_current=False)
@@ -844,11 +880,15 @@ def computer_control(
             if err4:
                 return outcome.failed("computer_control.drag", err4)
             assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
-            return _act_to_outcome(
-                screenact.drag(
-                    screenact.Point(x1, y1, origin="user"),
-                    screenact.Point(x2, y2, origin="user"),
-                )
+            return screen_safety.guard_action(
+                action="drag",
+                description=str(params.get("description") or ""),
+                run=lambda: _act_to_outcome(
+                    screenact.drag(
+                        screenact.Point(x1, y1, origin="user"),
+                        screenact.Point(x2, y2, origin="user"),
+                    )
+                ),
             )
 
         if action == "hotkey":
@@ -862,10 +902,20 @@ def computer_control(
                     "computer_control.hotkey",
                     "keys must be a string or list of key names",
                 )
-            return _hotkey(*keys)
+            joined_keys = "+".join(str(k).strip() for k in keys if str(k or "").strip())
+            return screen_safety.guard_action(
+                action="hotkey",
+                keys=joined_keys,
+                run=lambda: _hotkey(*keys),
+            )
 
         if action == "press":
-            return _press(params.get("key", "enter"))
+            raw_key = params.get("key", "enter")
+            return screen_safety.guard_action(
+                action="press",
+                keys=str(raw_key or ""),
+                run=lambda: _press(raw_key),
+            )
 
         if action == "scroll":
             target, err = _optional_target(params)
@@ -887,7 +937,14 @@ def computer_control(
             return _clipboard_get()
 
         if action == "paste":
-            return _clipboard_paste(params.get("text", ""))
+            raw_text = params.get("text", "")
+            text_str = "" if raw_text is None else str(raw_text)
+            return screen_safety.guard_action(
+                action="paste",
+                text=text_str,
+                description=str(params.get("description") or ""),
+                run=lambda: _clipboard_paste(raw_text),
+            )
 
         if action == "screenshot":
             return _screenshot(params.get("path"))
@@ -925,7 +982,12 @@ def computer_control(
                     f"element not found on screen: '{desc}'",
                     description=desc,
                 )
-            return _act_to_outcome(screenact.click(target))
+            return screen_safety.guard_action(
+                action="screen_click",
+                target=target,
+                description=desc,
+                run=lambda: _act_to_outcome(screenact.click(target)),
+            )
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -937,7 +999,12 @@ def computer_control(
             target, err = _optional_target(params)
             if err:
                 return err
-            return _clear_field(target=target)
+            return screen_safety.guard_action(
+                action="clear_field",
+                target=target,
+                description=str(params.get("description") or ""),
+                run=lambda: _clear_field(target=target),
+            )
 
         if action == "focus_window":
             return _focus_window(params.get("title", ""))
