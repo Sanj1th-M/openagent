@@ -259,7 +259,11 @@ def _check_mouse_failsafe(action: str) -> Optional[Act]:
         release_all()
         if type(exc).__name__ == "FailSafeException":
             return _fail(action, "aborted by the mouse-corner failsafe")
-        return _fail(action, f"could not verify the mouse-corner failsafe: {runtime_log.format_exception(exc)}")
+        return _fail(
+            action,
+            "could not verify the mouse-corner failsafe: "
+            f"{runtime_log.format_exception(exc)}",
+        )
     return None
 
 
@@ -454,7 +458,8 @@ def _uia_set_value(target: Element, text: str) -> tuple[Optional[str], Optional[
     """Attempt direct UIA `ValuePattern.SetValue` with readback verification.
 
     Returns `('uia:value', None)` when `SetValue` succeeded and readback matched.
-    Returns `(None, 'type_not_delivered')` when readback did not match.
+    Returns `(None, 'type_not_delivered')` only when readback confirms no change.
+    Returns `(None, 'delivery_uncertain')` when an attempted write cannot be verified.
     Returns `(None, reason)` when unavailable, read-only, or protected.
     Never touches `protected` / `CurrentIsPassword` fields.
     """
@@ -1195,7 +1200,8 @@ def type_text(
             if uia_err == "delivery_uncertain":
                 return _fail(
                     "type",
-                    "UIA text delivery could not be verified; refusing to retry to avoid duplicate text",
+                    "UIA text delivery could not be verified; refusing to retry "
+                    "to avoid duplicate text",
                     target=label,
                     origin="uia",
                 )
