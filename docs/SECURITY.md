@@ -60,6 +60,11 @@ A common failure mode in GUI automation agents is closing their own host process
 - `core/appidentity.py:own_pids()` enumerates the assistant process ID, child processes, and parent terminal/launcher processes.
 - Any tool call attempting to terminate an ancestor or own PID is marked `is_self` and rejected immediately.
 
+### B2. Computer-Control Kill Switch & Action Safety (`core/killswitch.py`, `core/screen_safety.py`)
+- `core/killswitch.py` provides a thread-safe `KillSwitch` (double-Escape within `1.0` s or explicit `trigger()`), a single-agent advisory `DesktopLock` (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX), and optional listen-only Windows `WH_KEYBOARD_LL` / `WH_MOUSE_LL` hooks that ignore synthetic input tagged with `core.screenact.OUR_TAG` and run strictly in-memory without blocking, disk I/O, or logging.
+- `core/screenact.py` checks `DEFAULT_KILLSWITCH.check()` before actions and between characters in `_type_windows()`, and calls `release_all()` on aborts/errors so held keys or mouse buttons are never left stuck down.
+- `core/screen_safety.py` enforces an ordered policy before mutating `actions/computer_control.py` calls: (1) hard deny dangerous shell/PowerShell/piped-exec/recursive-delete commands, (2) always confirm delete/quit/close and send shortcuts, newline text, and protected targets, (3) fast-path plain single-line typing into ordinary enabled named non-password `ROLE_EDIT` fields, (4) `Cf`-stripped risky-word name floor across target, ancestor, dialog, and window labels routed through `core/confirm.py` (ignoring model-supplied `confirmed=yes`), and (5) optional `core.gemini` `FAST` risk review on ambiguous contexts using redacted metadata only (defaulting conservatively to confirmation on failure).
+
 ### C. Prompt Injection & Untrusted Data Fencing
 When processing external web content, search summaries, or third-party files:
 - External content is wrapped in strict delineation markers:
