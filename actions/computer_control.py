@@ -436,8 +436,10 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
                 f"{', '.join(tied[:4])} - which one should be closed?",
                 app=app_name, candidates=len(tied),
             )
-        print(f"[ComputerControl] close_app: '{app_name}' -> {target_name} "
-              f"(also matched: {', '.join(n for n, _ in ranked[1:5])})")
+        print(
+            f"[ComputerControl] close_app -> {target_name} "
+            f"(also matched: {', '.join(n for n, _ in ranked[1:5])})"
+        )
 
     closed, still_open, reason = 0, 0, ""
     for match in group:

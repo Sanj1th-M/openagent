@@ -128,6 +128,28 @@ def test_focus_window_empty_and_failure(monkeypatch: pytest.MonkeyPatch) -> None
     assert "not running" in fail_res
 
 
+def test_close_app_does_not_log_raw_query_text(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_query = "CloseAppSecretValue-98765"
+    matches = [
+        SimpleNamespace(label="Discord", score=100, is_self=False),
+        SimpleNamespace(label="DiscordCanary", score=60, is_self=False),
+    ]
+    monkeypatch.setattr(computer_control.appidentity, "_PSUTIL", True)
+    monkeypatch.setattr(computer_control.appidentity, "running", lambda *_a, **_kw: matches)
+    monkeypatch.setattr(computer_control.appidentity, "request_close", lambda _m: (True, ""))
+
+    res = computer_control.computer_control({"action": "close_app", "text": secret_query})
+    captured = capsys.readouterr().out
+    assert "status=done" in res
+    assert "-> Discord" in captured
+    assert "DiscordCanary" in captured
+    assert secret_query not in captured
+    assert "98765" not in captured
+
+
 # ---------------------------------------------------------------------------
 # 2. Log & return-string scrubbing + Luhn detection
 # ---------------------------------------------------------------------------
