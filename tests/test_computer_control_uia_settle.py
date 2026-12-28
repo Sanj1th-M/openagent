@@ -459,11 +459,12 @@ def test_uia_uncertain_write_is_not_replayed_and_append_mode_uses_input(
     _patch_screenact_env(monkeypatch)
     _install_fake_uia(monkeypatch)
     delivered: list[str] = []
-    monkeypatch.setattr(
-        screenact,
-        "_deliver_text",
-        lambda value: (delivered.append(value) or "unicode input", ""),
-    )
+
+    def _record_delivery(value: str) -> tuple[str, str]:
+        delivered.append(value)
+        return "unicode input", ""
+
+    monkeypatch.setattr(screenact, "_deliver_text", _record_delivery)
 
     class _UncertainValuePattern:
         CurrentIsReadOnly = False
