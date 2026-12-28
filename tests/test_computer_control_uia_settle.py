@@ -271,6 +271,8 @@ def test_uia_click_patterns_invoke_toggle_select_and_com_fallback(
     def _raw_for(pid_map: dict[int, Any], is_pw: bool = False) -> Any:
         return SimpleNamespace(
             CurrentIsPassword=is_pw,
+            CurrentHasKeyboardFocus=True,
+            SetFocus=lambda: None,
             GetCurrentPattern=lambda pid: pid_map.get(pid),
         )
 
@@ -321,11 +323,47 @@ def test_uia_click_patterns_invoke_toggle_select_and_com_fallback(
     broken = _make_element(
         role=screenview.ROLE_BUTTON,
         name="Retry",
-        handle=SimpleNamespace(CurrentIsPassword=False, GetCurrentPattern=_raise_com),
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            CurrentHasKeyboardFocus=True,
+            SetFocus=lambda: None,
+            GetCurrentPattern=_raise_com,
+        ),
     )
     act_fb = screenact.click(broken)
     assert act_fb.ok is True and act_fb.origin == "element"
     assert any(c[0] == "click" for c in calls)
+
+
+def test_uia_click_falls_back_when_keyboard_focus_cannot_be_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _patch_screenact_env(monkeypatch)
+    _install_fake_uia(monkeypatch)
+    invoked: list[str] = []
+
+    class _Pattern:
+        def QueryInterface(self, _iface: Any) -> Any:
+            return self
+
+        def Invoke(self) -> None:
+            invoked.append("invoke")
+
+    target = _make_element(
+        role=screenview.ROLE_BUTTON,
+        name="Submit",
+        handle=SimpleNamespace(
+            CurrentIsPassword=False,
+            CurrentHasKeyboardFocus=False,
+            SetFocus=lambda: None,
+            GetCurrentPattern=lambda _pid: _Pattern(),
+        ),
+    )
+    result = screenact.click(target)
+    assert result.ok is True
+    assert result.origin == "element"
+    assert invoked == []
+    assert any(call[0] == "click" for call in calls)
 
 
 def test_uia_value_set_readback_verify_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
