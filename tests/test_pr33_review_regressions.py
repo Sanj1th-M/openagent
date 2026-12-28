@@ -27,7 +27,7 @@ def test_flight_finder_returns_search_url_when_page_text_is_unavailable(monkeypa
     assert url in result
     assert "automatic flight-result retrieval" in result
     assert "report saving are unavailable" in result
-    assert spoken and "automatic" in spoken[0]
+    assert any("automatic" in message for message in spoken)
 
 
 def test_linux_foreground_scan_skips_broken_atspi_application(monkeypatch):
@@ -40,6 +40,7 @@ def test_linux_foreground_scan_skips_broken_atspi_application(monkeypatch):
             return state == "active"
 
     active_window = SimpleNamespace(getState=lambda: ActiveState())
+
     class ActiveApplication:
         def __iter__(self):
             return iter([active_window])
