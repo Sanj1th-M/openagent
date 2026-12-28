@@ -251,6 +251,17 @@ def _check_killswitch(action: str) -> Optional[Act]:
         return _fail(action, f"aborted by kill switch ({reason or 'stopped'})")
     return None
 
+def _check_mouse_failsafe(action: str) -> Optional[Act]:
+    """Honor PyAutoGUI's emergency mouse-corner stop before non-pointer input."""
+    try:
+        pyautogui.failSafeCheck()
+    except Exception as exc:
+        release_all()
+        if type(exc).__name__ == "FailSafeException":
+            return _fail(action, "aborted by the mouse-corner failsafe")
+        return _fail(action, f"could not verify the mouse-corner failsafe: {runtime_log.format_exception(exc)}")
+    return None
+
 
 def verify_target(
     target: Element,
@@ -457,16 +468,33 @@ def _uia_set_value(target: Element, text: str) -> tuple[Optional[str], Optional[
         value_pat = pattern.QueryInterface(iface)
         if bool(getattr(value_pat, "CurrentIsReadOnly", False)):
             return None, "read_only"
-        value_pat.SetValue(text)
-        readback = value_pat.CurrentValue
-        if isinstance(readback, str):
-            norm_got = readback.replace("\r\n", "\n").replace("\r", "\n")
-            norm_want = text.replace("\r\n", "\n").replace("\r", "\n")
-            if norm_got == norm_want:
-                return "uia:value", None
-        return None, "type_not_delivered"
     except Exception:
-        return None, "com_error"
+        return None, "unavailable"
+
+    # Focus must be established before the write so later keyboard actions
+    # cannot be delivered to whichever control previously had focus.
+    try:
+        raw.SetFocus()
+    except Exception:
+        return None, "focus_failed"
+
+    # Once SetValue is attempted, an exception or unverifiable readback is
+    # ambiguous: the application may already have accepted all or part of it.
+    # Never replay the text through the fallback input path in that state.
+    try:
+        value_pat.SetValue(text)
+    except Exception:
+        return None, "delivery_uncertain"
+    try:
+        readback = value_pat.CurrentValue
+    except Exception:
+        return None, "delivery_uncertain"
+    if isinstance(readback, str):
+        norm_got = readback.replace("\r\n", "\n").replace("\r", "\n")
+        norm_want = text.replace("\r\n", "\n").replace("\r", "\n")
+        if norm_got == norm_want:
+            return "uia:value", None
+    return None, "delivery_uncertain"
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +758,9 @@ def click(
         if aborted is not None:
             return aborted
         if not _lands_on_self(point.x, point.y):
+            aborted = _check_mouse_failsafe(action)
+            if aborted is not None:
+                return aborted
             uia_method = _uia_click(target)
             if uia_method is not None:
                 return Act(
@@ -1107,15 +1138,18 @@ def type_text(
             return stale
         label, origin = point.label, point.origin
 
-        # Try direct UIA ValuePattern.SetValue on plain non-password Element fields
-        # when replacing contents (`clear_first=True` or empty field).
+        # UIA SetValue replaces the entire field, so use it only when the
+        # caller explicitly requested replacement with clear_first=True.
         if (
             isinstance(target, Element)
             and not target.protected
             and target.role in (screenview.ROLE_EDIT, screenview.ROLE_COMBOBOX)
-            and (clear_first or not target.value)
+            and clear_first
         ):
             aborted = _check_killswitch("type")
+            if aborted is not None:
+                return aborted
+            aborted = _check_mouse_failsafe("type")
             if aborted is not None:
                 return aborted
             uia_method, uia_err = _uia_set_value(target, text)
@@ -1128,10 +1162,12 @@ def type_text(
                     warnings=warnings,
                     detail=f"{runtime_log.describe_redacted_text(text)} ({uia_method})",
                 )
-            if uia_err == "type_not_delivered":
-                warnings.append(
-                    "type_not_delivered: UIA ValuePattern readback did not match; "
-                    "fell back to input delivery"
+            if uia_err == "delivery_uncertain":
+                return _fail(
+                    "type",
+                    "UIA text delivery could not be verified; refusing to retry to avoid duplicate text",
+                    target=label,
+                    origin="uia",
                 )
 
         clicked = click(target, allow_uia=False)
