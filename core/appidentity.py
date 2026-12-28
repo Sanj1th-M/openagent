@@ -1124,12 +1124,19 @@ def foreground_pid() -> int:
             import pyatspi
 
             desktop = pyatspi.Registry.getDesktop(0)
-            for app in desktop:
+        except Exception:
+            desktop = []
+
+        # One broken application must not hide the active window in a later
+        # application. AT-SPI objects can fail independently while desktops
+        # are changing or an application is shutting down.
+        for app in desktop:
+            try:
                 for window in app:
                     if window.getState().contains(pyatspi.STATE_ACTIVE):
                         return int(app.get_process_id() or 0)
-        except Exception:
-            pass
+            except Exception:
+                continue
     except Exception:
         return 0
     return 0
