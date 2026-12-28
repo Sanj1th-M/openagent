@@ -381,6 +381,15 @@ def _uia_click(target: Element) -> Optional[str]:
     if uia is None:
         return None
 
+    # A direct UIA click must also establish the keyboard recipient. This is
+    # required by callers such as clear_field, which send follow-up hotkeys.
+    try:
+        raw.SetFocus()
+        if not bool(raw.CurrentHasKeyboardFocus):
+            return None
+    except Exception:
+        return None
+
     if target.role == screenview.ROLE_CHECKBOX:
         order = (
             ("uia:toggle", _UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle"),
@@ -430,6 +439,11 @@ def _uia_click(target: Element) -> Optional[str]:
                 continue
             typed = pattern.QueryInterface(iface)
             getattr(typed, method_name)()
+            try:
+                if not bool(raw.CurrentHasKeyboardFocus):
+                    return "uia:focus_lost"
+            except Exception:
+                return "uia:focus_lost"
             return label
         except Exception:
             continue
@@ -770,6 +784,14 @@ def click(
             if aborted is not None:
                 return aborted
             uia_method = _uia_click(target)
+            if uia_method == "uia:focus_lost":
+                return _fail(
+                    action,
+                    "UIA action completed but target keyboard focus could not be verified",
+                    target=point.label,
+                    origin="uia",
+                    point=(point.x, point.y),
+                )
             if uia_method is not None:
                 return Act(
                     ok=True,
