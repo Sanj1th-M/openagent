@@ -553,6 +553,7 @@ def test_uia_direct_actions_honor_mouse_corner_failsafe_and_focus_before_write(
     assert invoked == []
 
     focus_calls: list[str] = []
+
     class _ValuePattern:
         CurrentIsReadOnly = False
         CurrentValue = "done"
