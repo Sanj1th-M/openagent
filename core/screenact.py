@@ -478,9 +478,15 @@ def _uia_set_value(target: Element, text: str) -> tuple[Optional[str], Optional[
     except Exception:
         return None, "focus_failed"
 
-    # Once SetValue is attempted, an exception or unverifiable readback is
-    # ambiguous: the application may already have accepted all or part of it.
-    # Never replay the text through the fallback input path in that state.
+    try:
+        before_value = value_pat.CurrentValue
+    except Exception:
+        return None, "unavailable"
+    if not isinstance(before_value, str):
+        return None, "unavailable"
+
+    # Once SetValue is attempted, an exception is ambiguous: the application
+    # may already have accepted all or part of the text.
     try:
         value_pat.SetValue(text)
     except Exception:
@@ -489,11 +495,13 @@ def _uia_set_value(target: Element, text: str) -> tuple[Optional[str], Optional[
         readback = value_pat.CurrentValue
     except Exception:
         return None, "delivery_uncertain"
+    norm_want = text.replace("\r\n", "\n").replace("\r", "\n")
     if isinstance(readback, str):
         norm_got = readback.replace("\r\n", "\n").replace("\r", "\n")
-        norm_want = text.replace("\r\n", "\n").replace("\r", "\n")
         if norm_got == norm_want:
             return "uia:value", None
+        if readback == before_value:
+            return None, "type_not_delivered"
     return None, "delivery_uncertain"
 
 
@@ -1168,6 +1176,11 @@ def type_text(
                     "UIA text delivery could not be verified; refusing to retry to avoid duplicate text",
                     target=label,
                     origin="uia",
+                )
+            if uia_err == "type_not_delivered":
+                warnings.append(
+                    "type_not_delivered: UIA readback confirmed no change; "
+                    "fell back to input delivery"
                 )
 
         clicked = click(target, allow_uia=False)
