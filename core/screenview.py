@@ -368,6 +368,10 @@ class Element:
     # one of these" is a rule that has to hold in all of them. core/screenact.py
     # refuses to type into a protected element even when told to.
     protected: bool = False
+    # Optional live platform handle (e.g. raw UIA COM element) used exclusively
+    # by core/screenact.py for direct pattern actuation. Excluded from repr,
+    # equality, and to_dict() serialization; ALWAYS None on protected elements.
+    _handle: Any = field(default=None, repr=False, compare=False)
 
     @property
     def center(self) -> tuple[int, int]:
@@ -1163,6 +1167,7 @@ def _element_from_uia(
         enabled=enabled, focused=False,
         scrollable=role in (ROLE_LIST, ROLE_TABLE, ROLE_TREE, ROLE_GROUP),
         depth=depth, protected=protected,
+        _handle=None if protected else getattr(info, "element", None),
     )
 
 
@@ -1933,6 +1938,53 @@ def window_pid_at(x: int, y: int) -> int:
         return 0
 
 
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
+
+def _window_rect_windows(hwnd: Any, user32: Any = None) -> Optional[tuple[int, int, int, int]]:
+    """Return `(left, top, right, bottom)` preferring DWM extended frame bounds.
+
+    `GetWindowRect` includes invisible Windows resize shadows (~7 px on each
+    side), distorting bounds and multi-monitor placement. Falls back cleanly
+    to `GetWindowRect` if `dwmapi` is unavailable or fails.
+    """
+    if _OS != "windows" or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handle = wintypes.HWND(int(hwnd))
+        rect = wintypes.RECT()
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi")
+            dwmapi.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+            hr = dwmapi.DwmGetWindowAttribute(
+                handle,
+                wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
+                ctypes.byref(rect),
+                ctypes.sizeof(rect),
+            )
+            if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+                return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        except Exception:
+            pass
+
+        api = user32 if user32 is not None else ctypes.WinDLL("user32")
+        if api.GetWindowRect(handle, ctypes.byref(rect)):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+    return None
+
+
 def own_window_rects() -> list[tuple[int, int, int, int]]:
     """Where the assistant's own windows are, in mouse coordinates.
 
@@ -1960,11 +2012,12 @@ def own_window_rects() -> list[tuple[int, int, int, int]]:
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                     if int(pid.value) != me:
                         return True
-                    rect = wintypes.RECT()
-                    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                        w, h = rect.right - rect.left, rect.bottom - rect.top
+                    bounds = _window_rect_windows(hwnd, user32=user32)
+                    if bounds is not None:
+                        left, top, right, bottom = bounds
+                        w, h = right - left, bottom - top
                         if w > 0 and h > 0:
-                            found.append((int(rect.left * scale), int(rect.top * scale),
+                            found.append((int(left * scale), int(top * scale),
                                           int(w * scale), int(h * scale)))
                 except Exception:
                     pass
@@ -2002,15 +2055,17 @@ def _foreground_rect(handle: Any, pid: int, scale: float) -> tuple[int, int, int
     """The foreground window's rectangle, in mouse coordinates. Never raises."""
     try:
         if _OS == "windows" and handle:
-            import ctypes
-            from ctypes import wintypes
-            rect = wintypes.RECT()
-            if ctypes.WinDLL("user32").GetWindowRect(wintypes.HWND(int(handle)),
-                                                     ctypes.byref(rect)):
-                w, h = rect.right - rect.left, rect.bottom - rect.top
+            bounds = _window_rect_windows(handle)
+            if bounds is not None:
+                left, top, right, bottom = bounds
+                w, h = right - left, bottom - top
                 if w > 0 and h > 0:
-                    return (int(round(rect.left * scale)), int(round(rect.top * scale)),
-                            int(round(w * scale)), int(round(h * scale)))
+                    return (
+                        int(round(left * scale)),
+                        int(round(top * scale)),
+                        int(round(w * scale)),
+                        int(round(h * scale)),
+                    )
         elif _OS == "mac" and pid:
             for owner, rect in _quartz_windows():
                 if owner == pid:
@@ -2228,9 +2283,158 @@ def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True) -> View:
     return view
 
 
-def wait_stable(*, timeout_s: float = 6.0, quiet_s: float = 0.35,
-                poll_s: float = 0.12, budget_s: float = SCAN_BUDGET_S,
-                stop: Optional[threading.Event] = None) -> View:
+@dataclass(frozen=True)
+class GateResult:
+    """Outcome of one `ChangeGate.update()` comparison."""
+
+    changed: bool
+    bbox: Optional[tuple[int, int, int, int]] = None  # (left, top, right, bottom)
+    reason: str = "unchanged"  # initial | resized | changed | heartbeat | unchanged
+    changed_cells: int = 0
+
+
+class ChangeGate:
+    """Pure-Pillow cell-level visual change gate with caret-blink filtering.
+
+    Partitions grayscale frames into `cols x rows` cells, tracks the union
+    bounding box of cells with meaningful pixel deltas, ignores tiny
+    caret-blink-sized changes (below `min_cells` or `min_changed_pixels`), and
+    emits a heartbeat on static screens after `heartbeat_s` seconds.
+    """
+
+    def __init__(
+        self,
+        *,
+        cols: int = 16,
+        rows: int = 12,
+        pixel_delta: int = 12,
+        cell_fraction: float = 0.04,
+        min_cells: int = 1,
+        min_changed_pixels: int = 64,
+        heartbeat_s: float = 2.0,
+    ) -> None:
+        self.cols = max(1, int(cols))
+        self.rows = max(1, int(rows))
+        self.pixel_delta = max(1, min(255, int(pixel_delta)))
+        self.cell_fraction = max(0.0, min(1.0, float(cell_fraction)))
+        self.min_cells = max(1, int(min_cells))
+        self.min_changed_pixels = max(1, int(min_changed_pixels))
+        self.heartbeat_s = max(0.0, float(heartbeat_s))
+        self._prev: Any = None
+        self._last_emit_t: Optional[float] = None
+
+    def reset(self) -> None:
+        self._prev = None
+        self._last_emit_t = None
+
+    def update(self, image: Any, *, now: Optional[float] = None) -> GateResult:
+        """Compare `image` (PIL Image) against the last emitted baseline."""
+        from PIL import ImageChops
+
+        ts = time.monotonic() if now is None else float(now)
+        gray = image.convert("L")
+        width, height = gray.size
+        if width <= 0 or height <= 0:
+            return GateResult(changed=False, reason="unchanged")
+
+        if self._prev is None:
+            self._prev = gray
+            self._last_emit_t = ts
+            return GateResult(
+                changed=True,
+                bbox=(0, 0, width, height),
+                reason="initial",
+                changed_cells=self.cols * self.rows,
+            )
+
+        if self._prev.size != gray.size:
+            self._prev = gray
+            self._last_emit_t = ts
+            return GateResult(
+                changed=True,
+                bbox=(0, 0, width, height),
+                reason="resized",
+                changed_cells=self.cols * self.rows,
+            )
+
+        diff = ImageChops.difference(self._prev, gray)
+        changed_cells = 0
+        total_changed_px = 0
+        min_x, min_y = width, height
+        max_x, max_y = 0, 0
+
+        for row in range(self.rows):
+            y1 = (row * height) // self.rows
+            y2 = ((row + 1) * height) // self.rows
+            if y2 <= y1:
+                continue
+            for col in range(self.cols):
+                x1 = (col * width) // self.cols
+                x2 = ((col + 1) * width) // self.cols
+                if x2 <= x1:
+                    continue
+                cell = diff.crop((x1, y1, x2, y2))
+                cell_px = (x2 - x1) * (y2 - y1)
+                hist = cell.histogram()
+                hot = sum(hist[self.pixel_delta :])
+                if hot > 0 and (hot / float(cell_px)) >= self.cell_fraction:
+                    changed_cells += 1
+                    total_changed_px += hot
+                    min_x = min(min_x, x1)
+                    min_y = min(min_y, y1)
+                    max_x = max(max_x, x2)
+                    max_y = max(max_y, y2)
+
+        if changed_cells >= self.min_cells and total_changed_px >= self.min_changed_pixels:
+            self._prev = gray
+            self._last_emit_t = ts
+            return GateResult(
+                changed=True,
+                bbox=(min_x, min_y, max_x, max_y),
+                reason="changed",
+                changed_cells=changed_cells,
+            )
+
+        if (
+            self.heartbeat_s > 0
+            and self._last_emit_t is not None
+            and (ts - self._last_emit_t) >= self.heartbeat_s
+        ):
+            self._last_emit_t = ts
+            return GateResult(
+                changed=True,
+                bbox=None,
+                reason="heartbeat",
+                changed_cells=changed_cells,
+            )
+
+        return GateResult(
+            changed=False,
+            bbox=None,
+            reason="unchanged",
+            changed_cells=changed_cells,
+        )
+
+
+def _killswitch_stopped() -> bool:
+    try:
+        from core import killswitch
+
+        return bool(killswitch.DEFAULT_KILLSWITCH.stopped)
+    except Exception:
+        return False
+
+
+def wait_stable(
+    *,
+    timeout_s: float = 6.0,
+    quiet_s: float = 0.35,
+    poll_s: float = 0.12,
+    budget_s: float = SCAN_BUDGET_S,
+    stop: Optional[threading.Event] = None,
+    gate: Optional[ChangeGate] = None,
+    capture_fn: Optional[Callable[[], Any]] = None,
+) -> View:
     """Wait until the screen stops moving, then return what it settled on.
 
     THIS REPLACES SLEEPING FOR A FIXED TIME, WHICH IS ALWAYS WRONG TWICE
@@ -2240,39 +2444,57 @@ def wait_stable(*, timeout_s: float = 6.0, quiet_s: float = 0.35,
         acts on a screen that has since changed, which is the misclick this
         whole design exists to prevent.
 
-    A screen is settled when the same digest is read for `quiet_s`. If it never
-    settles — a video is playing, a spinner is turning — the last reading is
-    returned anyway when `timeout_s` runs out, because refusing to act on a
-    page with an animation on it would refuse to act on most of the web.
+    A screen is settled when the same digest is read for `quiet_s`. If a
+    `ChangeGate` is supplied (optionally with `capture_fn`), pixel-level
+    settling ignores tiny caret-blink-sized changes and treats unchanged frames
+    as quiet (stopping immediately when `stop` or `DEFAULT_KILLSWITCH` is set).
+    If it never settles — a video is playing, a spinner is turning — the last
+    reading is returned anyway when `timeout_s` runs out.
     """
     deadline = time.monotonic() + max(0.2, timeout_s)
     last = look(budget_s=budget_s)
     stable_since = time.monotonic()
+    if gate is not None and capture_fn is not None:
+        try:
+            gate.update(capture_fn(), now=stable_since)
+        except Exception:
+            pass
 
     while time.monotonic() < deadline:
-        if stop is not None and stop.is_set():
+        if (stop is not None and stop.is_set()) or _killswitch_stopped():
             return last
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         # NEVER POLL FASTER THAN THE SCAN ITSELF TAKES
-        #
-        # A fixed 120 ms gap is fine when a look costs 20 ms and ruinous when it
-        # costs 900: the gap between scans stays constant while the scans grow,
-        # so the machine ends up spending nearly all of its time reading the
-        # screen. Waiting at least as long as the last look took caps that at
-        # roughly half, which is the difference between a busy application and a
-        # stiff one — and it adapts by itself to a heavy window without anybody
-        # tuning a constant per application.
         gap = max(poll_s, last.scan_ms / 1000.0)
-        time.sleep(min(gap, max(0.01, remaining)))
+        wait_s = min(gap, max(0.01, remaining))
+        if stop is not None:
+            if stop.wait(wait_s):
+                return last
+        else:
+            time.sleep(wait_s)
+        if _killswitch_stopped():
+            return last
 
         current = look(budget_s=budget_s)
-        if current.stable_digest and current.stable_digest == last.stable_digest:
-            if time.monotonic() - stable_since >= quiet_s:
+        now = time.monotonic()
+        if gate is not None and capture_fn is not None:
+            try:
+                res = gate.update(capture_fn(), now=now)
+                is_quiet = (not res.changed) or (res.reason == "heartbeat")
+            except Exception:
+                is_quiet = bool(
+                    current.stable_digest and current.stable_digest == last.stable_digest
+                )
+        else:
+            is_quiet = bool(current.stable_digest and current.stable_digest == last.stable_digest)
+
+        if is_quiet:
+            if now - stable_since >= quiet_s:
                 return current
         else:
-            stable_since = time.monotonic()
+            stable_since = now
         last = current
 
     return last
