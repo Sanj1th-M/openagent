@@ -2,20 +2,14 @@
 import io
 import json
 import platform
+import random
 import re
 import string
-import subprocess
 import sys
-
-if platform.system() == "Windows":
-    _WIN_HIDE: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
-else:
-    _WIN_HIDE: dict = {}
-import random
 import time
 from pathlib import Path
 
-from core import appidentity, outcome, screenact, screenview
+from core import appidentity, outcome, runtime_log, screen_redact, screenact, screenview
 from core.lazyimport import LazyModule, installed
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
@@ -173,28 +167,38 @@ def _user_profile() -> dict:
         pass
     return {}
 
-def _type(text: str, interval: float = 0.03) -> str:
-    _require_pyautogui()
-    time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
-    return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+def _optional_target(params: dict) -> tuple[screenact.Target | None, str | None]:
+    """Resolve an optional target from x/y/description params."""
+    if (
+        params.get("x") is not None
+        or params.get("y") is not None
+        or str(params.get("description") or "").strip()
+    ):
+        return _resolve_target(params, allow_current=False)
+    return None, None
 
 
-def _smart_type(text: str, clear_first: bool = True) -> str:
-    _require_pyautogui()
-    if clear_first:
-        _clear_field()
-        time.sleep(0.1)
+def _type(
+    text: str,
+    interval: float = 0.03,
+    *,
+    target: screenact.Target | None = None,
+) -> str:
+    del interval  # Pacing is controlled by core.screenact Unicode typing.
+    raw = "" if text is None else str(text)
+    return _act_to_outcome(screenact.type_text(raw, target=target))
 
-    if len(text) > 20 and _require_pyperclip():
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
 
-    pyautogui.typewrite(text, interval=0.04)
-    return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+def _smart_type(
+    text: str,
+    clear_first: bool = True,
+    *,
+    target: screenact.Target | None = None,
+) -> str:
+    raw = "" if text is None else str(text)
+    return _act_to_outcome(
+        screenact.type_text(raw, target=target, clear_first=bool(clear_first))
+    )
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
@@ -207,15 +211,12 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
 
 
 def _hotkey(*keys) -> str:
-    _require_pyautogui()
-    pyautogui.hotkey(*keys)
-    return f"Hotkey: {'+'.join(keys)}"
+    parts = [str(k).strip() for k in keys if str(k or "").strip()]
+    return _act_to_outcome(screenact.press("+".join(parts)))
 
 
 def _press(key: str) -> str:
-    _require_pyautogui()
-    pyautogui.press(key)
-    return f"Pressed: {key}"
+    return _act_to_outcome(screenact.press(str(key or "")))
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
@@ -252,86 +253,96 @@ def _clipboard_get() -> str:
 
 
 def _clipboard_paste(text: str) -> str:
-    if _require_pyperclip():
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        _require_pyautogui()
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Pasted: {text[:60]}{'…' if len(text) > 60 else ''}"
-    return "pyperclip not available"
+    raw = "" if text is None else str(text)
+    ok, why = screenact.available()
+    if not ok:
+        return outcome.failed("computer_control.paste", why)
+    if screenact._self_has_keyboard():
+        return outcome.failed("computer_control.paste", screenact.SELF_FOCUS)
+    if not raw:
+        return _act_to_outcome(
+            screenact.Act(
+                ok=True,
+                action="paste",
+                detail=runtime_log.describe_redacted_text(""),
+            )
+        )
+    try:
+        err = screenact._paste(raw)
+    except Exception as exc:
+        if type(exc).__name__ == "FailSafeException":
+            return outcome.failed("computer_control.paste", "aborted by the mouse-corner failsafe")
+        return outcome.failed("computer_control.paste", runtime_log.format_exception(exc))
+    if err:
+        return outcome.failed("computer_control.paste", runtime_log.scrub_log_text(err))
+    return _act_to_outcome(
+        screenact.Act(
+            ok=True,
+            action="paste",
+            detail=f"{runtime_log.describe_redacted_text(raw)} (clipboard)",
+        )
+    )
 
 
 def _screenshot(save_path: str | None = None) -> str:
-    _require_pyautogui()
     path = _safe_screenshot_path(save_path)
-    img  = pyautogui.screenshot()
+    try:
+        img, monitor, px_per_unit = screenview.capture()
+    except Exception:
+        _require_pyautogui()
+        lw, lh = pyautogui.size()
+        img = pyautogui.screenshot()
+        monitor = {"left": 0, "top": 0, "width": int(lw), "height": int(lh)}
+        px_per_unit = (img.width / float(lw)) if lw else 1.0
+    img = screen_redact.redact_image(img, monitor=monitor, px_per_unit=px_per_unit)
     img.save(str(path))
     return f"Screenshot saved: {path}"
 
 
-def _clear_field() -> str:
-    _require_pyautogui()
-    select_key = "command" if _get_os() == "mac" else "ctrl"
-    pyautogui.hotkey(select_key, "a")
-    time.sleep(0.1)
-    pyautogui.press("delete")
-    return "Field cleared"
+def _clear_field(target: screenact.Target | None = None) -> str:
+    ok, why = screenact.available()
+    if not ok:
+        return outcome.failed("computer_control.clear_field", why)
+
+    label, origin = "", ""
+    if target is not None:
+        point, refusal = screenact._resolve(target, "clear_field", for_typing=True)
+        if refusal is not None:
+            return _act_to_outcome(refusal)
+        assert point is not None
+        label, origin = point.label, point.origin
+        clicked = screenact.click(target)
+        if not clicked.ok:
+            return _act_to_outcome(clicked)
+        time.sleep(screenact.HOVER_S)
+    elif screenact._self_has_keyboard():
+        return outcome.failed("computer_control.clear_field", screenact.SELF_FOCUS)
+
+    cleared = screenact.press("ctrl+a")
+    if not cleared.ok:
+        return _act_to_outcome(cleared)
+    deleted = screenact.press("delete")
+    if not deleted.ok:
+        return _act_to_outcome(deleted)
+    return _act_to_outcome(
+        screenact.Act(
+            ok=True,
+            action="clear_field",
+            target=label,
+            origin=origin,
+            detail="ctrl+a, delete",
+        )
+    )
+
 
 def _focus_window(title: str) -> str:
-    os_name = _get_os()
-
-    if os_name == "windows":
-        try:
-            script = f'(New-Object -ComObject WScript.Shell).AppActivate("{title}")'
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=5, **_WIN_HIDE,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (Windows) failed: {e}"
-
-    if os_name == "mac":
-        script = (
-            f'tell application "System Events" to '
-            f'set frontmost of (first process whose name contains "{title}") to true'
+    target = str(title or "").strip()
+    if not target:
+        return outcome.failed(
+            "computer_control.focus_window",
+            "no window title or app name was given",
         )
-        try:
-            subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (macOS) failed: {e}"
-
-    if os_name == "linux":
-        try:
-            result = subprocess.run(
-                ["wmctrl", "-a", title],
-                capture_output=True, timeout=5,
-            )
-            if result.returncode == 0:
-                time.sleep(0.3)
-                return f"Focused window: {title}"
-        except FileNotFoundError:
-            pass
-        try:
-            result = subprocess.run(
-                ["xdotool", "search", "--name", title, "windowactivate"],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except FileNotFoundError:
-            return "focus_window (Linux) requires wmctrl or xdotool"
-        except Exception as e:
-            return f"focus_window (Linux) failed: {e}"
-
-    return f"focus_window: unknown OS '{os_name}'"
+    return _act_to_outcome(screenact.focus_app(target))
 
 def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     """Close the application the user named — that one, and never this one.
@@ -425,8 +436,10 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
                 f"{', '.join(tied[:4])} - which one should be closed?",
                 app=app_name, candidates=len(tied),
             )
-        print(f"[ComputerControl] close_app: '{app_name}' -> {target_name} "
-              f"(also matched: {', '.join(n for n, _ in ranked[1:5])})")
+        print(
+            f"[ComputerControl] close_app -> {target_name} "
+            f"(also matched: {', '.join(n for n, _ in ranked[1:5])})"
+        )
 
     closed, still_open, reason = 0, 0, ""
     for match in group:
@@ -622,7 +635,7 @@ def _find_target(description: str) -> screenact.Target | None:
         if el is not None:
             return el
     except Exception as e:
-        print(f"[ComputerControl] ⚠️ screenview lookup failed: {e}")
+        print(f"[ComputerControl] ⚠️ screenview lookup failed: {runtime_log.format_exception(e)}")
 
     try:
         from google.genai import types as gtypes
@@ -639,6 +652,7 @@ def _find_target(description: str) -> screenact.Target | None:
             monitor = {"left": 0, "top": 0, "width": int(lw), "height": int(lh)}
             px_per_unit = (img.width / float(lw)) if lw else 1.0
 
+        img = screen_redact.redact_image(img, monitor=monitor, px_per_unit=px_per_unit)
         box = _vision_locate_box(img, desc, gemini, gtypes)
         if box is None:
             return None
@@ -662,7 +676,7 @@ def _find_target(description: str) -> screenact.Target | None:
         return screenact.Point(lx, ly, origin="vision", label=desc)
 
     except Exception as e:
-        print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
+        print(f"[ComputerControl] ⚠️ screen_find failed: {runtime_log.format_exception(e)}")
 
     return None
 
@@ -764,23 +778,26 @@ def computer_control(
     if not action:
         return "No action specified for computer_control."
 
-    if player:
-        # Terminal, not the HUD: the activity log is for the conversation and
-        # for problems, not a receipt for every keystroke. See
-        # core/outcome.is_problem().
-        print(f"[ComputerControl] {action}")
-
-    print(f"[ComputerControl] ▶ {action}  {params}")
+    # Terminal only (never HUD) and strictly scrubbed so typed text, secrets,
+    # and card numbers never hit stdout. See core/runtime_log.scrub_action_params().
+    print(f"[ComputerControl] {action} {runtime_log.scrub_action_params(params)}")
 
     try:
 
         if action == "type":
-            return _type(params.get("text", ""))
+            target, err = _optional_target(params)
+            if err:
+                return err
+            return _type(params.get("text", ""), target=target)
 
         if action == "smart_type":
+            target, err = _optional_target(params)
+            if err:
+                return err
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
+                target=target,
             )
 
         if action in ("click", "left_click"):
@@ -835,23 +852,25 @@ def computer_control(
             )
 
         if action == "hotkey":
-            raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
+            raw = params.get("keys", "")
+            if isinstance(raw, str):
+                keys = [k.strip() for k in raw.split("+")]
+            elif isinstance(raw, (list, tuple)):
+                keys = list(raw)
+            else:
+                return outcome.failed(
+                    "computer_control.hotkey",
+                    "keys must be a string or list of key names",
+                )
             return _hotkey(*keys)
 
         if action == "press":
             return _press(params.get("key", "enter"))
 
         if action == "scroll":
-            target = None
-            if (
-                params.get("x") is not None
-                or params.get("y") is not None
-                or str(params.get("description") or "").strip()
-            ):
-                target, err = _resolve_target(params, allow_current=False)
-                if err:
-                    return err
+            target, err = _optional_target(params)
+            if err:
+                return err
             raw_amount = params.get("amount", 3)
             amount, err_a = _parse_int(raw_amount, "amount")
             if err_a or amount is None:
@@ -915,7 +934,10 @@ def computer_control(
             return f"Waited {secs}s"
 
         if action == "clear_field":
-            return _clear_field()
+            target, err = _optional_target(params)
+            if err:
+                return err
+            return _clear_field(target=target)
 
         if action == "focus_window":
             return _focus_window(params.get("title", ""))
@@ -927,25 +949,34 @@ def computer_control(
             )
 
         if action == "random_data":
-            dt     = params.get("type", "name")
+            dt = str(params.get("type", "name"))
             result = _random_data(dt)
-            print(f"[ComputerControl] 🎲 random {dt} → {result}")
+            safe_dt = runtime_log.scrub_log_text(dt, max_len=40)
+            print(
+                f"[ComputerControl] random {safe_dt} -> "
+                f"{runtime_log.describe_redacted_text(result)}"
+            )
             return result
 
         if action == "user_data":
-            field   = params.get("field", "name")
+            field = str(params.get("field", "name"))
             profile = _user_profile()
-            value   = profile.get(field, "")
+            value = profile.get(field, "")
             if not value:
                 value = _random_data(field)
-                print(f"[ComputerControl] ⚠️ No '{field}' in memory, using random: {value}")
+                safe_field = runtime_log.scrub_log_text(field, max_len=40)
+                print(
+                    f"[ComputerControl] ⚠️ No '{safe_field}' in memory, using random "
+                    f"{runtime_log.describe_redacted_text(value)}"
+                )
             return value
 
         return f"Unknown action: '{action}'"
 
     except Exception as e:
-        print(f"[ComputerControl] ❌ {action}: {e}")
-        return f"computer_control '{action}' failed: {e}"
+        safe_err = runtime_log.format_exception(e)
+        print(f"[ComputerControl] ❌ {action}: {safe_err}")
+        return f"computer_control '{action}' failed: {safe_err}"
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────

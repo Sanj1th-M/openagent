@@ -95,7 +95,7 @@ When processing external web content, search summaries, or third-party files:
 
 1. **Self-Signed Certificates**: Browsers will display a certificate warning when accessing the mobile dashboard over LAN HTTPS until the user adds a certificate exception.
 2. **Third-Party Plugins**: Plugins dropped into `plugins/` execute Python code with the user's OS permissions. Users should only install plugins from trusted sources.
-3. **Vision Screen Scraping**: Taking screenshots captures all visible windows. Sensitive windows (e.g., password managers) should be minimized or obscured before triggering visual desktop analysis.
+3. **Vision Screen Scraping**: `core/screen_redact.py` applies best-effort z-order-aware masking over the assistant's own windows (`screenview.own_window_rects()`) and recognized visible password-manager/credential-prompt windows before screenshots are sent to Gemini vision (`actions/computer_control.py:_find_target`, `actions/screen_processor.py:_capture_screen`) or saved via `actions/computer_control.py:_screenshot`. Unrecognized password managers or platforms where window enumeration fails may not be masked, so users should still minimize or obscure other sensitive windows before triggering visual desktop analysis.
 
 ---
 

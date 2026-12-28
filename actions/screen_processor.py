@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from core import runtime_log, screen_redact
 from core.lazyimport import LazyModule, installed
 
 # OpenCV is 224 ms and is only ever touched by the webcam path — see
@@ -74,24 +75,40 @@ _IMG_MAX_H = 720
 _JPEG_Q    = 82
 
 
-def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]:
+def _compress(
+    img_bytes: bytes,
+    source_format: str = "PNG",
+    *,
+    monitor: dict | None = None,
+    px_per_unit: float = 1.0,
+) -> tuple[bytes, str]:
     if not _PIL:
         return img_bytes, f"image/{source_format.lower()}"
 
     try:
         img = PIL.Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        if monitor is not None:
+            img = screen_redact.redact_image(img, monitor=monitor, px_per_unit=px_per_unit)
         img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
         return buf.getvalue(), "image/jpeg"
     except Exception as e:
-        print(f"[Vision] ⚠️  Image compress failed: {e}")
+        print(f"[Vision] ⚠️  Image compress failed: {runtime_log.format_exception(e)}")
         return img_bytes, f"image/{source_format.lower()}"
 
 
-def _encode_rgb_jpeg(rgb: bytes, size: tuple[int, int]) -> tuple[bytes, str]:
+def _encode_rgb_jpeg(
+    rgb: bytes,
+    size: tuple[int, int],
+    *,
+    monitor: dict | None = None,
+    px_per_unit: float = 1.0,
+) -> tuple[bytes, str]:
     """Encode raw RGB screenshot bytes directly to resized JPEG in memory."""
     img = PIL.Image.frombytes("RGB", size, rgb)
+    if monitor is not None:
+        img = screen_redact.redact_image(img, monitor=monitor, px_per_unit=px_per_unit)
     img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
@@ -107,14 +124,26 @@ def _capture_screen() -> tuple[bytes, str]:
         monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
         target   = monitors[1] if len(monitors) > 1 else monitors[0]
         shot     = sct.grab(target)
+        monitor = {
+            "left": int(target["left"]),
+            "top": int(target["top"]),
+            "width": int(target["width"]),
+            "height": int(target["height"]),
+        }
+        px_per_unit = (shot.size[0] / float(monitor["width"])) if monitor["width"] else 1.0
         if _PIL:
             try:
-                return _encode_rgb_jpeg(shot.rgb, shot.size)
+                return _encode_rgb_jpeg(
+                    shot.rgb,
+                    shot.size,
+                    monitor=monitor,
+                    px_per_unit=px_per_unit,
+                )
             except Exception as e:
-                print(f"[Vision] ⚠️  Direct RGB encode failed: {e}")
+                print(f"[Vision] ⚠️  Direct RGB encode failed: {runtime_log.format_exception(e)}")
         png = mss.tools.to_png(shot.rgb, shot.size)
 
-    return _compress(png, "PNG")
+    return _compress(png, "PNG", monitor=monitor, px_per_unit=px_per_unit)
 
 
 def _cv2_backend() -> int:
