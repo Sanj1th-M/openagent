@@ -516,16 +516,14 @@ def _launch_and_verify(
             _say(
                 player,
                 f"Desktop app launch result: {failure_result}. "
-                f"If {spoken} is a named web service or website the user wanted to "
-                f"open, you may now call browser_control to open it in the browser. "
-                f"Otherwise, tell the user in one short sentence in their own "
+                f"Tell the user in one short sentence in their own "
                 f"language: {trouble}",
             )
         else:
             _say(
                 player,
                 f"Desktop app launch result: {failure_result}. "
-                f"Do NOT call browser_control or search the web for this installed "
+                f"Do NOT search the web for this installed "
                 f"desktop application. Tell the user in one short sentence in their "
                 f"own language: {trouble}",
             )
@@ -707,34 +705,21 @@ TOOL = {
         "in 'app_name' exactly as the user said it. "
         "This tool answers immediately and confirms the launch in the "
         "background: on status=started say only that it is opening, never that "
-        "it is open, and do NOT call browser_control while the launch is "
-        "pending. If it does not appear, you will be told separately with a "
-        "desktop-launch failure result (desktop_app_found=false): for a "
-        "named web service you may fall back to browser_control only after "
-        "that failure result; otherwise relay the failure plainly rather than "
-        "claiming success. Never say you opened something without calling this "
-        "tool. "
-        "To CLOSE an application use computer_control with action='close_app', "
-        "not this tool. "
-        "DO NOT use this tool only when the user explicitly asks for a web "
-        "browser, a URL, or a web search ('open Chrome and go to YouTube', "
-        "'open youtube.com', 'search the web') - those are browser_control "
-        "alone. Calling open_app for the browser first and browser_control "
-        "after it launches the browser TWICE, the second copy on a different "
-        "profile, which is what puts a 'Who's using Chrome?' picker on the "
-        "screen. On Windows, use the youtube_music tool (not open_app) to open "
+        "it is open. If it does not appear, you will be told separately with a "
+        "desktop-launch failure result (desktop_app_found=false); relay the "
+        "failure plainly rather than claiming success. Never say you opened "
+        "something without calling this tool. "
+        "On Windows, use the youtube_music tool (not open_app) to open "
         "or control YouTube Music so it stays in the standalone desktop app. "
         "For Antigravity ('open Antigravity', 'open Antigravity IDE') use "
-        "open_app or the antigravity plugin — never browser_control. "
+        "open_app or the antigravity plugin. "
         "For other named apps or services ('open YouTube', 'open Spotify', "
         "'open Instagram'), call this tool FIRST to search for and open the "
         "installed desktop app in the foreground."
     ),
     "brief": (
         "Opens an installed desktop application in the foreground by name "
-        "(e.g., YouTube, Spotify; on Windows use youtube_music for YouTube Music). "
-        "Use before browser_control unless the user explicitly asks for a browser "
-        "or URL; only fall back to browser_control after desktop launch fails."
+        "(e.g., YouTube, Spotify; on Windows use youtube_music for YouTube Music)."
     ),
     "tier": "core",
     "parameters": {

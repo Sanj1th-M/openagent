@@ -114,9 +114,8 @@ PLUGIN = {
     "description": (
         "Opens and controls tasks inside the Google Antigravity desktop app "
         "(target='app', default) or Antigravity IDE (target='ide' when the user "
-        "explicitly says 'Antigravity IDE'). NEVER use browser_control for Antigravity, "
-        "NEVER use computer_control/screen_process to guess clicks inside Antigravity, "
-        "and NEVER use file_controller for Antigravity project/folder selection or creation. "
+        "explicitly says 'Antigravity IDE'). NEVER use file_controller for "
+        "Antigravity project/folder selection or creation. "
         "Actions: open, status (INSTANT — use for 'what is the current project?', 'which "
         "project/model is open?', NEVER opens the terminal!), new_conversation, go_back (return to previous/running "
         "session), go_forward, switch_conversation (open Search Conversations / jump to "
@@ -1670,7 +1669,7 @@ def _run_switch_project(target: core.TargetApp, project: str) -> tuple[str, str]
                 outcome.failed(
                     "antigravity",
                     f"composer-bar project picker could not be opened ({open_method}); "
-                    "do NOT use computer_control or click sidebar options",
+                    "do NOT click sidebar options",
                     op="switch_project",
                 ),
                 "Could not open Antigravity's project picker above the message box.",

@@ -218,4 +218,4 @@ def test_launch_and_verify_installed_exe_failure_forbids_browser_fallback(
     assert "status=failed" in msg
     assert "desktop_app_found=true" in msg
     assert "browser_fallback=false" in msg
-    assert "Do NOT call browser_control" in msg
+    assert "Do NOT search the web" in msg

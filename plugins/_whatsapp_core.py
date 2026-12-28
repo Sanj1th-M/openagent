@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from core import appidentity, outcome, runtime_log, screenview
+from core import appidentity, outcome, runtime_log
 from core.lazyimport import LazyModule, installed
 
 _log = runtime_log.get_logger("whatsapp")
@@ -328,7 +328,7 @@ def whatsapp_allowed_pids(root_pid: int) -> set[int]:
 def is_whatsapp_foreground(root_pid: int) -> bool:
     """Return True only when the keyboard-focused window belongs to WhatsApp."""
     try:
-        fg_pid = int(screenview.foreground_pid() or 0)
+        fg_pid = int(appidentity.foreground_pid() or 0)
     except Exception:
         return False
     if fg_pid == 0:

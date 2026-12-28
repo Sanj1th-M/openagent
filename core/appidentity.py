@@ -1076,3 +1076,67 @@ def focus(match: "Match") -> bool:
         except Exception:
             continue
     return False
+
+
+def foreground_pid() -> int:
+    """Return the PID of the process owning keyboard focus, or 0 when unavailable."""
+    try:
+        if _OS == "Windows":
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return 0
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value or 0)
+
+        if _OS == "Darwin":
+            from AppKit import NSWorkspace
+
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return int(app.processIdentifier()) if app is not None else 0
+
+        try:
+            from Xlib import X
+            from Xlib import display as xdisplay
+
+            disp = xdisplay.Display()
+            try:
+                root = disp.screen().root
+                active = root.get_full_property(
+                    disp.intern_atom("_NET_ACTIVE_WINDOW"),
+                    X.AnyPropertyType,
+                )
+                if active is not None and len(active.value) and active.value[0]:
+                    win = disp.create_resource_object("window", int(active.value[0]))
+                    prop = win.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
+                    if prop is not None and len(prop.value) and prop.value[0]:
+                        return int(prop.value[0])
+            finally:
+                disp.close()
+        except Exception:
+            pass
+
+        try:
+            import pyatspi
+
+            desktop = pyatspi.Registry.getDesktop(0)
+        except Exception:
+            desktop = []
+
+        # One broken application must not hide the active window in a later
+        # application. AT-SPI objects can fail independently while desktops
+        # are changing or an application is shutting down.
+        for app in desktop:
+            try:
+                for window in app:
+                    if window.getState().contains(pyatspi.STATE_ACTIVE):
+                        return int(app.get_process_id() or 0)
+            except Exception:
+                continue
+    except Exception:
+        return 0
+    return 0

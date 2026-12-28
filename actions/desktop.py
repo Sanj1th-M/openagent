@@ -62,11 +62,9 @@ def _get_desktop() -> Path:
 #     it the right way, and those are what remain.
 #
 # WHAT REPLACED IT
-#     Nothing new, because nothing was missing. Typing, clicking, hotkeys,
-#     scrolling, screenshots and find-on-screen are `computer_control`; a
-#     multi-step job on the screen is the `screen_agent` plugin; files are
-#     `file_controller`. All of them are typed, checked and reversible in a way
-#     generated code never was.
+#     Nothing new, because nothing was missing. Files are `file_controller`.
+#     All of them are typed, checked and reversible in a way generated code
+#     never was.
 #
 #     An action this file does not recognise is now a failure that names the
 #     ones it does — the shape computer_settings has used since Mark LII —
@@ -97,8 +95,7 @@ def _unknown(said: str) -> str:
     return outcome.failed(
         "desktop_control",
         f"'{said}' is not something this tool does. It handles only: "
-        f"{', '.join(_ACTIONS)}. For typing, clicking or keyboard shortcuts "
-        f"use computer_control; for files use file_controller",
+        f"{', '.join(_ACTIONS)}. For files use file_controller",
         said=said,
     ) if said else outcome.failed(
         "desktop_control",
@@ -735,9 +732,8 @@ TOOL = {
         "where it saved), and if you do not have it, find the file with "
         "file_controller action='find' first. The change is reversible, so "
         "set it without asking first. "
-        "It does ONLY those. For typing, clicking, hotkeys, screenshots or "
-        "closing an application use computer_control; for opening one use "
-        "open_app; for reading, moving or deleting files use file_controller. "
+        "It does ONLY those. For opening an application use open_app; "
+        "for reading, moving or deleting files use file_controller. "
         "Read the status it returns: 'done' was confirmed, 'unverified' means "
         "it was requested and could not be checked - say that rather than "
         "claiming success - and 'ask' means nothing happened and the question "
@@ -748,8 +744,7 @@ TOOL = {
     "brief": (
         "Desktop wallpaper and desktop-file tidying. Actions: wallpaper "
         "(path) | wallpaper_url (url) | current_wallpaper | organize (mode) | "
-        "clean | list | stats. Nothing else - typing and clicking are "
-        "computer_control."
+        "clean | list | stats."
     ),
     "parameters": {
         "type": "OBJECT",

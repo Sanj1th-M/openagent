@@ -584,7 +584,6 @@ class _HeadlessUI:
         self.logs: list[str] = []
         self.states: list[str] = []
         self.levels: list[float] = []
-        self.screen_sharing_states: list[bool] = []
         self.on_push_to_talk = None
         self.ptt_hold = None
         self.on_text_command = None
@@ -592,7 +591,6 @@ class _HeadlessUI:
         self.on_interrupt = None
         self.on_voice_change = None
         self.on_audio_device_change = None
-        self.on_screen_share_toggle = None
         self.get_plugins = None
         self.get_plugin_settings = None
         self.tool_catalog = None
@@ -613,9 +611,6 @@ class _HeadlessUI:
 
     def set_audio_level(self, level: float) -> None:
         self.levels.append(float(level))
-
-    def set_screen_sharing(self, active: bool) -> None:
-        self.screen_sharing_states.append(bool(active))
 
     def show_confirm(self, _title: str, _detail: str) -> None:
         pass

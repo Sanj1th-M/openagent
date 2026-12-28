@@ -76,7 +76,6 @@ class _HeadlessUI:
         self.on_interrupt = None
         self.on_voice_change = None
         self.on_audio_device_change = None
-        self.on_screen_share_toggle = None
         self.get_plugins = None
         self.get_plugin_settings = None
         self.tool_catalog = None
@@ -93,9 +92,6 @@ class _HeadlessUI:
 
     def set_state(self, state: str) -> None:
         self.states.append(state)
-
-    def set_screen_sharing(self, _active: bool) -> None:
-        pass
 
     def refresh_wake_buttons(self) -> None:
         self.refresh_calls += 1
@@ -645,7 +641,6 @@ def test_routine_shutdown_ptt_silent_stop_and_post_close_ui_guards(
             jarvis_ui.muted = True
             jarvis_ui.refresh_wake_buttons()
             jarvis_ui.set_audio_level(0.75)
-            jarvis_ui.set_screen_sharing(True)
             jarvis_ui.set_ptt_shortcut(True)
         except BaseException as exc:  # pragma: no cover
             worker_errors.append(exc)

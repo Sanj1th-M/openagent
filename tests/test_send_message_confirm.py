@@ -159,7 +159,7 @@ def _patch_desktop(monkeypatch: pytest.MonkeyPatch, pids: list[int] | None = Non
     monkeypatch.setattr(sm, "_paste_text", _paste)
     monkeypatch.setattr(sm.appidentity, "running", _running)
     monkeypatch.setattr(sm.appidentity, "focus", _focus)
-    monkeypatch.setattr(sm.screenview, "foreground_pid", _fg_pid)
+    monkeypatch.setattr(sm.appidentity, "foreground_pid", _fg_pid)
     monkeypatch.setattr(sm, "_whatsapp_allowed_pids", _allowed_pids)
     monkeypatch.setattr(wa, "is_uia_available", lambda: True)
     monkeypatch.setattr(wa, "read_chat_compose", _read_box)
@@ -274,7 +274,7 @@ def test_focus_lost_before_keystrokes_sends_nothing(monkeypatch: pytest.MonkeyPa
     events.clear()
 
     # Now steal focus to Antigravity immediately whenever foreground_pid() is checked.
-    monkeypatch.setattr(sm.screenview, "foreground_pid", lambda: 23324)
+    monkeypatch.setattr(sm.appidentity, "foreground_pid", lambda: 23324)
 
     res_edit = sm.send_message(
         {"platform": "whatsapp", "mode": "edit", "message_text": "Edited"},

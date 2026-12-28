@@ -82,17 +82,13 @@ _LIVE_ONLY = ("behavior", "scheduling")
 CORE_TOOLS: tuple[str, ...] = (
     "open_app",
     "computer_settings",
-    "computer_control",
     "file_controller",
-    "browser_control",
     "web_search",
-    "screen_process",
     "save_memory",
     "recall_memory",
     "undo",
     "reminder",
     "video_player",
-    "close_camera",
 )
 
 
@@ -450,8 +446,7 @@ if __name__ == "__main__":
             print(f"   {', '.join(d.get('name', '?') for d in kept)}")
 
     print("\n--- one converted declaration, in full ---")
-    sample = next((t for t in openai
-                   if t["function"]["name"] == "screen_process"), openai[0])
+    sample = openai[0]
     print(json.dumps(sample, indent=2)[:1200])
 
     print("\n--- prompt-mode fallback, first 6 lines ---")

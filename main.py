@@ -215,11 +215,9 @@ from memory.memory_manager import (
 # imported or declared here — they self-describe via a TOOL dict in their own
 # actions/*.py file and are auto-discovered by core.action_loader at startup.
 # Only tools that are tied to live-session state stay inline in this file
-# (screen_process, close_camera, save_memory, manage_monitor, shutdown_jarvis,
-# system_status).
+# (save_memory, manage_monitor, shutdown_jarvis, system_status, undo).
 from core import outcome
 from core.action_loader import strip_meta
-from actions.screen_processor  import _capture_camera, _capture_screen
 from actions.system_monitor    import SystemMonitor, get_system_status
 from actions.proactive         import ProactiveEngine
 from actions.background_monitor import (
@@ -343,8 +341,6 @@ _TAIL_MARGIN = 0.25
 # for a slow tool call (those send their own traffic, which clears the deadline)
 # while turning an unbounded hang into a blip.
 _STALL_LIMIT = 30.0
-_SCREEN_SHARE_INTERVAL = 1.0
-_SCREEN_SHARE_MAX_ERRORS = 3
 
 _VIS_WIN = 1024        # ~43 ms analysis window at 24 kHz: enough for formants
 _VIS_HOP = 480         # 20 ms between frames, i.e. 50 shapes a second
@@ -574,54 +570,6 @@ TOOL_DECLARATIONS = [
         }
     },
     {
-        "name": "screen_process",
-        "description": (
-            "Captures the screen or webcam image and lets you analyze it. "
-            "MUST be called when user asks what is on screen, what you see, "
-            "look at camera, analyze my screen, etc. "
-            "You have NO visual ability without this tool. "
-            "After the image is captured it is sent directly to you — describe what you see and answer the user's question. "
-            "When using camera: the live view stays open until user says close it or calls close_camera."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "angle": {"type": "STRING", "description": "'screen' to capture display, 'camera' for webcam. Default: 'screen'"},
-                "text":  {"type": "STRING", "description": "The question or instruction about the captured image"}
-            },
-            "required": ["text"]
-        }
-    },
-    {
-        "name": "close_camera",
-        "description": (
-            "Closes the live camera view shown on screen. "
-            "Call when the user says (in ANY language): close camera, stop camera, "
-            "turn off camera, that's creepy, etc."
-        ),
-        "parameters": {"type": "OBJECT", "properties": {}, "required": []}
-    },
-    {
-        "name": "screen_share",
-        "description": (
-            "Starts, stops, or checks continuous real-time desktop screen sharing in Gemini Live. "
-            "ONLY call with action='start' when the user EXPLICITLY asks to share their screen "
-            "live or continuously. NEVER enable screen sharing on your own. "
-            "Call with action='stop' when the user asks to stop sharing their screen. "
-            "For a one-time screenshot question when live sharing is off, use screen_process instead."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "action": {
-                    "type": "STRING",
-                    "description": "start | stop | status",
-                },
-            },
-            "required": ["action"],
-        },
-    },
-    {
         "name": "manage_monitor",
         "description": (
             "Add, remove, or list background monitoring topics. "
@@ -816,20 +764,8 @@ class JarvisLive:
         self._active_tool_calls   = 0
         self._connected           = False
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
-        self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
-        self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
-        self._vision_close_pending = False   # True after vision injected; next turn_complete closes camera
-        self._vision_last_time     = 0.0     # monotonic time of last screen_process call (cooldown guard)
-        self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
         self._interrupted          = False   # True while draining audio after user interrupt
-        self._screen_sharing       = False   # Explicit opt-in live desktop screen sharing
-        self._screen_share_lock    = threading.Lock()
-        self._screen_share_task: asyncio.Task | None = None
-        self._screen_share_stop: asyncio.Event | None = None
-        self._screen_share_gen: int = 0
         self._realtime_send_lock: asyncio.Lock | None = None
-        self._last_screen_frame_digest: bytes | None = None
-        self._screen_share_interval: float = _SCREEN_SHARE_INTERVAL
         # Which engine is holding the conversation, and what it can do.
         # None means Gemini Live — the default and, unless somebody has gone to
         # the providers settings and chosen otherwise, always the case. Every
@@ -886,7 +822,6 @@ class JarvisLive:
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
-        self.ui.on_screen_share_toggle = self._ui_screen_share_toggle
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
 
@@ -1584,7 +1519,6 @@ class JarvisLive:
         if self._is_wake_seq_current(seq, False):
             self._stop_antigravity_voice_for_lifecycle()
             voice_confirm.clear()
-            self.stop_screen_sharing(reason="assistant asleep")
         with self._lock_ctx("_wake_detector_lock"):
             detector = getattr(self, "_wake_detector", None)
         if detector is not None and self._is_wake_seq_current(seq, False):
@@ -2151,7 +2085,6 @@ class JarvisLive:
         prebuf = getattr(self, "_pre_connect_audio", None)
         if prebuf is not None:
             prebuf.clear()
-        self.stop_screen_sharing(reason="shutdown")
         self._stop_antigravity_voice_for_lifecycle(wait_timeout=2.0)
         voice_confirm.clear()
         sup = getattr(self, "_mic_supervisor", None)
@@ -2862,9 +2795,7 @@ class JarvisLive:
         # declaration list is byte-for-byte what it has always been.
         if self._engine_caps is not None:
             _caps = self._engine_caps
-            _blocked = {"screen_share"}
-            if not _caps.get("vision"):
-                _blocked |= {"screen_process", "close_camera"}
+            _blocked: set[str] = set()
             if not _caps.get("tools"):
                 _blocked = {(d.get("name") if isinstance(d, dict)
                              else getattr(d, "name", "")) for d in _all_decls}
@@ -2875,14 +2806,12 @@ class JarvisLive:
                 print(f"[JARVIS] {len(_blocked)} tool(s) withheld — "
                       f"this engine cannot serve them")
 
-        _names = {(d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
-                  for d in _all_decls}
         sys_prompt = _render_prompt(sys_prompt, {
             "assistant_name": self._asst_name,
             "platform": f"{_platform.system()} {_platform.release()}".strip(),
             "capabilities": _describe_tools(_all_decls),
             "limits": _describe_limits(
-                has_vision="screen_process" in _names,
+                has_vision=False,
                 has_mic=True,
             ),
         })
@@ -3127,65 +3056,6 @@ class JarvisLive:
                 else:
                     result = await loop.run_in_executor(None, undo_stack.undo_last)
 
-            elif name == "screen_process":
-                import time as _t_mod
-                _now = _t_mod.monotonic()
-                _cooldown = 4.0  # seconds — covers echo window after speaking ends
-                if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
-                    _wait = max(0, _cooldown - (_now - self._vision_last_time))
-                    print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
-                    result = "Vision is still processing the previous request. I will not call this again."
-                else:
-                    self._vision_busy      = True
-                    self._vision_last_time = _now
-                    angle     = args.get("angle", "screen").lower()
-                    user_text = args.get("text", "What do you see?")
-                    if angle == "camera":
-                        img_b, mime_t = await loop.run_in_executor(None, _capture_camera)
-                        self.ui.start_camera_stream()
-                        self._vision_cam_active = True
-                        print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
-                        _stall = "camera"
-                    else:
-                        img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
-                        print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
-                        _stall = "screen"
-                    self._pending_vision = (img_b, mime_t, user_text, angle)
-                    # The image is attached to this same exchange, so there is
-                    # nothing to stall for and nothing to announce. Asking for an
-                    # acknowledgement here is what produced two spoken answers —
-                    # the model filled that turn by answering the question from
-                    # imagination, then answered it again once it could see.
-                    result = (
-                        f"[VISION_ACTIVE] {_stall.capitalize()} captured and attached to this "
-                        f"same exchange. Do not acknowledge and do not answer yet — the image "
-                        f"is arriving with this result. Reply once, from what you actually see "
-                        f"in it."
-                    )
-
-            elif name == "close_camera":
-                self.ui.stop_camera_stream()
-                result = "Camera closed."
-
-            elif name == "screen_share":
-                action = str(args.get("action", "status")).lower().strip()
-                if action == "start":
-                    _, result = self.start_screen_sharing(source="voice")
-                elif action == "stop":
-                    stopped = self.stop_screen_sharing(reason="requested by user")
-                    result = (
-                        "Live screen sharing stopped."
-                        if stopped else "Live screen sharing is already off."
-                    )
-                elif action == "status":
-                    result = (
-                        "Live screen sharing is currently active."
-                        if self._screen_sharing
-                        else "Live screen sharing is currently off."
-                    )
-                else:
-                    result = "Specify action: start, stop, or status."
-
             elif name == "system_status":
                 r = await loop.run_in_executor(None, get_system_status)
                 result = str(r)
@@ -3385,244 +3255,6 @@ class JarvisLive:
             ),
             _status,
         )
-
-    def _set_ui_screen_sharing(self, active: bool) -> None:
-        fn = getattr(self.ui, "set_screen_sharing", None)
-        if callable(fn):
-            try:
-                fn(bool(active))
-            except Exception:
-                pass
-
-    def _ui_screen_share_toggle(self, enable: bool) -> tuple[bool, str]:
-        if enable:
-            return self.start_screen_sharing(source="ui")
-        self.stop_screen_sharing(reason="stopped by user")
-        return False, "Live screen sharing stopped."
-
-    def start_screen_sharing(self, source: str = "ui") -> tuple[bool, str]:
-        """Explicitly enable continuous live desktop screen sharing."""
-        if self._engine_caps is not None:
-            msg = "Live screen sharing is only available in Gemini Live mode."
-            self._set_ui_screen_sharing(False)
-            self.ui.write_log(f"SYS: {msg}")
-            return False, msg
-
-        loop = getattr(self, "_loop", None)
-        session = self.session
-        if session is None or loop is None or not loop.is_running():
-            msg = "Cannot start screen sharing while disconnected."
-            self._set_ui_screen_sharing(False)
-            self.ui.write_log(f"SYS: {msg}")
-            return False, msg
-
-        if self._is_asleep():
-            msg = "Wake Jarvis first before starting live screen sharing."
-            self._set_ui_screen_sharing(False)
-            self.ui.write_log(f"SYS: {msg}")
-            return False, msg
-
-        try:
-            from core import platform_support
-            if not platform_support.detect().can_capture_screen:
-                msg = "Screen capture is not permitted in this display session."
-                self._set_ui_screen_sharing(False)
-                self.ui.write_log(f"SYS: {msg}")
-                return False, msg
-        except Exception:
-            pass
-
-        asleep_abort = False
-        with self._screen_share_lock:
-            if self._is_asleep():
-                asleep_abort = True
-            elif self._screen_sharing:
-                return True, "Live screen sharing is already active."
-            else:
-                self._screen_sharing = True
-                self._screen_share_gen += 1
-                gen = self._screen_share_gen
-                self._last_screen_frame_digest = None
-        if asleep_abort:
-            msg = "Wake Jarvis first before starting live screen sharing."
-            self._set_ui_screen_sharing(False)
-            self.ui.write_log(f"SYS: {msg}")
-            return False, msg
-
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-
-        if running is loop:
-            self._spawn_screen_share_task(session, gen)
-        else:
-            loop.call_soon_threadsafe(self._spawn_screen_share_task, session, gen)
-
-        self._set_ui_screen_sharing(True)
-        self.ui.write_log("SYS: Live screen sharing started.")
-        return True, "Live screen sharing started."
-
-    def stop_screen_sharing(self, reason: str = "") -> bool:
-        """Immediately stop live desktop screen sharing and cancel frame sending."""
-        with self._screen_share_lock:
-            was_active = self._screen_sharing
-            self._screen_sharing = False
-            self._screen_share_gen += 1
-            self._last_screen_frame_digest = None
-            task = self._screen_share_task
-            stop_ev = self._screen_share_stop
-            self._screen_share_task = None
-            self._screen_share_stop = None
-
-        loop = getattr(self, "_loop", None)
-        if loop is not None and loop.is_running():
-            def _cancel():
-                if stop_ev is not None:
-                    stop_ev.set()
-                if task is not None and not task.done():
-                    task.cancel()
-
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is loop:
-                _cancel()
-            else:
-                loop.call_soon_threadsafe(_cancel)
-        else:
-            if stop_ev is not None:
-                stop_ev.set()
-            if task is not None and not task.done():
-                task.cancel()
-
-        self._set_ui_screen_sharing(False)
-        if was_active:
-            suffix = f" ({reason})" if reason else ""
-            self.ui.write_log(f"SYS: Live screen sharing stopped{suffix}.")
-        return was_active
-
-    def _spawn_screen_share_task(self, session, gen: int) -> None:
-        with self._screen_share_lock:
-            if (
-                not self._screen_sharing
-                or self._screen_share_gen != gen
-                or self.session is not session
-            ):
-                return
-            if self._screen_share_stop is not None:
-                self._screen_share_stop.set()
-            if self._screen_share_task is not None and not self._screen_share_task.done():
-                self._screen_share_task.cancel()
-            stop_ev = asyncio.Event()
-            self._screen_share_stop = stop_ev
-            self._screen_share_task = asyncio.create_task(
-                self._screen_share_loop(session, gen, stop_ev)
-            )
-
-    async def _send_video_frame(
-        self, session, img_bytes: bytes, mime_type: str, gen: int
-    ) -> bool:
-        """Send one captured screen frame if sharing is still active."""
-        if not img_bytes or not str(mime_type or "").startswith("image/"):
-            return False
-        lock = self._realtime_send_lock
-        if lock is None:
-            lock = asyncio.Lock()
-            self._realtime_send_lock = lock
-        async with lock:
-            with self._screen_share_lock:
-                if (
-                    not self._screen_sharing
-                    or self._screen_share_gen != gen
-                    or self.session is not session
-                ):
-                    return False
-            await session.send_realtime_input(
-                video=_types().Blob(data=img_bytes, mime_type=mime_type)
-            )
-            return True
-
-    async def _screen_share_loop(
-        self, session, gen: int, stop_event: asyncio.Event
-    ) -> None:
-        """Capture and stream desktop screenshots at ~1 FPS while sharing is active."""
-        loop = asyncio.get_running_loop()
-        consecutive_errors = 0
-        try:
-            while not stop_event.is_set():
-                with self._screen_share_lock:
-                    active = (
-                        self._screen_sharing
-                        and self._screen_share_gen == gen
-                        and self.session is session
-                    )
-                if not active:
-                    break
-                if self._is_asleep():
-                    self.stop_screen_sharing(reason="assistant asleep")
-                    break
-
-                t0 = time.monotonic()
-                try:
-                    img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    if "mss is not installed" in str(e):
-                        print("[ScreenShare] Capture dependency missing: mss")
-                        self.stop_screen_sharing(reason="mss unavailable")
-                        break
-                    consecutive_errors += 1
-                    print(
-                        f"[ScreenShare] Capture error "
-                        f"({consecutive_errors}/{_SCREEN_SHARE_MAX_ERRORS}): "
-                        f"{type(e).__name__}"
-                    )
-                    if consecutive_errors >= _SCREEN_SHARE_MAX_ERRORS:
-                        self.stop_screen_sharing(reason="capture failed")
-                        break
-                else:
-                    consecutive_errors = 0
-                    if stop_event.is_set():
-                        break
-                    if self._is_asleep():
-                        self.stop_screen_sharing(reason="assistant asleep")
-                        break
-                    digest = hashlib.blake2b(img_b, digest_size=16).digest()
-                    if digest != self._last_screen_frame_digest:
-                        try:
-                            sent = await self._send_video_frame(
-                                session, img_b, mime_t, gen
-                            )
-                            if sent:
-                                self._last_screen_frame_digest = digest
-                            else:
-                                break
-                        except asyncio.CancelledError:
-                            break
-                        except Exception as e:
-                            print(
-                                f"[ScreenShare] Send error: {type(e).__name__}"
-                            )
-                            self.stop_screen_sharing(reason="connection interrupted")
-                            break
-
-                elapsed = time.monotonic() - t0
-                wait_s = max(0.05, float(self._screen_share_interval) - elapsed)
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
-                    break
-                except asyncio.TimeoutError:
-                    continue
-        except asyncio.CancelledError:
-            pass
-        finally:
-            with self._screen_share_lock:
-                if self._screen_share_gen == gen:
-                    self._screen_share_task = None
-                    self._screen_share_stop = None
 
     async def _send_realtime(self):
         while True:
@@ -4033,49 +3665,6 @@ class JarvisLive:
             self._probe_check_registered = True
         await sup.run()
 
-    async def _flush_pending_vision(self) -> bool:
-        """Send a captured frame immediately after its tool response.
-
-        The frame is already in hand by the time `screen_process` returns — the
-        capture happened inside the tool call. The old flow still made the model
-        speak a turn first and only injected the image on that turn's
-        turn_complete, which cost a whole extra round trip AND produced two
-        spoken answers: one improvised without the picture, then the real one.
-        Sending it here means the model has the tool result and the image before
-        it generates anything, so the user gets one answer, sooner.
-        """
-        if not (self._pending_vision and self.session):
-            return False
-
-        import base64 as _b64
-        img_b, mime_t, question, angle = self._pending_vision
-        self._pending_vision = None
-        b64 = _b64.b64encode(img_b).decode("ascii")
-        print(f"[Vision] 📤 {len(img_b):,} bytes (angle={angle}) → main session")
-
-        # Label the source. Without it the image arrives carrying nothing but
-        # the user's own sentence, and a screenshot of this app — which has a
-        # face in the middle of it — got read as a photo of the user. What the
-        # label *means* is explained once, in the generated [SELF] block.
-        src = ("[IMAGE SOURCE: WEBCAM]" if angle == "camera"
-               else "[IMAGE SOURCE: SCREEN CAPTURE]")
-        await self.session.send_client_content(
-            turns={"role": "user", "parts": [
-                {"inline_data": {"mime_type": mime_t, "data": b64}},
-                {"text": f"{src}\n\n{question}"},
-            ]},
-            turn_complete=True,
-        )
-
-        if self._vision_cam_active:
-            # Camera: stay busy until JARVIS has finished speaking the answer,
-            # then close the preview.
-            self._vision_cam_active    = False
-            self._vision_close_pending = True
-        else:
-            self._vision_busy = False
-        return True
-
     def _handle_voice_confirmation(self, request: voice_confirm.Request, reply: str) -> None:
         generation = request.generation
         if isinstance(request, _ag_voice.PendingSubmit):
@@ -4270,15 +3859,6 @@ class JarvisLive:
                             if getattr(self, "_shutdown_requested", False):
                                 continue
 
-                            if self._vision_close_pending:
-                                # This turn_complete IS the vision answer — close camera + release busy flag
-                                self._vision_close_pending = False
-                                self._vision_busy = False
-                                async def _cam_close():
-                                    await asyncio.sleep(2.0)
-                                    self.ui.stop_camera_stream()
-                                self._keep_task(asyncio.create_task(_cam_close()))
-
                     if response.tool_call:
                         fn_responses = []
                         for fc in response.tool_call.function_calls:
@@ -4288,7 +3868,6 @@ class JarvisLive:
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
-                        await self._flush_pending_vision()
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
             traceback.print_exc()
@@ -5561,11 +5140,6 @@ class JarvisLive:
                         self._rx_deadline     = None
 
                         # Reset transient state that must not carry over from a previous session
-                        self._pending_vision       = None
-                        self._vision_cam_active    = False
-                        self._vision_close_pending = False
-                        self._vision_busy          = False
-                        self._vision_last_time     = 0.0
                         self._interrupted          = False
 
                         print("[JARVIS] Connected.")
@@ -5839,7 +5413,6 @@ class JarvisLive:
                     self._drain_dashboard_phone_audio()
                     self._gemini_log.info(f"Session terminated (model={live_model})")
                     self._realtime_send_lock = None
-                    self.stop_screen_sharing(reason="session ended")
                     # Only save if there was a real conversation (≥3 turns)
                     if len(self._session_log) >= 3:
                         existing_summary = getattr(self, "_summary_task", None)
