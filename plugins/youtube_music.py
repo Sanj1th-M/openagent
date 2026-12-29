@@ -101,8 +101,8 @@ _PASTE_SETTLE_S = 0.15
 _SEARCH_OPEN_WAIT_S = 0.25
 _SEARCH_LOAD_TIMEOUT_S = 3.0
 _NAV_LOAD_TIMEOUT_S = 1.5
-_LIBRARY_LOAD_TIMEOUT_S = 1.5
-_PLAYLIST_LOAD_TIMEOUT_S = 1.5
+_LIBRARY_LOAD_TIMEOUT_S = 3.0
+_PLAYLIST_LOAD_TIMEOUT_S = 3.5
 _FIND_OPEN_WAIT_S = 0.20
 _FIND_MATCH_WAIT_S = 0.15
 _PLAY_VERIFY_TIMEOUT_S = 4.0
@@ -129,6 +129,32 @@ _EXCLUDED_PLAY_LABELS = frozenset(
     }
 )
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_UNICODE_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
+_PLAYLIST_PREFIX_RE = re.compile(r"^(?:my|the)\s+", re.IGNORECASE)
+_PLAYLIST_SUFFIX_RE = re.compile(r"\s+(?:playlist|list)$", re.IGNORECASE)
+
+
+def _normalize_playlist_label(label: str) -> str:
+    """Fold a playlist title/query while ignoring decorative symbols and emoji."""
+    return " ".join(_UNICODE_TOKEN_RE.findall((label or "").casefold()))
+
+
+def _compact_playlist_key(label: str) -> str:
+    """Fold a playlist title/query without spaces/hyphens/symbols ('K-Pop' == 'KPOP')."""
+    return "".join(_UNICODE_TOKEN_RE.findall((label or "").casefold()))
+
+
+def _strip_playlist_wrapper_words(query: str) -> str:
+    """Drop wrapper words like leading 'my'/'the' and trailing 'playlist'/'list'."""
+    cleaned = query.strip()
+    if not cleaned:
+        return ""
+    candidate = _PLAYLIST_PREFIX_RE.sub("", cleaned).strip()
+    candidate = _PLAYLIST_SUFFIX_RE.sub("", candidate).strip()
+    return candidate or cleaned
+
 
 _ACTION_ALIASES: dict[str, str] = {
     "play_pause": "play_pause",
@@ -208,10 +234,13 @@ PLUGIN = {
         "Use for ANY YouTube Music command: pause, resume/play, toggle playback, "
         "skip/next song, previous song, stop, mute, check what song is playing "
         "(now_playing), focus/show the app, go to Home (home), go to Library "
-        "(library), open Liked Music / liked list (liked), play Liked Music "
-        "(play_liked), open a playlist from Library (playlist), play a playlist "
-        "from Library in one step (play_playlist — checks Library FIRST inside "
-        "the app and verifies audio playback via Windows SMTC), explicitly "
+        "(library), open Liked Music / liked list without playing (liked), play Liked Music "
+        "(play_liked — opens Liked Music AND clicks Play; always use this when "
+        "the user says 'play my liked music/songs'), open a playlist from Library "
+        "without playing (playlist), play a playlist from Library in one step "
+        "(play_playlist — always use this when the user says 'play <playlist>'; "
+        "checks Library FIRST inside the app, clicks Play, and verifies audio "
+        "playback via Windows SMTC), explicitly "
         "search for a playlist across YouTube Music (search_playlist), or "
         "search for songs/artists inside the app (search / play_song). "
         "ALWAYS reuses the already-open YouTube Music app window and NEVER opens "
@@ -399,8 +428,15 @@ def _is_on_target_playlist_url(
         return True
     if page_label.startswith(f"{target_fold} "):
         suffix = page_label[len(target_fold) :]
-        return not any(ch.isalnum() for ch in suffix)
-    return False
+        if not any(ch.isalnum() for ch in suffix):
+            return True
+    norm_page = _normalize_playlist_label(page_label)
+    norm_target = _normalize_playlist_label(target_fold)
+    if norm_target and norm_page == norm_target:
+        return True
+    compact_page = _compact_playlist_key(page_label)
+    compact_target = _compact_playlist_key(target_fold)
+    return bool(compact_target) and compact_page == compact_target
 
 
 def _is_playlist_url(url: str) -> bool:
@@ -640,27 +676,36 @@ def _invoke_uia_control(
             doc_cond = uia.CreatePropertyCondition(
                 mod.UIA_ControlTypePropertyId, mod.UIA_DocumentControlTypeId
             )
-            if not root.FindFirst(4, doc_cond):
+            doc = root.FindFirst(4, doc_cond)
+            if not doc:
                 _wake_chromium_uia(hwnd)
-                if not root.FindFirst(4, doc_cond):
+                doc = root.FindFirst(4, doc_cond)
+                if not doc:
                     return False
 
+            # Search inside the page Document first (top-down hits header controls
+            # before the bottom player bar and avoids Edge browser chrome buttons).
+            scope = doc
+
             exact_set = {n.strip().casefold() for n in exact_names if n.strip()}
+            exact_compact = {ck for n in exact_names if (ck := _compact_playlist_key(n))}
             pref = prefix_name.strip().casefold()
             best_item = None
             best_rank = 0
 
             for ctype in control_types:
                 cond = uia.CreatePropertyCondition(mod.UIA_ControlTypePropertyId, ctype)
-                arr = root.FindAll(4, cond)
-                for i in range(min(arr.Length, 400)):
+                arr = scope.FindAll(4, cond)
+                for i in range(min(arr.Length, 800)):
                     item = arr.GetElement(i)
                     name = (item.CurrentName or "").strip()
                     low = name.casefold()
                     if not low:
                         continue
                     rank = 0
-                    if low in exact_set:
+                    if low in exact_set or (
+                        exact_compact and _compact_playlist_key(name) in exact_compact
+                    ):
                         rank = 3
                     elif pref and (low == pref or low.startswith(f"{pref} ")):
                         rank = 2
@@ -678,11 +723,18 @@ def _invoke_uia_control(
                 return False
 
             pattern_obj = best_item.GetCurrentPattern(mod.UIA_InvokePatternId)
-            if pattern_obj is None:
-                return False
-            invoker = pattern_obj.QueryInterface(mod.IUIAutomationInvokePattern)
-            invoker.Invoke()
-            return True
+            if pattern_obj is not None:
+                invoker = pattern_obj.QueryInterface(mod.IUIAutomationInvokePattern)
+                invoker.Invoke()
+                return True
+            # Fallback for Chromium custom buttons exposing LegacyIAccessible only.
+            legacy_id = getattr(mod, "UIA_LegacyIAccessiblePatternId", 10018)
+            legacy_obj = best_item.GetCurrentPattern(legacy_id)
+            if legacy_obj is not None:
+                legacy = legacy_obj.QueryInterface(mod.IUIAutomationLegacyIAccessiblePattern)
+                legacy.DoDefaultAction()
+                return True
+            return False
     except Exception:
         return False
 
@@ -1825,6 +1877,7 @@ def _open_library_item_in_app(
     )
 
     opened_playlist = already_on_target
+    matched_title = current_title if already_on_target else ""
     if not already_on_target:
         # Escape blurs any focused search input so 'g' 'l' isn't typed as text.
         if not _is_foreground(win.hwnd):
@@ -1904,29 +1957,20 @@ def _open_library_item_in_app(
                     saved, saved_text, written=target_name if wrote_clipboard else ""
                 )
 
+        nav_url_timeout = 6.0 if launched else _PLAYLIST_LOAD_TIMEOUT_S
         new_url, new_title = _wait_for_target_playlist_url(
             win.hwnd,
             target_name,
             is_liked=is_liked,
-            timeout_s=_PLAYLIST_LOAD_TIMEOUT_S,
+            timeout_s=nav_url_timeout,
         )
         if _is_on_target_playlist_url(
             new_url, target_name, is_liked=is_liked, page_title=new_title
         ):
             opened_playlist = True
+            matched_title = new_title
 
     if autoplay:
-        if not opened_playlist:
-            return (
-                f"Checked Library for '{target_name}', but could not confirm the playlist opened.",
-                outcome.unverified(
-                    "youtube_music",
-                    "playlist page URL could not be confirmed",
-                    command="play_playlist",
-                    playlist=target_name,
-                    playing=False,
-                ),
-            )
         app_id = _discover_ytm_app_id() if _ytm_smtc.available() else ""
         prev_status = ""
         prev_title = ""
@@ -1940,14 +1984,74 @@ def _open_library_item_in_app(
         else:
             prev_uia_track, prev_playing = _read_uia_shell_info(win.hwnd)
 
+        # Even if RootWebArea URL lagged behind the transition, a uniquely named
+        # button like "Play Liked Music" is only safe to invoke when matched exactly.
+        if not opened_playlist:
+            clicked_play = _wait_and_invoke_uia_control(
+                win.hwnd,
+                exact_names=(f"Play {target_name}",),
+                control_types=(50000,),  # Button only
+                timeout_s=2.5 if launched else 1.5,
+            )
+            if clicked_play:
+                _LOG.info(
+                    f"youtube_music play_playlist clicked exact '{f'Play {target_name}'}' "
+                    f"despite delayed URL (target={target_name!r}, is_liked={is_liked})"
+                )
+                return _verify_playlist_playback(
+                    win,
+                    app_id,
+                    target_name,
+                    prev_status=prev_status,
+                    prev_title=prev_title,
+                    prev_playing=prev_playing,
+                    prev_uia_track=prev_uia_track,
+                )
+            _LOG.warning(
+                f"youtube_music play_playlist unverified: playlist URL not confirmed "
+                f"(target={target_name!r}, is_liked={is_liked}, already_on_target={already_on_target})"
+            )
+            return (
+                f"Checked Library for '{target_name}', but could not confirm the playlist opened.",
+                outcome.unverified(
+                    "youtube_music",
+                    "playlist page URL could not be confirmed",
+                    command="play_playlist",
+                    playlist=target_name,
+                    playing=False,
+                ),
+            )
+
+        # Include the matched live playlist title (e.g. "Play #trippy (^_^♪)")
+        # when it differs from the spoken query due to decorative symbols/emoji.
+        matched_label = "" if is_liked else _parse_track_from_title(matched_title)
+        exact_play_candidates = [f"Play {target_name}"]
+        if matched_label:
+            exact_play_candidates.append(f"Play {matched_label}")
+        exact_play_candidates.append("Play all")
+        exact_play_names = tuple(dict.fromkeys(exact_play_candidates))
+
+        # Prefer playlist-specific Play buttons before bare "Play" so a mini-player
+        # button is never clicked ahead of "Play Liked Music" / "Play all".
         clicked_play = _wait_and_invoke_uia_control(
             win.hwnd,
-            exact_names=(f"Play {target_name}", "Play", "Play all"),
+            exact_names=exact_play_names,
             prefix_name=f"Play {target_name}",
             control_types=(50000,),  # Button only
             timeout_s=_PLAYLIST_LOAD_TIMEOUT_S,
         )
+        if not clicked_play:
+            clicked_play = _wait_and_invoke_uia_control(
+                win.hwnd,
+                exact_names=("Play",),
+                control_types=(50000,),  # Button only
+                timeout_s=1.0,
+            )
         if clicked_play:
+            _LOG.info(
+                f"youtube_music play_playlist clicked Play "
+                f"(target={target_name!r}, is_liked={is_liked}, already_on_target={already_on_target})"
+            )
             return _verify_playlist_playback(
                 win,
                 app_id,
@@ -1957,6 +2061,10 @@ def _open_library_item_in_app(
                 prev_playing=prev_playing,
                 prev_uia_track=prev_uia_track,
             )
+        _LOG.warning(
+            f"youtube_music play_playlist unverified: play button not found "
+            f"(target={target_name!r}, is_liked={is_liked}, already_on_target={already_on_target})"
+        )
         return (
             f"Opened '{target_name}', but could not press Play automatically.",
             outcome.unverified(
@@ -2503,7 +2611,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _finish(player, ui, model)
 
         if action in ("playlist", "play_playlist"):
-            query = _sanitize_query(params.get("query"))
+            query = _strip_playlist_wrapper_words(_sanitize_query(params.get("query")))
             if not query:
                 return _finish(
                     player,
