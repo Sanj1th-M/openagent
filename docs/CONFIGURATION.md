@@ -100,7 +100,11 @@ openagent supports modular local and third-party models alongside Gemini Live:
 - **`dashboard_https`** *(boolean)*: When `true`, enables TLS on `SECURE_PORT` 8001 with auto-generated self-signed certificates and AES-256-GCM command payload encryption, while running an HTTP-to-HTTPS redirector on port 8000. When `false` (default) or if certificate generation fails, the dashboard serves plain HTTP on port 8000.
 - **Pairing Authentication**: An 8-character ephemeral pairing code is generated per session and strengthened with PBKDF2 (200,000 iterations). Authentication tokens expire automatically, and failed login attempts are rate-limited.
 
-### F. Optional Antigravity Plugin Settings (`plugin_config.antigravity`)
+### F. Optional Browser Control (`actions/browser_control.py`)
+- **`browser_use_model`** *(string, optional)*: Overrides the Gemini model passed to `browser_use.ChatGoogle` (default: `"gemini-3.5-flash-lite"`, invoked with `reasoning="low"` for lower step latency). Must match `^[A-Za-z0-9._:/-]{1,100}$`.
+- Uses the configured `gemini_api_key` (falling back to `GEMINI_API_KEY` or `GOOGLE_API_KEY` if unset). Before importing `browser_use`, `actions/browser_control.py` sets safe defaults with `os.environ.setdefault`: `ANONYMIZED_TELEMETRY=false`, `BH_TELEMETRY=0`, `BROWSER_USE_NO_UPDATE_CHECK=1`, `BROWSER_USE_AUTO_LOGIN=false`, and `BROWSER_USE_SETUP_LOGGING=false`.
+
+### G. Optional Antigravity Plugin Settings (`plugin_config.antigravity`)
 Configured via `memory/config_manager.py` (`get_plugin_config("antigravity")` / `save_plugin_config("antigravity", ...)`):
 - **`app_exe`** / **`ide_exe`** *(string, optional)*: Canonical path override to `Antigravity.exe` (must be a non-symlink `.exe` inside `%LOCALAPPDATA%\Programs`, `%ProgramFiles%`, or `%ProgramFiles(x86)%`).
 - **`enable_uia_launch`** *(boolean, default `false`)*: When `true`, passes `--force-renderer-accessibility` only when launching a fresh Antigravity process (never restarts an already-running session automatically).
@@ -117,6 +121,7 @@ While `config/api_keys.json` is the standard store, openagent supports the follo
 | Variable | Description | Default |
 |---|---|---|
 | `GEMINI_API_KEY` | Overrides the Gemini API key in headless or containerized environments. | *None* |
+| `OPENAGENT_BROWSER_MODEL` | Optional Gemini model override for `actions/browser_control.py` (`browser_use.ChatGoogle`). | `gemini-3.5-flash-lite` |
 | `QT_QPA_PLATFORM` | Configures the PyQt6 graphics platform (e.g. `offscreen` for headless CI runs). | System Default |
 | `PYTHONPATH` | Python import resolution path (typically set to `.`). | Current Directory |
 

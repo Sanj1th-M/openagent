@@ -97,6 +97,26 @@ def _desktop_search(app_name: str) -> bool:
 
 _WINDOWS_APP_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,120}$")
 _SHIM_EXTS = frozenset({".cmd", ".bat"})
+_CHROMIUM_MAXIMIZE_STEMS = frozenset(
+    {"chrome", "msedge", "brave", "opera", "vivaldi", "chromium"}
+)
+
+
+def _exe_launch_args(exe_path: str) -> list[str]:
+    """Return argv for launching an executable (maximizing Chromium browsers)."""
+    stem = appidentity.fold(os.path.splitext(os.path.basename(exe_path))[0])
+    if stem in _CHROMIUM_MAXIMIZE_STEMS:
+        return [exe_path, "--start-maximized"]
+    return [exe_path]
+
+
+def _is_browser_app(spoken: str, launcher_name: str = "") -> bool:
+    """True when the requested application is a web browser."""
+    for raw in (spoken, launcher_name):
+        stem = appidentity.fold(os.path.splitext(os.path.basename(raw or ""))[0])
+        if stem in _BROWSER_STEMS or stem in {"googlechrome", "microsoftedge", "chromium"}:
+            return True
+    return False
 
 
 def _safe_local_programs_root() -> Path | None:
@@ -210,7 +230,7 @@ def _launch_windows(app_name: str, *, preferred_exe: str | None = None) -> bool:
             # Redirect all three std streams to DEVNULL so GUI apps launched
             # from pythonw.exe do not receive a pre-broken stdout/stderr pipe.
             subprocess.Popen(
-                [exe],
+                _exe_launch_args(exe),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -233,7 +253,7 @@ def _launch_windows(app_name: str, *, preferred_exe: str | None = None) -> bool:
             # Redirect all three std streams to DEVNULL so GUI apps launched
             # from pythonw.exe do not receive a pre-broken stdout/stderr pipe.
             subprocess.Popen(
-                [resolved],
+                _exe_launch_args(resolved),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -413,6 +433,7 @@ def _focus_launched(
     before: set[int],
     timeout: float = 1.5,
     expected_exe: str = "",
+    maximize: bool = False,
 ) -> bool:
     """Focus the launch candidate, refreshing matches as GUI processes appear."""
     deadline = time.monotonic() + timeout
@@ -432,7 +453,12 @@ def _focus_launched(
             )
         )
         for candidate in candidates:
-            if appidentity.focus(candidate):
+            focused = (
+                appidentity.focus(candidate, maximize=True)
+                if maximize
+                else appidentity.focus(candidate)
+            )
+            if focused:
                 return True
         if time.monotonic() >= deadline:
             return False
@@ -474,11 +500,14 @@ def _launch_and_verify(
             ),
         )
         if appeared is not None:
+            is_browser = _is_browser_app(spoken, launcher_name)
+            focus_kw = {"maximize": True} if is_browser else {}
             if _focus_launched(
                 appeared,
                 launcher_name if expected_exe else spoken,
                 before,
                 expected_exe=expected_exe,
+                **focus_kw,
             ):
                 _log(player, f"{_get_asst_name(player)}: {appeared.label} is open.")
                 return
@@ -665,7 +694,13 @@ def open_app(parameters=None, response=None, player=None,
                         prefer_titles=True,
                         exe=candidate.exe,
                     )
-            if appidentity.focus(target):
+            is_browser = _is_browser_app(spoken, launcher_name)
+            focused = (
+                appidentity.focus(target, maximize=True)
+                if is_browser
+                else appidentity.focus(target)
+            )
+            if focused:
                 _log(player, f"{_get_asst_name(player)}: {candidate.label} brought to the front.")
                 return outcome.done(
                     "open_app", app=spoken, matched=candidate.label,

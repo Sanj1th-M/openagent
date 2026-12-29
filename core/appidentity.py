@@ -955,7 +955,7 @@ def _rank_hwnds_by_titles(hwnds: list[int], titles: list[str]) -> list[int]:
     return [hwnd for _idx, hwnd in sorted(enumerate(hwnds), key=_score, reverse=True)]
 
 
-def focus(match: "Match") -> bool:
+def focus(match: "Match", *, maximize: bool = False) -> bool:
     """Bring an already-running application to the front. -> did it work.
 
     WHY OPENING SOMETHING THAT IS ALREADY OPEN IS NOT A NO-OP
@@ -985,6 +985,7 @@ def focus(match: "Match") -> bool:
 
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            SW_MAXIMIZE = 3
             SW_RESTORE = 9
 
             # WINDOWS REFUSES TO LET A BACKGROUND PROCESS STEAL FOCUS.
@@ -1003,7 +1004,9 @@ def focus(match: "Match") -> bool:
             # one queue, Windows treats them as the same context and allows the
             # change. Attach, raise, detach.
             def _raise(hwnd) -> bool:
-                if user32.IsIconic(hwnd):
+                if maximize:
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                elif user32.IsIconic(hwnd):
                     user32.ShowWindow(hwnd, SW_RESTORE)
                 if user32.SetForegroundWindow(hwnd):
                     return True

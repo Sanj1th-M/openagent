@@ -138,6 +138,17 @@ Local wake-word detection is opt-in and does not run by default:
 - Click the **Settings Gear (⚙)** in the GUI → Navigate to **WAKE WORD**.
 - Enable wake-word detection or install required weights with one click.
 
+### Optional Browser Control (`browser-use`)
+`actions/browser_control.py` lazy-imports the official `browser-use` 1.0 library as an optional dependency so fresh installs and headless CI environments work without it. To enable voice-controlled browser automation:
+
+```bash
+pip install "browser-use==1.0.12"
+```
+
+- **Supported browsers:** Chrome (default) and installed Chromium-family browsers (`chromium`, `edge`, `brave`, `opera`, `vivaldi`). Non-Chromium browsers (Firefox, Safari) are not supported by `browser-use` 1.0 (CDP-only).
+- **Attaching to your open Chrome (optional):** Enable `chrome://inspect/#remote-debugging` once in Chrome and approve the Allow prompt when attaching. If disabled, `actions/browser_control.py` automatically launches a dedicated visible managed browser window with its own persistent profile directory.
+- **API key:** Reuses `gemini_api_key` from `config/api_keys.json` (no Browser Use Cloud key required).
+
 ### Alternative AI Providers
 If using local or alternative providers (OpenAI, Local Whisper, Piper TTS):
 1. Navigate to the **Providers Panel** (Sidebar drawer).

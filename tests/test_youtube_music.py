@@ -768,6 +768,43 @@ def test_now_playing_falls_back_to_uia_when_outer_title_is_generic(
     assert 'track="Collide (feat. Tyga)"' in res
 
 
+def test_play_liked_clicks_exact_button_even_when_url_lags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_fallback_env(monkeypatch)
+    ytm = youtube_music.YtmWindow(hwnd=200, pid=25352, title="YouTube Music")
+    player = _FakePlayer()
+    fake_pyautogui = MagicMock()
+    lookups: list[tuple[str, ...]] = []
+
+    def fake_invoke(
+        _hwnd: int,
+        *,
+        exact_names: tuple[str, ...] = (),
+        prefix_name: str = "",
+        control_types: tuple[int, ...] = (50000, 50005),
+    ) -> bool:
+        del prefix_name, control_types
+        lookups.append(exact_names)
+        return exact_names == ("Play Liked Music",)
+
+    monkeypatch.setattr(youtube_music, "_OS", "Windows")
+    monkeypatch.setattr(youtube_music, "_PYAUTOGUI", True)
+    monkeypatch.setattr(youtube_music, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr(youtube_music, "_find_ytm_window", lambda: ytm)
+    monkeypatch.setattr(youtube_music, "_is_foreground", lambda hwnd, **_kw: hwnd == 200)
+    monkeypatch.setattr(youtube_music, "_invoke_uia_control", fake_invoke)
+    monkeypatch.setattr(youtube_music, "_wait_for_target_playlist_url", lambda *_a, **_kw: ("", ""))
+    monkeypatch.setattr(youtube_music, "_poll_playback_state", lambda *_a, **_kw: ("Song 1", True))
+    monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
+
+    res = youtube_music.run({"action": "play_liked"}, player=player)
+    assert res.startswith("status=done ")
+    assert "playing=true" in res
+    assert ("Play Liked Music",) in lookups
+    assert ("Play",) not in lookups
+
+
 def test_skip_library_url_guard_strict_on_playlist_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -815,7 +852,7 @@ def test_skip_library_url_guard_strict_on_playlist_only(
     res_skip = youtube_music.run({"action": "play_liked"}, player=None)
     assert res_skip.startswith("status=done ")
     assert pressed == []
-    assert invoked == [("Play Liked Music", "Play", "Play all")]
+    assert invoked == [("Play Liked Music", "Play all")]
 
     # Non-playlist pages (/, /search, /watch?v=...&list=LM) must NEVER skip g->l.
     for url, title in (
@@ -1136,7 +1173,7 @@ def test_play_playlist_verifies_audio_via_smtc_and_reports_clean_logs(
     assert "playing=true" in ok_res
     assert 'track="Matrix Intro"' in ok_res
     assert "artist=Synth" in ok_res
-    assert invoked == [("Matrix",), ("Play Matrix", "Play", "Play all")]
+    assert invoked == [("Matrix",), ("Play Matrix", "Play all")]
     assert player.logs[-1] == "JARVIS: Playing 'Matrix Intro by Synth' from Matrix."
 
     monkeypatch.setattr(
@@ -1195,7 +1232,7 @@ def test_play_playlist_without_uia_play_button_does_not_blindly_toggle_semicolon
     monkeypatch.setattr(youtube_music.time, "sleep", lambda _s: None)
 
     res = youtube_music.run({"action": "play_playlist", "query": "Matrix"}, player=player)
-    assert play_lookups == [("Play Matrix", "Play", "Play all")]
+    assert play_lookups == [("Play Matrix", "Play all"), ("Play",)]
     assert ";" not in pressed
     assert res.startswith("status=unverified ")
     assert "playing=false" in res
@@ -1854,6 +1891,52 @@ def test_target_playlist_url_rejects_prefix_collision_and_missing_list_id() -> N
             "Matrix",
             is_liked=False,
             page_title="Matrix | YouTube Music",
+        )
+        is False
+    )
+    # Leading/trailing decorative symbols and emoji match while preserving word boundaries.
+    assert (
+        youtube_music._is_on_target_playlist_url(
+            "https://music.youtube.com/playlist?list=PLR0K-x4zzzvASSoRMCDg_uatl4t9_gT80",
+            "Trippy",
+            is_liked=False,
+            page_title="#trippy (^_^♪)",
+        )
+        is True
+    )
+    assert (
+        youtube_music._is_on_target_playlist_url(
+            "https://music.youtube.com/playlist?list=PLR0K-x4zzzvASSoRMCDg_uatl4t9_gT80",
+            "Trippy",
+            is_liked=False,
+            page_title="#trippy vibes",
+        )
+        is False
+    )
+    # Play lookup includes the live decorated playlist title so "Play #trippy (^_^♪)" matches.
+    assert youtube_music._normalize_playlist_label("#trippy (^_^♪)") == "trippy"
+    # Wrapper words passed by voice LLMs are stripped without emptying standalone names.
+    assert youtube_music._strip_playlist_wrapper_words("Trippy playlist") == "Trippy"
+    assert youtube_music._strip_playlist_wrapper_words("my Matrix playlist") == "Matrix"
+    assert youtube_music._strip_playlist_wrapper_words("the Liked Music list") == "Liked Music"
+    assert youtube_music._strip_playlist_wrapper_words("playlist") == "playlist"
+    # Hyphens/spaces in genre-style names match compact titles without matching unrelated playlists.
+    assert youtube_music._compact_playlist_key("K-Pop") == "kpop"
+    assert (
+        youtube_music._is_on_target_playlist_url(
+            "https://music.youtube.com/playlist?list=PLKPOP",
+            "K-Pop",
+            is_liked=False,
+            page_title="KPOP",
+        )
+        is True
+    )
+    assert (
+        youtube_music._is_on_target_playlist_url(
+            "https://music.youtube.com/playlist?list=PLKPOP2",
+            "K-Pop",
+            is_liked=False,
+            page_title="KPOP Hits",
         )
         is False
     )

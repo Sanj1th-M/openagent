@@ -54,6 +54,7 @@ Destructive and high-impact operations cannot be executed autonomously by LLM de
 - **File Deletions**: Permanent or bulk deletions require explicit user confirmation.
 - **Terminal Execution**: Command-line invocations and system administration actions trigger confirmation prompts.
 - **System Power**: Reboots or shutdowns require user verification.
+- **Risky Browser Tasks (`actions/browser_control.py`)**: Requests involving purchases/payments, sending emails/messages/posts, submitting forms/applications, deleting accounts/data, or sensitive credentials (passwords, cards, OTP/2FA) are parked behind `core/confirm.py` before launching `browser-use`.
 
 ### B. Self-Termination Shield (`core/appidentity.py`)
 A common failure mode in GUI automation agents is closing their own host process when the user requests "close the app".
@@ -95,6 +96,7 @@ When processing external web content, search summaries, or third-party files:
 
 1. **Self-Signed Certificates**: Browsers will display a certificate warning when accessing the mobile dashboard over LAN HTTPS until the user adds a certificate exception.
 2. **Third-Party Plugins**: Plugins dropped into `plugins/` execute Python code with the user's OS permissions. Users should only install plugins from trusted sources.
+3. **`browser-use` 1.0 REPL Trust Model**: The optional `browser-use==1.0.12` library runs model-generated Python inside a child REPL process as the current OS user (it is not an OS sandbox) and opens an unauthenticated `127.0.0.1` CDP port for managed Chromium windows. `actions/browser_control.py` disables telemetry, update checks, and auto-login by default, validates URLs and profile paths (rejecting symlinks and embedded credentials), gates irreversible task prompts via `core/confirm.py`, instructs the agent to stop at credentials/payments/sends/deletions/CAPTCHAs, and fences returned web text with `outcome.untrusted("web", ...)`, but users should avoid running untrusted browsing tasks on shared machines.
 
 ---
 
