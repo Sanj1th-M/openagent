@@ -112,6 +112,22 @@ Configured via `memory/config_manager.py` (`get_plugin_config("antigravity")` / 
 - **`default_project_dir`** *(string, optional)*: Default parent directory for `create_project` (defaults to `~/PROJECT` when it exists; Desktop is always refused).
 - **`search_roots`** *(list of strings, optional, up to 8)*: Extra existing non-symlink directories (e.g., on another drive) searched by `verify_project_path` Tier 1 lookup after `~/PROJECT` (Desktop is always refused).
 
+### H. Multi-Server MCP Client (`mcp_servers`, `mcp_settings`, `mcp_schema_pins`)
+Configured via `memory/config_manager.py` (`get_mcp_servers()`, `save_mcp_server_config()`, `save_mcp_server_enabled()`, `get_mcp_settings()`, `get_mcp_schema_pins()`, `save_mcp_schema_pin()`). When `mcp_servers` is empty, `core/mcp` is never imported and no background thread starts.
+
+- **`mcp_servers.<id>`**: Server ID must match `^[a-z0-9][a-z0-9_-]{0,23}$`.
+  - `preset` *(string, optional)*: `"chrome-devtools"` or `"github"`.
+  - `enabled` *(boolean, default `false`)*: Must be explicitly enabled. Enabling `"chrome-devtools"` automatically hides/disables `browser_control`.
+  - `transport` *(string)*: `"stdio"`, `"streamable_http"`, or `"sse"` (legacy opt-in fallback).
+  - `mode` *(string, default `"direct"`)*: `"direct"` exposes `mcp__<server>__<tool>` tools; `"lazy"` keeps tools behind `mcp_list_tools` / `mcp_call_tool` (recommended for large servers).
+  - `confirm_mode` *(string, default `"destructive"`)*: `"destructive"` (confirm `destructive_hint=true` and `require_confirm`), `"write"` (confirm unless `read_only_hint=true`), or `"all"`.
+  - `require_confirm`, `enabled_tools`, `disabled_tools` *(lists of strings)*: Explicit per-tool gates and allow/deny filters.
+  - `timeout_s` *(2–120, default `20`)*, `connect_timeout_s` *(2–60, default `25`)*.
+  - `stdio`: `command`, `args` (list of strings), `env` (supports `${ENV_VAR}`), `cwd` (non-symlink existing directory).
+  - Remote (`streamable_http` / `sse`): `url` (`https://` required except loopback `localhost`/`127.0.0.1`/`::1`), `headers` (supports `${ENV_VAR}`), `allow_insecure_http` *(default `false`)*, `allow_private_network` *(default `false`)*.
+- **`mcp_settings`**: `max_direct_tools` *(0–100, default `80`)*, `max_output_chars` *(500–32000, default `8000`)*.
+- **`mcp_schema_pins`**: Canonical SHA-256 digests per `(server_id, tool_name)` persisted on first load and verified on reconnect to block silent tool schema rug pulls.
+
 ---
 
 ## 4. Environment Variables
@@ -122,6 +138,7 @@ While `config/api_keys.json` is the standard store, openagent supports the follo
 |---|---|---|
 | `GEMINI_API_KEY` | Overrides the Gemini API key in headless or containerized environments. | *None* |
 | `OPENAGENT_BROWSER_MODEL` | Optional Gemini model override for `actions/browser_control.py` (`browser_use.ChatGoogle`). | `gemini-3.5-flash-lite` |
+| `GITHUB_MCP_TOKEN` | Personal access token expanded by the `github` MCP server preset (`Authorization: Bearer ${GITHUB_MCP_TOKEN}`). | *None* |
 | `QT_QPA_PLATFORM` | Configures the PyQt6 graphics platform (e.g. `offscreen` for headless CI runs). | System Default |
 | `PYTHONPATH` | Python import resolution path (typically set to `.`). | Current Directory |
 

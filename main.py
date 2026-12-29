@@ -228,6 +228,7 @@ from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_mcp_servers,
 )
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
@@ -929,6 +930,22 @@ class JarvisLive:
 
         # Persistent runtime diagnostics loggers (never raise on log failures).
         self._rlog = runtime_log.get_logger("jarvis")
+        # Multi-server MCP client: lazy-imported only when configured so an
+        # ordinary install pays zero import or thread cost.
+        self._mcp_manager = None
+        if get_mcp_servers():
+            try:
+                from core.mcp import MCPManager
+
+                self._mcp_manager = MCPManager(
+                    logger=lambda msg: print(f"[MCP] {msg}"),
+                    notify=lambda msg: self.ui.write_log(f"SYS: {msg}"),
+                    rlog=self._rlog,
+                )
+                self._mcp_manager.start()
+            except Exception as _mcp_err:
+                self._rlog.exception_safe("MCP client init failed", _mcp_err, level=logging.WARNING)
+                self._mcp_manager = None
         self._audio_log = runtime_log.get_logger("audio")
         self._gemini_log = runtime_log.get_logger("gemini")
         self._audio_rate_log = runtime_log.RateLimitedLogger(self._audio_log, interval_s=5.0)
@@ -1731,8 +1748,15 @@ class JarvisLive:
         short `brief` when a description runs long.
         """
         try:
-            return (self._action_registry.get_tool_declarations()
-                    + self._plugin_registry.get_tool_declarations())
+            decls = (self._action_registry.get_tool_declarations()
+                     + self._plugin_registry.get_tool_declarations())
+            mcp_mgr = getattr(self, "_mcp_manager", None)
+            if mcp_mgr is not None:
+                disabled = mcp_mgr.disabled_builtin_tools()
+                if disabled:
+                    decls = [d for d in decls if d.get("name") not in disabled]
+                decls.extend(mcp_mgr.get_tool_declarations())
+            return decls
         except Exception as e:
             print(f"[ToolCatalog] {e}")
             return []
@@ -1757,6 +1781,16 @@ class JarvisLive:
         from core import outcome
         parameters = parameters or {}
         try:
+            mcp_mgr = getattr(self, "_mcp_manager", None)
+            if mcp_mgr is not None:
+                if name in mcp_mgr.disabled_builtin_tools():
+                    return outcome.failed(
+                        name,
+                        "replaced by the enabled chrome-devtools MCP server; "
+                        "use mcp__chrome_devtools__* tools",
+                    )
+                if mcp_mgr.has(name):
+                    return mcp_mgr.run(name, parameters, player=self.ui)
             if self._action_registry.has(name):
                 return self._action_registry.run(name, parameters,
                                                  {"player": self.ui})
@@ -2076,6 +2110,12 @@ class JarvisLive:
                 eng.shutdown(wait=2.0)
         except Exception as e:
             print(f"[Tasks] shutdown: {e}")
+        try:
+            mcp_mgr = getattr(self, "_mcp_manager", None)
+            if mcp_mgr is not None:
+                mcp_mgr.shutdown()
+        except Exception as e:
+            print(f"[MCP] shutdown: {e}")
 
     def finish(self, timeout: float = 15.0) -> None:
         """Called on the Qt thread after the window has closed. The window is
@@ -2782,6 +2822,18 @@ class JarvisLive:
         _all_decls = (TOOL_DECLARATIONS
                       + self._action_registry.get_tool_declarations()
                       + self._plugin_registry.get_tool_declarations())
+        _mcp_mgr = getattr(self, "_mcp_manager", None)
+        if _mcp_mgr is not None:
+            _mcp_disabled = _mcp_mgr.disabled_builtin_tools()
+            if _mcp_disabled:
+                _all_decls = [
+                    d for d in _all_decls
+                    if (d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
+                    not in _mcp_disabled
+                ]
+            if hasattr(_mcp_mgr, "wait_until_ready"):
+                _mcp_mgr.wait_until_ready(timeout_s=8.0)
+            _all_decls.extend(_mcp_mgr.get_tool_declarations())
 
         # An engine that cannot do something is not offered the tool for it.
         #
@@ -3185,6 +3237,16 @@ class JarvisLive:
 
                     owner_task.add_done_callback(_on_shutdown_done)
 
+            elif (
+                getattr(self, "_mcp_manager", None) is not None
+                and name in self._mcp_manager.disabled_builtin_tools()
+            ):
+                result = outcome.failed(
+                    name,
+                    "replaced by the enabled chrome-devtools MCP server; "
+                    "use mcp__chrome_devtools__* tools",
+                )
+
             elif self._action_registry.has(name):
                 # file_processor: fall back to the currently-uploaded file when none is given
                 if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
@@ -3225,6 +3287,16 @@ class JarvisLive:
                     r = await loop.run_in_executor(
                         None,
                         lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
+                    )
+                    result = r or "Done."
+                elif (
+                    getattr(self, "_mcp_manager", None) is not None
+                    and self._mcp_manager.has(name)
+                ):
+                    _mcp_mgr_exec = self._mcp_manager
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: _mcp_mgr_exec.run(name, args, player=self.ui),
                     )
                     result = r or "Done."
                 else:

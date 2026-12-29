@@ -141,6 +141,18 @@ Worker threads and plugins **must never create or modify Qt widgets directly**. 
 | `player.show_review(title: str, summary: str, findings: list)` | Displays a structured review view. |
 | `player.show_video(source: str, title: str = "")` | Plays a video file or stream in the HUD media viewport. |
 
+### Multi-Server MCP Client (`core/mcp/`)
+OpenAgent integrates multiple external MCP servers (`stdio`, Streamable HTTP, and explicit legacy SSE) through `MCPManager` (`core/mcp/manager.py`), lazy-instantiated in `main.py` only when `config/api_keys.json` contains `mcp_servers`. Declarations feed both Gemini Live and `providers/engine_pipeline.py` (converted by `providers/schema.py` to OpenAI, Anthropic, and prompt dialects).
+
+- **Direct namespaced tools**: Connected enabled servers in `mode="direct"` expose tools as `mcp__<server>__<tool>` (sanitized to `^[a-zA-Z_][a-zA-Z0-9_]{0,63}$` with collision-safe SHA-256 suffix truncation), up to `mcp_settings.max_direct_tools` (default `80`).
+- **Meta-tools** (registered whenever at least one server is configured):
+  - `mcp_list_tools(server="", query="", limit=20)` — searches tools across connected direct and lazy servers (capped at `1–50`).
+  - `mcp_call_tool(server, tool, arguments={})` — invokes any enabled tool through the same schema-pin, confirmation, timeout, and untrusted-output pipeline.
+  - `mcp_servers(action, server="", tool="")` — `status`, `reconnect`, `disable`, `enable` (HUD-confirmed via `core/confirm.py`), and `approve_schema` (HUD-confirmed re-pin after a schema change).
+- **Presets (`MCP_SERVER_PRESETS`, disabled by default)**:
+  - `chrome-devtools`: `stdio` (`npx -y chrome-devtools-mcp@1.17.0 --autoConnect`), `mode="direct"`, `confirm_mode="destructive"`, `require_confirm=["evaluate_script"]`. While enabled, `disabled_builtin_tools()` automatically hides and blocks `actions/browser_control.py` so the two tools do not collide on Chrome. Note: CDP-based tools interact with web pages and tabs, not native Chrome UI such as the Bookmarks Bar.
+  - `github`: `streamable_http` (`https://api.githubcopilot.com/mcp/` with `Authorization: Bearer ${GITHUB_MCP_TOKEN}`), `mode="lazy"`, `confirm_mode="write"`. Any other Streamable HTTP server (including Composio Tool Router endpoints) can be configured directly in `mcp_servers`.
+
 ### Built-in Browser Control Action (`actions/browser_control.py`)
 Auto-discovered by `core/action_loader.py` (pure-literal `TOOL` metadata for AST lazy discovery; `browser_control` is `tier="core"`, `behavior="NON_BLOCKING"`, `scheduling="WHEN_IDLE"`). It wraps the optional official `browser-use==1.0.12` library (`Agent`, `Browser`, `ChatGoogle`):
 
