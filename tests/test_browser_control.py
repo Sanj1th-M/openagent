@@ -614,3 +614,53 @@ def test_fast_command_runs_via_cdp_and_supersedes_running_task(
     assert bc._ACTIVE_RUN is None
     assert len(rec["agents"]) == 1
     assert any(method == "Runtime.evaluate" for method, _sid, _p in rec["cdp_calls"])
+    # Superseded task must NOT falsely announce "was stopped as requested".
+    assert not any("was stopped as requested" in s for s in player.says)
+    assert any("Replaced by new command." in line for line in player.logs)
+
+
+def test_reuse_user_newtab_switches_and_closes_blank_tab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+
+    def _fake_req(name: str, req: dict[str, Any], timeout: float = 30) -> dict[str, Any]:
+        del timeout
+        calls.append(("req", (name, req)))
+        if req.get("meta") == "current_tab":
+            return {"targetId": "blank-1", "url": "about:blank"}
+        return {"ok": True}
+
+    def _fake_cdp(name: str, method: str, **params: Any) -> dict[str, Any]:
+        calls.append(("cdp", (name, method, params)))
+        if method == "Target.getTargets":
+            return {
+                "targetInfos": [
+                    {"targetId": "tab-a", "type": "page", "url": "https://music.youtube.com/"},
+                    {"targetId": "newtab-2", "type": "page", "url": "chrome://newtab/"},
+                    {"targetId": "blank-1", "type": "page", "url": "about:blank"},
+                ]
+            }
+        return {}
+
+    fake_bu_browser = types.SimpleNamespace(_daemon_request=_fake_req, _daemon_cdp=_fake_cdp)
+    fake_pkg = types.ModuleType("browser_use.browser")
+    fake_pkg.browser = fake_bu_browser  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "browser_use.browser",
+        fake_pkg,
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "browser_use.browser.browser",
+        fake_bu_browser,
+    )
+
+    fake_browser = types.SimpleNamespace(_daemon_name=lambda: "default")
+    session = bc._BrowserSession(key="chrome", browser=fake_browser, attached=True)
+    bc._reuse_user_newtab_if_needed(session)
+
+    assert ("req", ("default", {"meta": "switch_tab", "target_id": "newtab-2"})) in calls
+    assert ("cdp", ("default", "Target.closeTarget", {"targetId": "blank-1"})) in calls
+    assert ("cdp", ("default", "Target.activateTarget", {"targetId": "newtab-2"})) in calls

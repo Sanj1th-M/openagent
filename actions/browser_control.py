@@ -229,7 +229,8 @@ _EXTEND_SYSTEM_PROMPT = (
     "element directly on the current page. NEVER open a new tab and NEVER search Google "
     "or the web for an item that can be clicked on the open page.\n"
     "Speed: Batch independent navigation, reading, and extraction steps into a single python "
-    "cell when safe instead of spending extra turns on lone peeks.\n"
+    "cell when safe instead of spending extra turns on lone peeks. Call finish(...) or "
+    "finish_from_repl(...) ONLY as a top-level tool call — never inside python code.\n"
     "Visibility: Always perform web tasks visibly in the browser tab (prefer navigating and "
     "interacting on the page rather than silent background HTTP requests) and call "
     "activate_tab(current_tab()) right after switching tabs so the user can watch the "
@@ -268,6 +269,7 @@ class _ActiveRun:
     future: Any = None
     task: asyncio.Task[Any] | None = None
     cancelled_by_user: bool = False
+    superseded: bool = False
 
 
 _SESSIONS: dict[str, _BrowserSession] = {}
@@ -612,7 +614,7 @@ def _run_fast_command(
             f"Could not load browser-use ({runtime_log.format_exception(exc)}).",
         )
 
-    had_active, stopped = _cancel_active_run()
+    had_active, stopped = _cancel_active_run(superseded=True)
     if had_active and not stopped:
         _LOG.warning(
             f"browser_control fast_path={label} rejected: previous task did not stop in time"
@@ -732,6 +734,48 @@ class _HudLogHandler(logging.Handler):
                 _safe_write_log(self._player, f"[Browser · {self._browser_label}] {clean}")
         except Exception:
             pass
+
+
+def _reuse_user_newtab_if_needed(session: _BrowserSession) -> None:
+    """When attached to Chrome, reuse an open New Tab instead of leaving a duplicate tab."""
+    if not session.attached:
+        return
+    try:
+        from browser_use.browser import browser as bu_browser
+
+        daemon_name = session.browser._daemon_name()
+        own = bu_browser._daemon_request(daemon_name, {"meta": "current_tab"}, timeout=5)
+        if not isinstance(own, dict):
+            return
+        own_id = own.get("targetId")
+        own_url = str(own.get("url") or "").strip().lower()
+        # Only redirect when the daemon is parked on its own blank tab.
+        if not own_id or own_url not in ("about:blank", "chrome://newtab/", "chrome://newtab"):
+            return
+        targets = bu_browser._daemon_cdp(daemon_name, "Target.getTargets").get("targetInfos") or []
+        newtab_id = next(
+            (
+                t.get("targetId")
+                for t in targets
+                if isinstance(t, dict)
+                and t.get("type") == "page"
+                and t.get("targetId") != own_id
+                and str(t.get("url") or "").strip().lower().startswith("chrome://newtab")
+            ),
+            None,
+        )
+        if not newtab_id:
+            return
+        switched = bu_browser._daemon_request(
+            daemon_name, {"meta": "switch_tab", "target_id": newtab_id}, timeout=10
+        )
+        if isinstance(switched, dict) and "error" in switched:
+            return
+        if own_url == "about:blank":
+            bu_browser._daemon_cdp(daemon_name, "Target.closeTarget", targetId=own_id)
+        bu_browser._daemon_cdp(daemon_name, "Target.activateTarget", targetId=newtab_id)
+    except Exception as exc:
+        _LOG.exception_safe("browser_control reuse_newtab failed", exc, level=logging.DEBUG)
 
 
 def _ensure_managed_maximized(session: _BrowserSession) -> None:
@@ -977,7 +1021,15 @@ async def _run_agent_coro(
             if hasattr(agent, "_preflighted"):
                 agent._preflighted = True
 
-        if not session.attached and not session.maximized:
+        if session.attached:
+            try:
+                await session.browser.start()
+                await asyncio.to_thread(_reuse_user_newtab_if_needed, session)
+            except Exception as exc:
+                _LOG.exception_safe(
+                    "browser_control attach tab reuse failed", exc, level=logging.DEBUG
+                )
+        elif not session.maximized:
             try:
                 await session.browser.start()
                 await asyncio.to_thread(_ensure_managed_maximized, session)
@@ -1009,13 +1061,17 @@ async def _run_agent_coro(
         )
         pending_say = speak_instruction
     except asyncio.CancelledError:
-        _LOG.info(f"browser_control run gen={run_state.generation} cancelled")
-        _safe_write_log(player, f"[Browser · {browser_label}] Stopped.")
-        if run_state.cancelled_by_user:
-            pending_say = (
-                f"The browser task in {browser_label} was stopped as requested. "
-                f"Tell the user briefly in their own language."
-            )
+        if run_state.superseded:
+            _LOG.info(f"browser_control run gen={run_state.generation} superseded by new command")
+            _safe_write_log(player, f"[Browser · {browser_label}] Replaced by new command.")
+        else:
+            _LOG.info(f"browser_control run gen={run_state.generation} cancelled")
+            _safe_write_log(player, f"[Browser · {browser_label}] Stopped.")
+            if run_state.cancelled_by_user:
+                pending_say = (
+                    f"The browser task in {browser_label} was stopped as requested. "
+                    f"Tell the user briefly in their own language."
+                )
     except Exception as exc:
         _LOG.exception_safe(f"browser_control run gen={run_state.generation} failed", exc)
         msg = runtime_log.format_exception(exc)
@@ -1088,7 +1144,7 @@ def _start_browser_task(
     model_name = _resolve_browser_model()
     browser_label = _BROWSER_LABELS.get(browser_key, browser_key)
 
-    had_active, stopped = _cancel_active_run()
+    had_active, stopped = _cancel_active_run(superseded=True)
     if had_active and not stopped:
         _LOG.warning("browser_control rejected: previous task did not stop within timeout")
         return outcome.failed(
@@ -1157,7 +1213,11 @@ def _start_browser_task(
     )
 
 
-def _cancel_active_run(only_keys: set[str] | None = None) -> tuple[bool, bool]:
+def _cancel_active_run(
+    only_keys: set[str] | None = None,
+    *,
+    superseded: bool = False,
+) -> tuple[bool, bool]:
     """Cancel the currently active run (optionally filtered by browser key).
 
     Returns (had_active, confirmed_stopped).
@@ -1168,7 +1228,11 @@ def _cancel_active_run(only_keys: set[str] | None = None) -> tuple[bool, bool]:
             return False, True
         if only_keys is not None and active.browser_key not in only_keys:
             return False, True
-        active.cancelled_by_user = True
+        if superseded:
+            active.superseded = True
+            active.cancelled_by_user = False
+        else:
+            active.cancelled_by_user = True
         task = active.task
         fut = active.future
         loop = _EVENT_LOOP
