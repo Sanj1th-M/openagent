@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import hashlib
+import hmac
 import logging
 import os
 import platform
@@ -257,7 +257,7 @@ class _BrowserSession:
     last_used: float = field(default_factory=time.monotonic)
     agent: Any | None = None
     agent_model: str | None = None
-    agent_key_sig: str | None = None
+    _agent_key: str | None = field(default=None, repr=False)
     maximized: bool = False
 
 
@@ -889,21 +889,21 @@ def _format_completion(
     return f"Browser task failed: {reason}", speak, True
 
 
-def _key_signature(api_key: str) -> str:
-    """Return a non-secret digest used only to detect API key rotation for cached Agents."""
-    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-
-
 def _agent_is_reusable(
     session: _BrowserSession,
     model_name: str,
-    key_sig: str,
+    api_key: str,
 ) -> bool:
     """Return True if the session holds a healthy cached Agent matching model and key."""
     agent = session.agent
     if agent is None:
         return False
-    if session.agent_model != model_name or session.agent_key_sig != key_sig:
+    if session.agent_model != model_name or session._agent_key is None:
+        return False
+    if not hmac.compare_digest(
+        session._agent_key.encode("utf-8"),
+        api_key.encode("utf-8"),
+    ):
         return False
     if getattr(agent, "_running", False):
         return False
@@ -968,7 +968,6 @@ async def _run_agent_coro(
     reused_agent = False
     agent_mode = "default" if session.attached else "ultrafast"
     pending_say: str | None = None
-    key_sig = _key_signature(api_key)
     t_run = time.monotonic()
     try:
         run_state.task = asyncio.current_task()
@@ -978,17 +977,17 @@ async def _run_agent_coro(
         _safe_write_log(player, f"[Browser · {browser_label}] Starting ({mode_note})...")
 
         with _BROWSER_LOCK:
-            if _agent_is_reusable(session, model_name, key_sig):
+            if _agent_is_reusable(session, model_name, api_key):
                 agent = session.agent
                 session.agent = None
                 session.agent_model = None
-                session.agent_key_sig = None
+                session._agent_key = None
                 reused_agent = True
             elif session.agent is not None:
                 stale_agent = session.agent
                 session.agent = None
                 session.agent_model = None
-                session.agent_key_sig = None
+                session._agent_key = None
 
         if stale_agent is not None:
             await _close_agent_safely(stale_agent)
@@ -1091,7 +1090,7 @@ async def _run_agent_coro(
                     if _SESSIONS.get(session.key) is session and session.agent is None:
                         session.agent = agent
                         session.agent_model = model_name
-                        session.agent_key_sig = key_sig
+                        session._agent_key = api_key
                         stored = True
             if not stored:
                 await _close_agent_safely(agent)
@@ -1260,7 +1259,7 @@ def _stop_session(session: _BrowserSession) -> tuple[bool, str]:
         cached_agent = session.agent
         session.agent = None
         session.agent_model = None
-        session.agent_key_sig = None
+        session._agent_key = None
 
     loop = _EVENT_LOOP
     if cached_agent is not None and loop is not None and loop.is_running():

@@ -664,3 +664,30 @@ def test_reuse_user_newtab_switches_and_closes_blank_tab(
     assert ("req", ("default", {"meta": "switch_tab", "target_id": "newtab-2"})) in calls
     assert ("cdp", ("default", "Target.closeTarget", {"targetId": "blank-1"})) in calls
     assert ("cdp", ("default", "Target.activateTarget", {"targetId": "newtab-2"})) in calls
+
+
+def test_agent_reusable_checks_key_in_constant_time_and_hides_key_from_repr() -> None:
+    secret_a = "AIza" + ("A" * 35)
+    secret_b = "AIza" + ("B" * 35)
+    fake_agent = types.SimpleNamespace(
+        task="old",
+        _history=None,
+        _continue=False,
+        _tasks=["old"],
+        _running=False,
+        _repl=object(),
+    )
+    session = bc._BrowserSession(
+        key="chrome",
+        browser=object(),
+        attached=True,
+        agent=fake_agent,
+        agent_model=bc.DEFAULT_MODEL,
+        _agent_key=secret_a,
+    )
+
+    assert secret_a not in repr(session)
+    assert bc._agent_is_reusable(session, bc.DEFAULT_MODEL, secret_a) is True
+    assert bc._agent_is_reusable(session, bc.DEFAULT_MODEL, secret_b) is False
+    # Non-ASCII key comparison must not raise TypeError in hmac.compare_digest.
+    assert bc._agent_is_reusable(session, bc.DEFAULT_MODEL, "k\u00e9y-non-ascii") is False
