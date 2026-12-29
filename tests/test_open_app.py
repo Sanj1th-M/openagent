@@ -340,3 +340,35 @@ def test_linux_browser_fallback_alias_attempts_requested_app_launch_not_firefox(
     result = open_app.open_app({"app_name": "Instagram"})
     assert result.startswith("status=started ")
     assert captured_args == [(None, "Instagram", "Instagram", set())]
+
+
+def test_open_app_maximizes_chrome_launch_and_focus(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(open_app, "_SYSTEM", "Windows")
+    assert open_app._is_browser_app("Google Chrome", "chrome") is True
+    assert open_app._is_browser_app("Microsoft Edge", "msedge") is True
+    assert open_app._is_browser_app("Notepad", "notepad") is False
+    assert open_app._exe_launch_args(r"C:\Program Files\Google\Chrome\Application\chrome.exe") == [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "--start-maximized",
+    ]
+    assert open_app._exe_launch_args(r"C:\Windows\notepad.exe") == [r"C:\Windows\notepad.exe"]
+
+    chrome_match = appidentity.Match(
+        pid=4321,
+        name="chrome.exe",
+        score=100,
+        is_self=False,
+        titles=["New tab - Google Chrome"],
+    )
+    monkeypatch.setattr(appidentity, "running", lambda *_a, **_kw: [chrome_match])
+    monkeypatch.setattr(open_app, "_resolve_windows_installed_exe", lambda _name: "")
+    focus_calls: list[tuple[int, bool]] = []
+
+    def fake_focus(m: appidentity.Match, *, maximize: bool = False) -> bool:
+        focus_calls.append((m.pid, maximize))
+        return True
+
+    monkeypatch.setattr(appidentity, "focus", fake_focus)
+    res = open_app.open_app({"app_name": "Google Chrome"})
+    assert res.startswith("status=done ")
+    assert focus_calls == [(4321, True)]

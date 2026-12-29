@@ -95,6 +95,7 @@ def _install_fake_browser_use(
         "agents": [],
         "browser_stops": 0,
         "agent_closes": 0,
+        "cdp_calls": [],
     }
 
     class FakeBrowser:
@@ -102,6 +103,16 @@ def _install_fake_browser_use(
             self.kind = kind
             self.kwargs = kwargs
             recorded["browsers"].append(self)
+
+        async def start(self) -> dict[str, str]:
+            return {}
+
+        def _cdp(self):
+            def _call(method: str, session_id: str | None = None, **params: Any) -> dict[str, Any]:
+                recorded["cdp_calls"].append((method, session_id, params))
+                return {}
+
+            return _call
 
         async def stop(self) -> list[Any]:
             recorded["browser_stops"] += 1
@@ -294,6 +305,8 @@ def test_hybrid_attaches_when_chrome_debugging_live(monkeypatch: pytest.MonkeyPa
     assert rec["agents"][0].kwargs["highlight_actions"] is True
     assert rec["agents"][0]._preflighted is True
     assert "activate_tab(current_tab())" in rec["agents"][0].kwargs["extend_system_message"]
+    assert "NEVER call new_tab" in rec["agents"][0].kwargs["extend_system_message"]
+    assert "NEVER search Google" in rec["agents"][0].kwargs["extend_system_message"]
     assert rec["llms"][0].model == bc.DEFAULT_MODEL
     assert rec["llms"][0].api_key == fake_key
     assert any("step 1:" in line for line in player.logs)
@@ -371,7 +384,7 @@ def test_hybrid_launches_managed_edge_and_reuses_keep_alive(
     # Rotating the API key also invalidates and closes the warm Agent.
     monkeypatch.setattr(bc.config_manager, "get_gemini_key", lambda: "AIza" + ("Z" * 35))
     player.said_event.clear()
-    out4 = bc.browser_control({"task": "Refresh", "browser": "edge"}, player=player)
+    out4 = bc.browser_control({"task": "Check the pricing table", "browser": "edge"}, player=player)
     assert out4.startswith("status=started ")
     assert player.said_event.wait(timeout=5.0)
     assert _wait_until(lambda: bc._ACTIVE_RUN is None)
@@ -561,3 +574,43 @@ def test_browser_control_rejects_missing_executable_for_brave(
     out = bc.browser_control({"task": "Open example.com", "browser": "brave"})
     assert out.startswith("status=failed ")
     assert "Brave is not installed" in out
+
+
+def test_match_fast_command_patterns() -> None:
+    assert bc._match_fast_command("scroll down", None) is not None
+    assert bc._match_fast_command("Please scroll down a bit", None) is not None
+    assert bc._match_fast_command("scroll up", None) is not None
+    assert bc._match_fast_command("scroll to the bottom", None) is not None
+    assert bc._match_fast_command("scroll to top", None) is not None
+    assert bc._match_fast_command("go back", None) is not None
+    assert bc._match_fast_command("go forward", None) is not None
+    assert bc._match_fast_command("refresh the page", None) is not None
+    # Compound tasks or explicit URLs must still go through the full Agent.
+    assert bc._match_fast_command("scroll down and click pricing", None) is None
+    assert bc._match_fast_command("scroll down", "https://example.com") is None
+    assert bc._match_fast_command("find the star count on GitHub", None) is None
+
+
+def test_fast_command_runs_via_cdp_and_supersedes_running_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bc.config_manager, "get_gemini_key", lambda: "AIza" + ("G" * 35))
+    monkeypatch.setattr(bc.config_manager, "load_api_keys", lambda: {})
+    rec = _install_fake_browser_use(monkeypatch, chrome_live=True, run_delay=10.0)
+    player = _FakePlayer()
+
+    # Start a long autonomous task first.
+    start_out = bc.browser_control({"task": "Search example.com for pricing"}, player=player)
+    assert start_out.startswith("status=started ")
+    assert _wait_until(lambda: bc._ACTIVE_RUN is not None and bc._ACTIVE_RUN.task is not None)
+    assert len(rec["agents"]) == 1
+
+    # Sending "scroll down" auto-cancels the stuck task and executes over CDP
+    # without spawning a second browser-use Agent.
+    fast_out = bc.browser_control({"task": "scroll down"}, player=player)
+    assert fast_out.startswith("status=done ")
+    assert "command=scroll_down" in fast_out
+    assert "fast_path=true" in fast_out
+    assert bc._ACTIVE_RUN is None
+    assert len(rec["agents"]) == 1
+    assert any(method == "Runtime.evaluate" for method, _sid, _p in rec["cdp_calls"])
