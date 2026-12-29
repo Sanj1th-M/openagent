@@ -228,7 +228,7 @@ from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
-    get_mcp_servers,
+    get_mcp_servers, get_quiet_micro_actions,
 )
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
@@ -2985,6 +2985,43 @@ class JarvisLive:
 
         return out
 
+    _WANTED_ACTION_RE = re.compile(r"\bwanted=([a-z_]+)\b")
+    _QUIET_COMPUTER_ACTIONS: frozenset[str] = frozenset({
+        "volume_set", "volume_up", "volume_down", "mute", "unmute", "toggle_mute",
+        "brightness_set", "brightness_up", "brightness_down",
+        "media_play_pause", "media_next", "media_previous", "media_stop",
+        "seek_forward", "seek_backward", "pause_video",
+        "scroll_up", "scroll_down", "scroll_top", "scroll_bottom",
+        "page_up", "page_down", "next_tab", "prev_tab", "go_back", "go_forward",
+        "refresh_page", "zoom_in", "zoom_out", "zoom_reset",
+        "find_on_page", "focus_search",
+        "copy", "paste", "cut", "undo", "redo", "select_all",
+        "enter", "escape", "press_key",
+        "full_screen", "minimize", "maximize", "snap_left", "snap_right",
+        "switch_window", "show_desktop",
+    })
+
+    def _is_silent_micro_action(self, name: str, args: dict[str, Any], result: object) -> bool:
+        """Return True only when a repeatable micro-action succeeded cleanly and quiet mode is on."""
+        try:
+            if not get_quiet_micro_actions():
+                return False
+        except Exception:
+            return False
+        text = str(result or "").lstrip()
+        if not text.startswith("status=done "):
+            return False
+        if "[CONFIRMATION_PENDING]" in text:
+            return False
+        if name == "computer_settings":
+            first_line = text.split("\n", 1)[0]
+            m = self._WANTED_ACTION_RE.search(first_line)
+            return bool(m and m.group(1) in self._QUIET_COMPUTER_ACTIONS)
+        mcp_mgr = getattr(self, "_mcp_manager", None)
+        if mcp_mgr is not None and hasattr(mcp_mgr, "is_quiet_tool"):
+            return bool(mcp_mgr.is_quiet_tool(name, args))
+        return False
+
     @staticmethod
     def _safe_tool_log_name(name: object) -> str:
         text = str(name or "").strip()
@@ -3318,11 +3355,30 @@ class JarvisLive:
         # the API default and behave as they always have.
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
-        _extra = {"scheduling": _sched} if _sched else {}
+        _silent_ok = self._is_silent_micro_action(name, args, result)
+        _mcp_mgr_sched = getattr(self, "_mcp_manager", None)
+        _is_quiet_candidate = (
+            name == "computer_settings"
+            or (
+                _mcp_mgr_sched is not None
+                and hasattr(_mcp_mgr_sched, "is_quiet_tool")
+                and _mcp_mgr_sched.is_quiet_tool(name, args)
+            )
+        )
+        _resp_payload: dict[str, Any] = {"result": result}
+        if _silent_ok:
+            _extra = {"scheduling": "SILENT"}
+            _resp_payload["silent"] = True
+        elif _is_quiet_candidate:
+            # Ensure failures, unverified outcomes, confirmations, and larger
+            # actions on NON_BLOCKING quiet-capable tools always speak back.
+            _extra = {"scheduling": _sched or "WHEN_IDLE"}
+        else:
+            _extra = {"scheduling": _sched} if _sched else {}
         return (
             _types().FunctionResponse(
                 id=fc.id, name=name,
-                response={"result": result},
+                response=_resp_payload,
                 **_extra
             ),
             _status,

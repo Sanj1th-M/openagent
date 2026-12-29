@@ -36,7 +36,7 @@ _SENSITIVE_QUERY_KEYS = frozenset(
 )
 _VALID_TRANSPORTS = frozenset({"stdio", "streamable_http", "sse"})
 _VALID_MODES = frozenset({"direct", "lazy"})
-_VALID_CONFIRM_MODES = frozenset({"destructive", "write", "all"})
+_VALID_CONFIRM_MODES = frozenset({"destructive", "write", "all", "explicit"})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 DEFAULT_TIMEOUT_S = 20.0

@@ -7,6 +7,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from core.mcp.config import (
     validate_remote_url,
 )
 from core.mcp.schema import (
+    QUIET_CHROME_MCP_TOOLS,
     annotations_to_dict,
     build_declaration,
     compute_schema_digest,
@@ -38,6 +40,45 @@ _MAX_PAGES = 10
 _MAX_TOOLS_PER_SERVER = 250
 _BACKOFF_STEPS_S = (2.0, 5.0, 15.0, 60.0)
 _MAX_CONFIRM_DETAIL_CHARS = 300
+_REF_PREFIX_RE = re.compile(r"^\s*\[?\s*ref\s*=\s*(e\d+)\s*\]?\s*$", re.IGNORECASE)
+_PW_REF_TOOLS = frozenset(
+    {
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_fill_form",
+        "browser_type",
+        "browser_select_option",
+    }
+)
+
+
+def _normalize_playwright_args(
+    server_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """Normalize common LLM ref mistakes (`ref` key or `ref=e132` prefix) for Playwright."""
+    if server_id != "playwright" or tool_name not in _PW_REF_TOOLS:
+        return arguments
+    out = dict(arguments)
+    if not out.get("target") and isinstance(out.get("ref"), str) and out["ref"].strip():
+        out["target"] = out.pop("ref").strip()
+    target = out.get("target")
+    if isinstance(target, str):
+        m = _REF_PREFIX_RE.fullmatch(target)
+        if m:
+            out["target"] = m.group(1)
+    return out
+
+
+def _sanitize_multiline_text(text: str, *, max_len: int) -> str:
+    """Redact secrets line-by-line while preserving newlines for YAML snapshots."""
+    clipped = text[:max_len]
+    if len(text) > max_len:
+        clipped += "\n...[truncated]"
+    lines = clipped.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(runtime_log.sanitize_text(line, max_len=max_len) for line in lines)
 
 
 def is_sdk_available() -> bool:
@@ -174,6 +215,7 @@ def _meta_tool_declarations() -> list[dict[str, Any]]:
             ),
             "brief": "Call an MCP server tool by server id and name.",
             "tier": "extra",
+            "behavior": "NON_BLOCKING",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -287,9 +329,8 @@ def _format_tool_result(
         return outcome.done(f"mcp:{server_id}.{tool_name}", server=server_id, tool=tool_name)
 
     # Sanitize and truncate BEFORE untrusted() so the closing fence is never clipped.
-    # Place the fenced block on its own line so outcome._render() never flattens
-    # newlines or rewrites quotes inside structured/DOM MCP output.
-    scrubbed = runtime_log.sanitize_text(raw_text, max_len=max_output_chars)
+    # Preserve newlines so YAML accessibility snapshots remain readable for ref parsing.
+    scrubbed = _sanitize_multiline_text(raw_text, max_len=max_output_chars)
     fenced = outcome.untrusted(f"mcp_{server_id}", scrubbed)
     header = outcome.done(f"mcp:{server_id}.{tool_name}", server=server_id, tool=tool_name)
     return f"{header}\n{fenced}"
@@ -359,9 +400,12 @@ class MCPManager:
             self._reload_config_locked()
 
     def disabled_builtin_tools(self) -> frozenset[str]:
-        """Built-in tools automatically replaced by enabled MCP presets."""
+        """Built-in tools automatically replaced by enabled browser MCP servers."""
         with self._lock:
-            if any(cfg.enabled and cfg.is_chrome_devtools for cfg in self._configs.values()):
+            if any(
+                cfg.enabled and (cfg.is_chrome_devtools or cfg.server_id == "playwright")
+                for cfg in self._configs.values()
+            ):
                 return frozenset({"browser_control"})
             return frozenset()
 
@@ -386,12 +430,19 @@ class MCPManager:
                     continue
                 declared = make_tool_name(sid, tname, used)
                 entry.declared_name = declared
+                behavior = (
+                    "NON_BLOCKING"
+                    if (state.config.is_chrome_devtools or sid == "playwright")
+                    and tname in QUIET_CHROME_MCP_TOOLS
+                    else None
+                )
                 entry.declaration = build_declaration(
                     declared_name=declared,
                     server_id=sid,
                     description=entry.description,
                     input_schema=entry.input_schema,
                     annotations=entry.annotations,
+                    behavior=behavior,
                 )
                 entry.exposed_direct = True
                 new_map[declared] = (sid, tname)
@@ -415,6 +466,24 @@ class MCPManager:
             return self.has_configured_servers()
         with self._lock:
             return name in self._direct_map
+
+    def is_quiet_tool(self, name: str, args: Mapping[str, Any] | None = None) -> bool:
+        """Return True for repeatable browser MCP micro-actions that stay silent on success."""
+        if name == "mcp_call_tool":
+            raw = args or {}
+            sid = str(raw.get("server") or "").strip().lower()
+            tname = str(raw.get("tool") or "").strip()
+        else:
+            with self._lock:
+                target = self._direct_map.get(name)
+            if target is None:
+                return False
+            sid, tname = target
+        with self._lock:
+            cfg = self._configs.get(sid)
+        if cfg is None or not (cfg.is_chrome_devtools or cfg.server_id == "playwright"):
+            return False
+        return tname in QUIET_CHROME_MCP_TOOLS
 
     # ── Background event loop ───────────────────────────────────────────────
     def _ensure_loop(self) -> asyncio.AbstractEventLoop | None:
@@ -797,6 +866,8 @@ class MCPManager:
             return True
         if entry.original_name in cfg.require_confirm:
             return True
+        if cfg.confirm_mode == "explicit":
+            return False
         if cfg.confirm_mode == "write":
             return entry.annotations.get("read_only_hint") is not True
         # Default: "destructive"
@@ -856,6 +927,7 @@ class MCPManager:
                 "mcp_servers(action='approve_schema') to review and re-approve it",
             )
 
+        arguments = _normalize_playwright_args(server_id, tool_name, arguments)
         if self._needs_confirmation(cfg, entry):
             if confirm.pending_title():
                 return outcome.failed(
@@ -921,7 +993,15 @@ class MCPManager:
             )
             return outcome.failed(action_key, safe_err)
 
-        return _format_tool_result(server_id, tool_name, res, max_output_chars=max_out)
+        formatted = _format_tool_result(server_id, tool_name, res, max_output_chars=max_out)
+        if bool(getattr(res, "is_error", False)):
+            arg_keys = ",".join(sorted(str(k) for k in arguments.keys()))[:80]
+            err_preview = runtime_log.sanitize_text(formatted, max_len=240)
+            self._rlog.warning(
+                f"MCP tool returned error (server={server_id}, tool={tool_name}, "
+                f"arg_keys=[{arg_keys}], detail={err_preview})"
+            )
+        return formatted
 
     def _handle_list_tools(self, args: dict[str, Any]) -> str:
         srv_filter = str(args.get("server") or "").strip().lower()

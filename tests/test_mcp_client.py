@@ -26,7 +26,7 @@ from core.mcp.config import (
     build_stdio_env,
     parse_server_config,
 )
-from core.mcp.manager import _format_tool_result
+from core.mcp.manager import _format_tool_result, _normalize_playwright_args
 from core.mcp.schema import (
     build_declaration,
     compute_schema_digest,
@@ -361,8 +361,24 @@ def test_format_tool_result_truncates_before_untrusted_fence_and_omits_images() 
     multiline = _format_tool_result(
         "srv", "page", _FakeResult([_FakeText('line1\n"line2"')]), max_output_chars=500
     )
-    # sanitize_text flattens newlines to ' | ' (log-injection guard) while preserving quotes.
-    assert outcome.unwrap(multiline) == 'line1 | "line2"'
+    # Newlines and quotes are preserved inside fenced MCP output for YAML snapshots.
+    assert outcome.unwrap(multiline) == 'line1\n"line2"'
+
+
+def test_normalize_playwright_args_fixes_common_ref_mistakes() -> None:
+    assert _normalize_playwright_args("playwright", "browser_click", {"ref": "e132"}) == {
+        "target": "e132"
+    }
+    assert _normalize_playwright_args("playwright", "browser_click", {"target": "ref=e132"}) == {
+        "target": "e132"
+    }
+    assert _normalize_playwright_args("playwright", "browser_click", {"target": "[ref=e42]"}) == {
+        "target": "e42"
+    }
+    assert _normalize_playwright_args("playwright", "browser_click", {"target": "a.nav-link"}) == {
+        "target": "a.nav-link"
+    }
+    assert _normalize_playwright_args("other", "browser_click", {"ref": "e132"}) == {"ref": "e132"}
 
     img_only = _format_tool_result(
         "srv", "shot", _FakeResult([_FakeImage("B" * 4000)]), max_output_chars=500

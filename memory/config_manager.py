@@ -762,3 +762,19 @@ def save_mcp_schema_pin(server_id: str, tool_name: str, digest: str) -> None:
     pins[server_id] = server_pins
     data["mcp_schema_pins"] = pins
     _write_config(data)
+
+
+# ── Quiet micro-actions ──────────────────────────────────────────────────────
+def get_quiet_micro_actions() -> bool:
+    """Stay silent on success for repeatable micro-actions (default True)."""
+    val = load_api_keys().get("quiet_micro_actions")
+    return True if val is None else bool(val)
+
+
+@_locked
+def save_quiet_micro_actions(enabled: bool) -> None:
+    """Enable or disable silent execution of repeatable micro-actions."""
+    ensure_config_dir()
+    data = _read_for_write()
+    data["quiet_micro_actions"] = bool(enabled)
+    _write_config(data)

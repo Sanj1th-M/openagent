@@ -128,6 +128,9 @@ Configured via `memory/config_manager.py` (`get_mcp_servers()`, `save_mcp_server
 - **`mcp_settings`**: `max_direct_tools` *(0–100, default `80`)*, `max_output_chars` *(500–32000, default `8000`)*.
 - **`mcp_schema_pins`**: Canonical SHA-256 digests per `(server_id, tool_name)` persisted on first load and verified on reconnect to block silent tool schema rug pulls.
 
+### I. Quiet Micro-Actions (`quiet_micro_actions`)
+- **`quiet_micro_actions`** *(boolean, default `true`)*: Managed via `memory/config_manager.py` (`get_quiet_micro_actions()` / `save_quiet_micro_actions()`). When `true`, verified `status=done` repeatable micro-actions — `computer_settings` volume/mute/brightness/media/scroll/tab-switch/zoom/keypress/window-snap actions and `chrome-devtools` MCP `click`/`hover`/`drag`/`fill`/`fill_form`/`press_key`/`type_text`/`select_page`/`resize_page` — return `scheduling="SILENT"` with `"silent": true` (and skip generation in `providers/engine_pipeline.py`). Larger actions (opening/closing apps, new/close tabs, `navigate_page`, playlists, screenshots, files, searches) stay brief 1-line replies, and failures, unverified outcomes, doubts, and confirmations always speak.
+
 ---
 
 ## 4. Environment Variables

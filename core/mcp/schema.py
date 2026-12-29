@@ -12,6 +12,42 @@ MAX_DESC_LEN = 1024
 MAX_BRIEF_LEN = 180
 MAX_SCHEMA_DEPTH = 6
 
+# Atomic Chrome DevTools MCP actions that stay silent on verified success when
+# quiet_micro_actions is enabled (navigation, reads, screenshots, and eval speak).
+QUIET_CHROME_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "click",
+        "hover",
+        "drag",
+        "fill",
+        "fill_form",
+        "press_key",
+        "type_text",
+        "select_page",
+        "resize_page",
+        # Official @playwright/mcp equivalent micro-actions
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_fill_form",
+        "browser_press_key",
+        "browser_type",
+        "browser_select_option",
+        "browser_resize",
+    }
+)
+
+_REF_REQUIRED_PLAYWRIGHT_TOOLS: frozenset[str] = frozenset(
+    {
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_fill_form",
+        "browser_type",
+        "browser_select_option",
+    }
+)
+
 _IDENT_CHARS_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _GEMINI_TYPE_MAP = {
     "object": "OBJECT",
@@ -314,6 +350,7 @@ def build_declaration(
     description: str,
     input_schema: Any,
     annotations: Any,
+    behavior: str | None = None,
 ) -> dict[str, Any]:
     """Build a Gemini-compatible function declaration with budget metadata."""
     ann = annotations_to_dict(annotations)
@@ -323,13 +360,21 @@ def build_declaration(
     if ann.get("destructive_hint") is True:
         tags.append("destructive")
     prefix = f"[{' | '.join(tags)}] "
+    if declared_name.endswith(tuple(f"__{t}" for t in _REF_REQUIRED_PLAYWRIGHT_TOOLS)):
+        prefix += (
+            "Call browser_find(text=...) FIRST (preferred over browser_snapshot on large pages) "
+            "and pass the bare ref in target (e.g. target='e132', without 'ref='). "
+        )
     body = " ".join(str(description or "MCP tool.").split())
     full_desc = (prefix + body)[:MAX_DESC_LEN]
     brief_desc = (prefix + body)[:MAX_BRIEF_LEN]
-    return {
+    decl: dict[str, Any] = {
         "name": declared_name,
         "description": full_desc,
         "brief": brief_desc,
         "tier": "extra",
         "parameters": sanitize_schema(input_schema),
     }
+    if behavior:
+        decl["behavior"] = behavior
+    return decl

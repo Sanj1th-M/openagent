@@ -1347,5 +1347,9 @@ TOOL = {
         },
         "required": []
     },
+    # Required for Gemini Live to honor per-call scheduling="SILENT" on
+    # repeatable micro-actions (scroll, volume, brightness, media, keys) while
+    # still speaking on WHEN_IDLE for bigger actions, confirmations, and errors.
+    "behavior": "NON_BLOCKING",
     "handler": computer_settings,
 }
