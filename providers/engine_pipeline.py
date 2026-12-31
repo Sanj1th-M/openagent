@@ -602,13 +602,10 @@ class PipelineEngine:
             self._tick("tools", time.monotonic() - started)
             self._timing["tool_names"] = ", ".join(
                 sorted(set(self._awaiting.values()))) or ""
-        all_silent = bool(function_responses)
         for fr in function_responses or []:
             call_id = str(getattr(fr, "id", "") or "")
             name = str(getattr(fr, "name", "") or self._awaiting.get(call_id, ""))
             raw_resp = getattr(fr, "response", None)
-            if not (isinstance(raw_resp, dict) and raw_resp.get("silent") is True):
-                all_silent = False
             payload = raw_resp
             if isinstance(payload, dict) and "result" in payload:
                 payload = payload["result"]
