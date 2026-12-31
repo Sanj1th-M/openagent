@@ -773,7 +773,28 @@ class MCPManager:
                 f"MCP server connected (server={cfg.server_id}, tools={len(state.tools)}, "
                 f"mode={cfg.mode})"
             )
-            await stop_ev.wait()
+
+            async def _wait_for_transport_close() -> None:
+                # MCP SDK 2.x owns the receive loop in its dispatcher. Its
+                # closed flag is set on EOF, including a clean stdio exit.
+                dispatcher = getattr(session, "_dispatcher", None)
+                while not bool(getattr(dispatcher, "_closed", False)):
+                    await asyncio.sleep(0.1)
+
+            stop_task = asyncio.create_task(stop_ev.wait())
+            close_task = asyncio.create_task(_wait_for_transport_close())
+            try:
+                done, _ = await asyncio.wait(
+                    (stop_task, close_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if close_task in done and not stop_ev.is_set():
+                    raise ConnectionError("MCP transport closed")
+            finally:
+                for task in (stop_task, close_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stop_task, close_task, return_exceptions=True)
 
     async def _fetch_all_tools(self, session: Any, cfg: ServerConfig) -> list[Any]:
         from mcp import types as mcp_types
@@ -971,24 +992,35 @@ class MCPManager:
         if loop is None or not loop.is_running():
             return outcome.failed(action_key, "MCP runtime loop is not running")
 
+        deadline = time.monotonic() + cfg.timeout_s + 5.0
+
         async def _invoke() -> Any:
             lock = state.call_lock
             if lock is None:
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError("MCP tool call expired before execution")
                 return await state.session.call_tool(
                     tool_name,
                     arguments,
                     read_timeout_seconds=cfg.timeout_s,
                 )
             async with lock:
+                # The caller may have timed out while this invocation waited
+                # behind another call. Never start a stale side effect.
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError("MCP tool call expired while queued")
                 return await state.session.call_tool(
                     tool_name,
                     arguments,
                     read_timeout_seconds=cfg.timeout_s,
                 )
 
+        fut = asyncio.run_coroutine_threadsafe(_invoke(), loop)
         try:
-            fut = asyncio.run_coroutine_threadsafe(_invoke(), loop)
             res = fut.result(timeout=cfg.timeout_s + 5.0)
+        except TimeoutError:
+            fut.cancel()
+            raise
         except Exception as exc:
             safe_err = runtime_log.sanitize_text(str(exc) or type(exc).__name__, max_len=240)
             self._rlog.warning(
