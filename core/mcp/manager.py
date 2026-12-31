@@ -402,15 +402,27 @@ class MCPManager:
         with self._lock:
             self._reload_config_locked()
 
-    def disabled_builtin_tools(self) -> frozenset[str]:
-        """Built-in tools automatically replaced by enabled browser MCP servers."""
+    def browser_replacement_server(self) -> str | None:
+        """Return a connected browser MCP server that can replace browser_control."""
         with self._lock:
-            if any(
-                cfg.enabled and (cfg.is_chrome_devtools or cfg.server_id == "playwright")
-                for cfg in self._configs.values()
-            ):
-                return frozenset({"browser_control"})
-            return frozenset()
+            for server_id in sorted(self._states):
+                state = self._states[server_id]
+                if (
+                    state.connected
+                    and state.config.enabled
+                    and (state.config.is_chrome_devtools or server_id == "playwright")
+                ):
+                    return server_id
+        return None
+
+    def disabled_builtin_tools(self) -> frozenset[str]:
+        """Hide browser_control only while a browser MCP replacement is connected.
+
+        Session declarations are built once. If a replacement connects after that
+        snapshot, browser_control remains available for this session; the MCP
+        declarations become available when the session rebuilds its tool catalog.
+        """
+        return frozenset({"browser_control"}) if self.browser_replacement_server() else frozenset()
 
     def has_configured_servers(self) -> bool:
         with self._lock:
