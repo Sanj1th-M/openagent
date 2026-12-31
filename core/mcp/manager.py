@@ -1018,9 +1018,13 @@ class MCPManager:
         fut = asyncio.run_coroutine_threadsafe(_invoke(), loop)
         try:
             res = fut.result(timeout=cfg.timeout_s + 5.0)
-        except TimeoutError:
+        except TimeoutError as exc:
             fut.cancel()
-            raise
+            safe_err = runtime_log.sanitize_text(str(exc) or type(exc).__name__, max_len=240)
+            self._rlog.warning(
+                f"MCP tool call failed (server={server_id}, tool={tool_name}, error={safe_err})"
+            )
+            return outcome.failed(action_key, safe_err)
         except Exception as exc:
             safe_err = runtime_log.sanitize_text(str(exc) or type(exc).__name__, max_len=240)
             self._rlog.warning(
