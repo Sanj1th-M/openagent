@@ -1784,10 +1784,10 @@ class JarvisLive:
             mcp_mgr = getattr(self, "_mcp_manager", None)
             if mcp_mgr is not None:
                 if name in mcp_mgr.disabled_builtin_tools():
+                    replacement = mcp_mgr.browser_replacement_server()
                     return outcome.failed(
                         name,
-                        "replaced by the enabled chrome-devtools MCP server; "
-                        "use mcp__chrome_devtools__* tools",
+                        f"replaced by connected {replacement} MCP server; use its MCP tools",
                     )
                 if mcp_mgr.has(name):
                     return mcp_mgr.run(name, parameters, player=self.ui)
@@ -3278,10 +3278,10 @@ class JarvisLive:
                 getattr(self, "_mcp_manager", None) is not None
                 and name in self._mcp_manager.disabled_builtin_tools()
             ):
+                replacement = self._mcp_manager.browser_replacement_server()
                 result = outcome.failed(
                     name,
-                    "replaced by the enabled chrome-devtools MCP server; "
-                    "use mcp__chrome_devtools__* tools",
+                    f"replaced by connected {replacement} MCP server; use its MCP tools",
                 )
 
             elif self._action_registry.has(name):
