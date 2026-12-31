@@ -623,9 +623,10 @@ class PipelineEngine:
             })
             self._awaiting.pop(call_id, None)
 
-        # Only ask the model again once every call it made has an answer, and
-        # skip speaking altogether when every result explicitly asked for silence.
-        if not self._awaiting and not all_silent:
+        # Silence suppresses the acknowledgement, not the task. Once every
+        # outstanding call has a result, ask the model to continue: it may have
+        # more steps to perform, or it may finish with a silent turn_end.
+        if not self._awaiting:
             self._start_generation()
 
     async def receive(self) -> AsyncIterator[Msg]:
