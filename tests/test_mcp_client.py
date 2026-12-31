@@ -451,8 +451,12 @@ def test_manager_lifecycle_rug_pull_confirm_and_hybrid_exposure(
         connect_override=_make_session,
     )
     try:
-        assert mgr.disabled_builtin_tools() == frozenset({"browser_control"})
+        # Configured is not connected: keep the built-in until MCP is ready.
+        assert mgr.browser_replacement_server() is None
+        assert mgr.disabled_builtin_tools() == frozenset()
         mgr.start(wait_s=5.0)
+        assert mgr.browser_replacement_server() == "chrome-devtools"
+        assert mgr.disabled_builtin_tools() == frozenset({"browser_control"})
         decls = mgr.get_tool_declarations()
         names = {d["name"] for d in decls}
         assert "mcp_list_tools" in names
