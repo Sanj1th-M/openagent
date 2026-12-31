@@ -245,7 +245,7 @@ def test_mcp_manager_is_quiet_tool_supports_direct_and_meta_calls() -> None:
         mgr.shutdown()
 
 
-def test_engine_pipeline_skips_generation_only_when_all_responses_silent() -> None:
+def test_engine_pipeline_continues_after_silent_micro_action() -> None:
     gen_calls = 0
 
     def _make_session() -> Any:
@@ -271,7 +271,8 @@ def test_engine_pipeline_skips_generation_only_when_all_responses_silent() -> No
         id="1", name="computer_settings", response={"result": "status=done", "silent": True}
     )
     asyncio.run(s1.send_tool_response(function_responses=[fr_silent]))
-    assert gen_calls == 0
+    # Silence suppresses speech, not the next model generation.
+    assert gen_calls == 1
 
     s2 = _make_session()
     s2._awaiting = {"1": "computer_settings", "2": "open_app"}
@@ -279,4 +280,4 @@ def test_engine_pipeline_skips_generation_only_when_all_responses_silent() -> No
         id="2", name="open_app", response={"result": "status=done app=Chrome"}
     )
     asyncio.run(s2.send_tool_response(function_responses=[fr_silent, fr_loud]))
-    assert gen_calls == 1
+    assert gen_calls == 2
