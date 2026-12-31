@@ -71,19 +71,24 @@ def _read_for_write() -> dict:
     if not CONFIG_FILE.exists():
         return {}
     last = None
-    for _ in range(3):
+    for attempt in range(3):
         try:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (OSError, ValueError) as e:
-            last = e
+        except OSError:
+            # An I/O failure is not evidence that the configuration is empty.
+            # Propagate it after the retries so callers cannot overwrite the
+            # existing file with a partial configuration.
+            if attempt == 2:
+                raise
             time.sleep(0.05)
+        except ValueError as e:
+            # Invalid JSON can still be preserved as a timestamped backup.
+            last = e
+            break
     backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.broken-{int(time.time())}")
-    try:
-        os.replace(CONFIG_FILE, backup)
-        print(f"[Config] api_keys.json could not be read ({last}) - kept as {backup.name}")
-    except Exception:
-        pass
+    os.replace(CONFIG_FILE, backup)
+    print(f"[Config] api_keys.json could not be read ({last}) - kept as {backup.name}")
     return {}
 
 @_locked
