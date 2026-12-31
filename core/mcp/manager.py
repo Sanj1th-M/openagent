@@ -323,7 +323,10 @@ def _format_tool_result(
         safe_err = runtime_log.sanitize_text(
             raw_text or "MCP server returned an error.", max_len=400
         )
-        return outcome.failed(f"mcp:{server_id}.{tool_name}", safe_err)
+        return outcome.failed(
+            f"mcp:{server_id}.{tool_name}",
+            outcome.untrusted(f"mcp_{server_id}", safe_err),
+        )
 
     if not raw_text:
         return outcome.done(f"mcp:{server_id}.{tool_name}", server=server_id, tool=tool_name)
