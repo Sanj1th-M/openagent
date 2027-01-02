@@ -25,6 +25,12 @@ certifi>=2024.2.2            # HTTPS roots beside the system's (core/tls.py)
 beautifulsoup4>=4.12,<5
 playwright>=1.40,<2
 
+# ── MCP client (multi-server tools: Chrome DevTools, GitHub, Composio, etc.) ──
+# httpx2 is declared explicitly alongside mcp because core/mcp/manager.py
+# imports it directly to enforce follow_redirects=False and TLS/timeouts.
+mcp>=2.0,<3
+httpx2>=2.10.0,<3
+
 # ── Video on the HUD ──────────────────────────────────────────────────────────
 # Qt plays local files and direct media URLs on its own — QtMultimedia comes
 # with PyQt6, so the player itself costs nothing. A YouTube page is not a video

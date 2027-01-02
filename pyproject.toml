@@ -14,7 +14,7 @@ readme = "readme.md"
 requires-python = ">=3.11"
 
 [tool.setuptools]
-packages = ["gui", "core", "memory", "actions", "plugins", "providers"]
+packages = ["gui", "core", "core.mcp", "memory", "actions", "plugins", "providers"]
 py-modules = ["main", "ui", "setup"]
 
 [tool.pytest.ini_options]

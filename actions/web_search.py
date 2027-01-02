@@ -402,7 +402,7 @@ def web_search(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "web_search",
-    "description": "Searches the web for factual answers. Use for questions about current facts, events, prices, or topics — always prefer this over guessing. Never use this to open applications (use open_app for apps). Modes: 'search' (default), 'news' (latest headlines on a topic), 'research' (deep comprehensive answer), 'price' (product cost lookup), 'compare' (side-by-side comparison of items).",
+    "description": "Searches the web in the background for factual answers. Use for questions about current facts, events, prices, or topics — always prefer this over guessing. Never use this to open applications (use open_app for apps). Never use this when the user asks to open Chrome/a browser and search, or to search inside the browser — use browser navigation (mcp__playwright__browser_navigate or mcp__chrome_devtools__navigate_page with https://www.google.com/search?q=...) instead so the search opens visibly in the browser. Modes: 'search' (default), 'news' (latest headlines on a topic), 'research' (deep comprehensive answer), 'price' (product cost lookup), 'compare' (side-by-side comparison of items).",
     "parameters": {
         "type": "OBJECT",
         "properties": {

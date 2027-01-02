@@ -605,7 +605,8 @@ class PipelineEngine:
         for fr in function_responses or []:
             call_id = str(getattr(fr, "id", "") or "")
             name = str(getattr(fr, "name", "") or self._awaiting.get(call_id, ""))
-            payload = getattr(fr, "response", None)
+            raw_resp = getattr(fr, "response", None)
+            payload = raw_resp
             if isinstance(payload, dict) and "result" in payload:
                 payload = payload["result"]
             sig = getattr(self, "_pending_sigs", {}).pop(call_id, "")
@@ -619,7 +620,9 @@ class PipelineEngine:
             })
             self._awaiting.pop(call_id, None)
 
-        # Only ask the model again once every call it made has an answer.
+        # Silence suppresses the acknowledgement, not the task. Once every
+        # outstanding call has a result, ask the model to continue: it may have
+        # more steps to perform, or it may finish with a silent turn_end.
         if not self._awaiting:
             self._start_generation()
 

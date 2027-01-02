@@ -138,6 +138,15 @@ Local wake-word detection is opt-in and does not run by default:
 - Click the **Settings Gear (⚙)** in the GUI → Navigate to **WAKE WORD**.
 - Enable wake-word detection or install required weights with one click.
 
+### Multi-Server MCP Client (`mcp`)
+`mcp>=2.0,<3` and `httpx2>=2.10.0,<3` are declared directly in `requirements.txt` and installed by `python setup.py` or `pip install -r requirements.txt`.
+
+- **For `chrome-devtools` preset (fast direct Chrome control):**
+  - Install Node.js (`npx` available on `PATH`). The preset uses pinned `chrome-devtools-mcp@1.17.0` with `--autoConnect`.
+  - Enable `chrome://inspect/#remote-debugging` in Chrome (144+) and accept the Allow prompt when `chrome-devtools-mcp` attaches.
+  - Enable `"chrome-devtools"` under `mcp_servers` in `config/api_keys.json` (see `docs/CONFIGURATION.md`).
+- **For `github` preset (remote Streamable HTTP):** Set `GITHUB_MCP_TOKEN` in your environment and enable `"github"` under `mcp_servers` in `config/api_keys.json`.
+
 ### Optional Browser Control (`browser-use`)
 `actions/browser_control.py` lazy-imports the official `browser-use` 1.0 library as an optional dependency so fresh installs and headless CI environments work without it. To enable voice-controlled browser automation:
 

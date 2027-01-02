@@ -71,19 +71,24 @@ def _read_for_write() -> dict:
     if not CONFIG_FILE.exists():
         return {}
     last = None
-    for _ in range(3):
+    for attempt in range(3):
         try:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (OSError, ValueError) as e:
-            last = e
+        except OSError:
+            # An I/O failure is not evidence that the configuration is empty.
+            # Propagate it after the retries so callers cannot overwrite the
+            # existing file with a partial configuration.
+            if attempt == 2:
+                raise
             time.sleep(0.05)
+        except ValueError as e:
+            # Invalid JSON can still be preserved as a timestamped backup.
+            last = e
+            break
     backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.broken-{int(time.time())}")
-    try:
-        os.replace(CONFIG_FILE, backup)
-        print(f"[Config] api_keys.json could not be read ({last}) - kept as {backup.name}")
-    except Exception:
-        pass
+    os.replace(CONFIG_FILE, backup)
+    print(f"[Config] api_keys.json could not be read ({last}) - kept as {backup.name}")
     return {}
 
 @_locked
@@ -662,4 +667,119 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
         block["coding"] = str(coding or "").strip()
 
     data["providers"] = block
+    _write_config(data)
+
+# ── MCP client servers & schema pins ─────────────────────────────────────────
+# Stored in api_keys.json for the same reason plugins and providers are: one
+# gitignored config file, atomic locked writes, zero cost when unused. Callers
+# check `get_mcp_servers()` BEFORE importing `core.mcp` or `mcp`.
+DEFAULT_MCP_MAX_DIRECT_TOOLS = 80
+DEFAULT_MCP_MAX_OUTPUT_CHARS = 8000
+
+
+def get_mcp_settings() -> dict:
+    """Global MCP client limits, with safe defaults."""
+    raw = load_api_keys().get("mcp_settings")
+    val = dict(raw) if isinstance(raw, dict) else {}
+    max_direct = val.get("max_direct_tools", DEFAULT_MCP_MAX_DIRECT_TOOLS)
+    max_output = val.get("max_output_chars", DEFAULT_MCP_MAX_OUTPUT_CHARS)
+    try:
+        max_direct_i = max(0, min(100, int(max_direct)))
+    except (TypeError, ValueError):
+        max_direct_i = DEFAULT_MCP_MAX_DIRECT_TOOLS
+    try:
+        max_output_i = max(500, min(32000, int(max_output)))
+    except (TypeError, ValueError):
+        max_output_i = DEFAULT_MCP_MAX_OUTPUT_CHARS
+    return {
+        "max_direct_tools": max_direct_i,
+        "max_output_chars": max_output_i,
+    }
+
+
+def get_mcp_servers() -> dict:
+    """Configured MCP server entries keyed by server id, or an empty dict."""
+    val = load_api_keys().get("mcp_servers")
+    if not isinstance(val, dict):
+        return {}
+    return {
+        str(k): dict(v)
+        for k, v in val.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def get_mcp_server_config(server_id: str) -> dict:
+    """Stored configuration dict for one MCP server id, or an empty dict."""
+    cfg = get_mcp_servers().get(server_id)
+    return dict(cfg) if isinstance(cfg, dict) else {}
+
+
+@_locked
+def save_mcp_server_config(server_id: str, values: dict) -> None:
+    """Merge `values` into one MCP server entry atomically."""
+    ensure_config_dir()
+    data = _read_for_write()
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        servers = {}
+    cur = servers.get(server_id)
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    cur.update(values or {})
+    servers[server_id] = cur
+    data["mcp_servers"] = servers
+    _write_config(data)
+
+
+@_locked
+def save_mcp_server_enabled(server_id: str, enabled: bool) -> None:
+    """Enable or disable a configured MCP server id."""
+    save_mcp_server_config(server_id, {"enabled": bool(enabled)})
+
+
+def get_mcp_schema_pins() -> dict:
+    """SHA-256 tool schema digests keyed by server id -> tool name -> hex digest."""
+    raw = load_api_keys().get("mcp_schema_pins")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for sid, mapping in raw.items():
+        if isinstance(sid, str) and isinstance(mapping, dict):
+            out[sid] = {
+                str(t): str(d)
+                for t, d in mapping.items()
+                if isinstance(t, str) and isinstance(d, str)
+            }
+    return out
+
+
+@_locked
+def save_mcp_schema_pin(server_id: str, tool_name: str, digest: str) -> None:
+    """Persist the approved SHA-256 schema digest for one MCP server tool."""
+    ensure_config_dir()
+    data = _read_for_write()
+    pins = data.get("mcp_schema_pins")
+    if not isinstance(pins, dict):
+        pins = {}
+    server_pins = pins.get(server_id)
+    server_pins = dict(server_pins) if isinstance(server_pins, dict) else {}
+    server_pins[tool_name] = str(digest)
+    pins[server_id] = server_pins
+    data["mcp_schema_pins"] = pins
+    _write_config(data)
+
+
+# ── Quiet micro-actions ──────────────────────────────────────────────────────
+def get_quiet_micro_actions() -> bool:
+    """Stay silent on success for repeatable micro-actions (default True)."""
+    val = load_api_keys().get("quiet_micro_actions")
+    return True if val is None else bool(val)
+
+
+@_locked
+def save_quiet_micro_actions(enabled: bool) -> None:
+    """Enable or disable silent execution of repeatable micro-actions."""
+    ensure_config_dir()
+    data = _read_for_write()
+    data["quiet_micro_actions"] = bool(enabled)
     _write_config(data)
